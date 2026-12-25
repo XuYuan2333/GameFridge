@@ -1,0 +1,943 @@
+//! 最底层 Win32 FFI：进程/窗口扫描、挂起/恢复、注入、共享内存、热键窗口、注册表等。
+//! 不依赖任何 GUI 框架；全部是 unsafe extern "system" 声明 + 少量安全封装。
+#![allow(non_snake_case, dead_code, clippy::missing_safety_doc)]
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+pub type HANDLE = *mut c_void;
+pub type HWND = *mut c_void;
+pub type BOOL = i32;
+pub type DWORD = u32;
+pub type WPARAM = usize;
+pub type LPARAM = isize;
+pub type LRESULT = isize;
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+// ---------------- 权限位 ----------------
+pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+pub const PROCESS_SET_QUOTA: u32 = 0x0100;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const FRIDGE_ACCESS: u32 =
+    PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION;
+pub const PROCESS_CREATE_THREAD: u32 = 0x0002;
+pub const PROCESS_VM_OPERATION: u32 = 0x0008;
+pub const PROCESS_VM_WRITE: u32 = 0x0020;
+pub const PROCESS_VM_READ: u32 = 0x0010;
+pub const INJECT_ACCESS: u32 = PROCESS_CREATE_THREAD
+    | PROCESS_QUERY_INFORMATION
+    | PROCESS_VM_OPERATION
+    | PROCESS_VM_WRITE
+    | PROCESS_VM_READ;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+
+// ---------------- 内存 / 线程 常量 ----------------
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_RELEASE: u32 = 0x8000;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+pub const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+pub const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+pub const WAIT_TIME_OUT: u32 = 0x102;
+pub const WAIT_OBJECT_0: u32 = 0;
+
+// ---------------- 窗口常量 ----------------
+pub const SW_MINIMIZE: i32 = 6;
+pub const SW_RESTORE: i32 = 9;
+pub const GW_OWNER: u32 = 4;
+pub const GWL_EXSTYLE: i32 = -20;
+pub const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+pub const DWMWA_CLOAKED: u32 = 14;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const WM_APP_RELOAD: u32 = 0x8001;
+pub const WM_HOTKEY: u32 = 0x0312;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MONITORINFO {
+    cb_size: u32,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FILETIME {
+    low: u32,
+    high: u32,
+}
+
+impl FILETIME {
+    fn value(&self) -> u64 {
+        ((self.high as u64) << 32) | self.low as u64
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PROCESS_MEMORY_COUNTERS {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MODULEENTRY32W {
+    pub dw_size: u32,
+    pub th32_module_id: u32,
+    pub th32_process_id: u32,
+    pub glblcnt_usage: u32,
+    pub proccnt_usage: u32,
+    pub mod_base_addr: *mut u8,
+    pub mod_base_size: u32,
+    pub h_module: *mut c_void,
+    pub sz_module: [u16; 256],
+    pub sz_exe_path: [u16; 260],
+}
+
+impl Default for MODULEENTRY32W {
+    fn default() -> Self {
+        let mut v: Self = unsafe { std::mem::zeroed() };
+        v.dw_size = std::mem::size_of::<Self>() as u32;
+        v
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESSENTRY32W {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub th32_default_heap_id: usize,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u16; 260],
+}
+
+impl Default for PROCESSENTRY32W {
+    fn default() -> Self {
+        let mut v: Self = unsafe { std::mem::zeroed() };
+        v.dw_size = std::mem::size_of::<Self>() as u32;
+        v
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct THREADENTRY32 {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_thread_id: u32,
+    pub th32_owner_process_id: u32,
+    pub tp_base_pri: i32,
+    pub tp_delta_pri: i32,
+    pub dw_flags: u32,
+}
+
+impl Default for THREADENTRY32 {
+    fn default() -> Self {
+        let mut v: Self = unsafe { std::mem::zeroed() };
+        v.dw_size = std::mem::size_of::<Self>() as u32;
+        v
+    }
+}
+
+#[repr(C)]
+pub struct WNDCLASSEXW {
+    pub cb_size: u32,
+    pub style: u32,
+    pub lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: HANDLE,
+    pub h_icon: HANDLE,
+    pub h_cursor: HANDLE,
+    pub hbr_background: HANDLE,
+    pub lpsz_menu_name: *const u16,
+    pub lpsz_class_name: *const u16,
+    pub h_icon_sm: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub w_param: WPARAM,
+    pub l_param: LPARAM,
+    pub time: u32,
+    pub pt: POINT,
+    pub l_private: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    pub fn CloseHandle(h: HANDLE) -> BOOL;
+    pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, size: *mut u32) -> BOOL;
+    pub fn GetProcessTimes(
+        h: HANDLE,
+        creation: *mut FILETIME,
+        exit: *mut FILETIME,
+        kernel: *mut FILETIME,
+        user: *mut FILETIME,
+    ) -> BOOL;
+    pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+    pub fn Module32FirstW(snap: HANDLE, entry: *mut MODULEENTRY32W) -> BOOL;
+    pub fn Module32NextW(snap: HANDLE, entry: *mut MODULEENTRY32W) -> BOOL;
+    pub fn Thread32First(snap: HANDLE, entry: *mut THREADENTRY32) -> BOOL;
+    pub fn Thread32Next(snap: HANDLE, entry: *mut THREADENTRY32) -> BOOL;
+    pub fn Process32FirstW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn Process32NextW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn CreateFileMappingW(
+        file: HANDLE,
+        attrs: *mut c_void,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name: *const u16,
+    ) -> HANDLE;
+    pub fn MapViewOfFile(
+        mapping: HANDLE,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes: usize,
+    ) -> *mut c_void;
+    pub fn UnmapViewOfFile(addr: *const c_void) -> BOOL;
+    pub fn VirtualAllocEx(
+        h: HANDLE,
+        addr: *mut c_void,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+    ) -> *mut c_void;
+    pub fn VirtualFreeEx(h: HANDLE, addr: *mut c_void, size: usize, free_type: u32) -> BOOL;
+    pub fn WriteProcessMemory(
+        h: HANDLE,
+        addr: *mut c_void,
+        buf: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> BOOL;
+    pub fn ReadProcessMemory(
+        h: HANDLE,
+        addr: *const c_void,
+        buf: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> BOOL;
+    pub fn CreateRemoteThread(
+        h: HANDLE,
+        attrs: *mut c_void,
+        stack_size: usize,
+        start: *mut c_void,
+        param: *mut c_void,
+        flags: u32,
+        tid: *mut u32,
+    ) -> HANDLE;
+    pub fn GetExitCodeThread(h: HANDLE, code: *mut u32) -> BOOL;
+    pub fn IsWow64Process(h: HANDLE, wow: *mut BOOL) -> BOOL;
+    pub fn CreateMutexW(attrs: *mut c_void, owner: BOOL, name: *const u16) -> HANDLE;
+    pub fn GetLastError() -> u32;
+    pub fn GetTickCount() -> u32;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn LoadLibraryW(path: *const u16) -> HANDLE;
+    pub fn GetModuleHandleW(name: *const u16) -> HANDLE;
+    pub fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut c_void;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    pub fn NtSuspendProcess(h: HANDLE) -> i32;
+    pub fn NtResumeProcess(h: HANDLE) -> i32;
+    pub fn NtQueryInformationThread(
+        h: HANDLE,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn EnumWindows(
+        cb: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lparam: LPARAM,
+    ) -> BOOL;
+    pub fn GetWindowTextW(h: HWND, buf: *mut u16, max: i32) -> i32;
+    pub fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
+    pub fn GetWindow(h: HWND, cmd: u32) -> HWND;
+    pub fn GetWindowLongW(h: HWND, index: i32) -> i32;
+    pub fn GetWindowRect(h: HWND, rect: *mut RECT) -> BOOL;
+    pub fn MonitorFromWindow(h: HWND, flags: u32) -> HANDLE;
+    pub fn GetMonitorInfoW(mon: HANDLE, info: *mut MONITORINFO) -> BOOL;
+    pub fn IsWindowVisible(h: HWND) -> BOOL;
+    pub fn IsIconic(h: HWND) -> BOOL;
+    pub fn IsWindow(h: HWND) -> BOOL;
+    pub fn ShowWindowAsync(h: HWND, cmd: i32) -> BOOL;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn SetForegroundWindow(h: HWND) -> BOOL;
+    pub fn OpenThread(access: u32, inherit: BOOL, tid: u32) -> HANDLE;
+    pub fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+    pub fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HWND,
+        menu: HANDLE,
+        instance: HANDLE,
+        param: *mut c_void,
+    ) -> HWND;
+    pub fn DefWindowProcW(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
+    pub fn RegisterHotKey(h: HWND, id: i32, mods: u32, vk: u32) -> BOOL;
+    pub fn UnregisterHotKey(h: HWND, id: i32) -> BOOL;
+    pub fn GetMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32) -> BOOL;
+    pub fn TranslateMessage(msg: *const MSG) -> BOOL;
+    pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+    pub fn PostMessageW(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BOOL;
+    pub fn PostQuitMessage(code: i32);
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        hkey: HANDLE,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+pub fn file_name_of(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+pub fn stem_lower(name: &str) -> String {
+    let n = file_name_of(name).to_lowercase();
+    n.strip_suffix(".exe").map(|s| s.to_string()).unwrap_or(n)
+}
+
+fn dynamic_fn(dll: &str, name: &str) -> Option<*mut c_void> {
+    unsafe {
+        let h = LoadLibraryW(wide(dll).as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, wide_bytes(name).as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+}
+
+fn wide_bytes(s: &str) -> Vec<u8> {
+    s.bytes().chain(std::iter::once(0)).collect()
+}
+
+pub fn wide_bytes_pub(s: &str) -> Vec<u8> {
+    wide_bytes(s)
+}
+
+pub fn message_box(text: &str, title: &str) {
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), 0x40);
+    }
+}
+
+/// 单实例互斥体（句柄保留到进程结束）。
+pub fn acquire_single_instance() -> bool {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 0, wide("GameToolbox_SingleInstance_9F2A31").as_ptr());
+        KEEP.get_or_init(|| h as usize);
+        if h.is_null() {
+            return true;
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+// ------------------------------------------------------------ 进程信息
+
+pub fn get_executable_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(h);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(from_wide(&buf[..(size as usize).min(buf.len())]))
+    }
+}
+
+/// 进程名（与 .NET Process.ProcessName 一致：不含 .exe，保留原始大小写）。
+pub fn process_name(pid: u32) -> Option<String> {
+    let path = get_executable_path(pid)?;
+    let f = file_name_of(&path);
+    let stem = f
+        .strip_suffix(".exe")
+        .or_else(|| f.strip_suffix(".EXE"))
+        .unwrap_or(&f);
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+pub fn process_working_set(pid: u32) -> u64 {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return 0;
+        }
+        let mut out: u64 = 0;
+        if let Some(p) = dynamic_fn("kernel32.dll", "K32GetProcessMemoryInfo") {
+            let f: unsafe extern "system" fn(HANDLE, *mut PROCESS_MEMORY_COUNTERS, u32) -> BOOL =
+                std::mem::transmute(p);
+            let mut pmc = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            if f(h, &mut pmc, pmc.cb) != 0 {
+                out = pmc.working_set_size as u64;
+            }
+        }
+        CloseHandle(h);
+        out
+    }
+}
+
+/// 进程创建时间（.NET DateTime.UtcNow.Ticks 口径：1601 起的 FILETIME 加 621355968000000000 偏移）。
+pub fn process_start_ticks(pid: u32) -> Option<i64> {
+    const EPOCH_DIFF: i64 = 504_911_232_000_000_000;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut c = FILETIME::default();
+        let mut e = FILETIME::default();
+        let mut k = FILETIME::default();
+        let mut u = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        CloseHandle(h);
+        if ok == 0 || c.value() == 0 {
+            None
+        } else {
+            c.value().checked_add(EPOCH_DIFF as u64).map(|v| v as i64)
+        }
+    }
+}
+
+pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let w = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        if w != WAIT_TIME_OUT {
+            return false; // 已退出
+        }
+    }
+    if expected_name.is_empty() {
+        return true;
+    }
+    match process_name(pid) {
+        Some(n) => n.eq_ignore_ascii_case(expected_name),
+        None => false,
+    }
+}
+
+/// 按 exe 名找运行中的进程（如 "RTSS.exe"），返回 PID。
+pub fn find_process_by_exe(exe_name: &str) -> Option<u32> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e = PROCESSENTRY32W::default();
+        let mut found = None;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let name = from_wide(&e.sz_exe_file);
+                if name.eq_ignore_ascii_case(exe_name) {
+                    found = Some(e.th32_process_id);
+                    break;
+                }
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// 所有线程都处于挂起状态（NtQueryInformationThread ThreadSuspendCount=35）→ 真正冻结。
+pub fn is_effectively_suspended(pid: u32) -> bool {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut total = 0u32;
+        let mut suspended = 0u32;
+        let mut e = THREADENTRY32::default();
+        if Thread32First(snap, &mut e) != 0 {
+            loop {
+                if e.th32_owner_process_id == pid {
+                    total += 1;
+                    let th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, e.th32_thread_id);
+                    if !th.is_null() {
+                        let mut count: u32 = 0;
+                        let st = NtQueryInformationThread(
+                            th,
+                            35, // ThreadSuspendCount
+                            &mut count as *mut u32 as *mut c_void,
+                            4,
+                            std::ptr::null_mut(),
+                        );
+                        if st >= 0 && count > 0 {
+                            suspended += 1;
+                        }
+                        CloseHandle(th);
+                    }
+                }
+                if Thread32Next(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        total > 0 && suspended == total
+    }
+}
+
+// ------------------------------------------------------------ 窗口扫描
+
+#[derive(Clone, Debug, Default)]
+pub struct RawWindow {
+    pub pid: u32,
+    pub hwnd: HWND,
+    pub title: String,
+    pub rect: RECT,
+    pub fullscreen: bool,
+    pub foreground: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WindowEntry {
+    pub pid: u32,
+    pub name: String,
+    pub title: String,
+    pub exe_path: String,
+    pub ws: u64,
+    pub fullscreen: bool,
+    pub is_foreground: bool,
+    pub area: i64,
+}
+
+impl WindowEntry {
+    pub fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            self.name.clone()
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+fn window_title(h: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            String::new()
+        } else {
+            from_wide(&buf[..len as usize])
+        }
+    }
+}
+
+fn is_cloaked(h: HWND) -> bool {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| {
+        dynamic_fn("dwmapi.dll", "DwmGetWindowAttribute").map(|p| p as usize)
+    });
+    let Some(p) = f else { return false };
+    unsafe {
+        let func: unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> i32 =
+            std::mem::transmute(*p);
+        let mut cloaked: u32 = 0;
+        func(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4) == 0 && cloaked != 0
+    }
+}
+
+pub fn is_fullscreen(h: HWND, r: &RECT) -> bool {
+    unsafe {
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if mon.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return false;
+        }
+        r.left <= mi.rc_monitor.left + 2
+            && r.top <= mi.rc_monitor.top + 2
+            && r.right >= mi.rc_monitor.right - 2
+            && r.bottom >= mi.rc_monitor.bottom - 2
+    }
+}
+
+pub fn is_protected_name(name: &str) -> bool {
+    const PROTECTED: &[&str] = &[
+        "system", "idle", "registry", "smss", "csrss", "wininit", "winlogon", "services",
+        "lsass", "svchost", "dwm", "explorer", "fontdrvhost", "sihost", "taskhostw", "ctfmon",
+        "conhost", "gamefridge",
+    ];
+    PROTECTED.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+pub fn hidden_window_names() -> HashSet<String> {
+    const HIDDEN: &[&str] = &[
+        "system", "idle", "registry", "memcompression", "smss", "csrss", "wininit",
+        "winlogon", "services", "lsass", "svchost", "dwm", "explorer", "fontdrvhost",
+        "sihost", "taskhostw", "ctfmon", "conhost", "audiodg", "dllhost", "runtimebroker",
+        "searchhost", "searchapp", "shellexperiencehost", "startmenuexperiencehost",
+        "textinputhost", "applicationframehost", "lockapp", "widgets", "widgetservice",
+        "systemsettings", "gamefridge", "gametoolbox", "backgroundtaskhost", "taskmgr",
+        "cmd", "powershell", "pwsh", "windowsterminal", "openconsole",
+    ];
+    HIDDEN.iter().map(|s| s.to_string()).collect()
+}
+
+/// 扫描"可冻结的窗口进程"：可见、非工具窗、非隐藏、非最小化、有标题、非系统目录、不在排除名单。
+pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
+    struct EnumCtx {
+        fg_pid: u32,
+        self_pid: u32,
+        hidden: *const HashSet<String>,
+        out: Vec<WindowEntry>,
+    }
+
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp as *mut EnumCtx);
+        let hidden = &*ctx.hidden;
+        unsafe {
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return 1;
+            }
+            if !GetWindow(h, GW_OWNER).is_null() {
+                return 1;
+            }
+            if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            if is_cloaked(h) {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r) == 0 {
+                return 1;
+            }
+            let w = r.right - r.left;
+            let hh = r.bottom - r.top;
+            if w < 160 || hh < 90 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == 0 || pid == ctx.self_pid {
+                return 1;
+            }
+            let area = (w as i64) * (hh as i64);
+            let is_fg = pid == ctx.fg_pid;
+            if let Some(existing) = ctx.out.iter_mut().find(|e| e.pid == pid) {
+                if area > existing.area {
+                    existing.area = area;
+                    existing.title = window_title(h);
+                    existing.fullscreen = is_fullscreen(h, &r);
+                }
+                if is_fg {
+                    existing.is_foreground = true;
+                }
+                return 1;
+            }
+            let title = window_title(h);
+            if title.trim().is_empty() {
+                return 1;
+            }
+            let Some(name) = process_name(pid) else { return 1 };
+            let lower = name.to_lowercase();
+            if is_protected_name(&lower) || hidden.contains(&lower) {
+                return 1;
+            }
+            let path = get_executable_path(pid).unwrap_or_default();
+            if path.to_lowercase().contains("\\windows\\") {
+                return 1;
+            }
+            let ws = process_working_set(pid);
+            ctx.out.push(WindowEntry {
+                pid,
+                name,
+                title,
+                exe_path: path,
+                ws,
+                fullscreen: is_fullscreen(h, &r),
+                is_foreground: is_fg,
+                area,
+            });
+            1
+        }
+    }
+
+    let fg_pid = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            0
+        } else {
+            let mut p: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut p);
+            p
+        }
+    };
+    let mut ctx = EnumCtx {
+        fg_pid,
+        self_pid: unsafe { GetCurrentProcessId() },
+        hidden: hidden as *const _,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(cb), &mut ctx as *mut EnumCtx as LPARAM);
+    }
+    let mut out = ctx.out;
+    out.sort_by(|a, b| {
+        b.is_foreground
+            .cmp(&a.is_foreground)
+            .then(b.fullscreen.cmp(&a.fullscreen))
+            .then(b.ws.cmp(&a.ws))
+    });
+    out
+}
+
+pub fn find_main_window(pid: u32) -> HWND {
+    struct Ctx {
+        pid: u32,
+        best_visible: HWND,
+        best_any: HWND,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp as *mut Ctx);
+        unsafe {
+            let mut p: u32 = 0;
+            GetWindowThreadProcessId(h, &mut p);
+            if p != ctx.pid {
+                return 1;
+            }
+            if !GetWindow(h, GW_OWNER).is_null() {
+                return 1;
+            }
+            if IsWindowVisible(h) != 0 || IsIconic(h) != 0 {
+                if ctx.best_visible.is_null() {
+                    ctx.best_visible = h;
+                }
+            }
+            if ctx.best_any.is_null() {
+                ctx.best_any = h;
+            }
+            if !ctx.best_visible.is_null() { 0 } else { 1 }
+        }
+    }
+    let mut ctx = Ctx {
+        pid,
+        best_visible: std::ptr::null_mut(),
+        best_any: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    if !ctx.best_visible.is_null() {
+        ctx.best_visible
+    } else {
+        ctx.best_any
+    }
+}
+
+pub fn window_title_of(h: HWND) -> String {
+    window_title(h)
+}
+
+pub fn set_foreground(h: HWND) {
+    unsafe {
+        SetForegroundWindow(h);
+    }
+}
+
+pub fn show_window_async(h: HWND, cmd: i32) {
+    unsafe {
+        ShowWindowAsync(h, cmd);
+    }
+}
+
+pub fn is_window(h: HWND) -> bool {
+    unsafe { !h.is_null() && IsWindow(h) != 0 }
+}
+
+pub fn is_iconic(h: HWND) -> bool {
+    unsafe { !h.is_null() && IsIconic(h) != 0 }
+}
+
+// ------------------------------------------------------------ 冻结/注入底层
+
+pub fn empty_working_set(h: HANDLE) -> bool {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| dynamic_fn("kernel32.dll", "K32EmptyWorkingSet").map(|p| p as usize));
+    let Some(p) = f else { return false };
+    unsafe {
+        let func: unsafe extern "system" fn(HANDLE) -> BOOL = std::mem::transmute(*p);
+        func(h) != 0
+    }
+}
+
+// ------------------------------------------------------------ 共享内存
+
+pub fn create_file_mapping(name: &str, size: u32) -> HANDLE {
+    unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null_mut(),
+            PAGE_READWRITE,
+            0,
+            size,
+            wide(name).as_ptr(),
+        )
+    }
+}
+
+// ------------------------------------------------------------ 注册表
+
+pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        let rc = RegGetValueW(
+            0x8000_0002usize as HANDLE, // HKEY_LOCAL_MACHINE
+            wide(subkey).as_ptr(),
+            wide(value_name).as_ptr(),
+            0x0000_0002, // RRF_RT_REG_SZ
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        );
+        if rc != 0 {
+            return None;
+        }
+        let s = from_wide(&buf);
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// 最小化启动外部程序（ShellExecuteW + SW_SHOWMINNOACTIVE=7）。
+pub fn shell_execute_minimized(exe: &str, dir: &str) -> bool {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| dynamic_fn("shell32.dll", "ShellExecuteW").map(|p| p as usize));
+    let Some(p) = f else { return false };
+    unsafe {
+        let func: unsafe extern "system" fn(
+            HWND,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            i32,
+        ) -> HANDLE = std::mem::transmute(*p);
+        let h = func(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(exe).as_ptr(),
+            std::ptr::null(),
+            wide(dir).as_ptr(),
+            7, // SW_SHOWMINNOACTIVE
+        );
+        (h as usize) > 32
+    }
+}

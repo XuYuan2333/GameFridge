@@ -1,0 +1,269 @@
+//! 数据模型与持久化：settings.json / frozen.json（字段名与 WPF v3.0 的 PascalCase JSON 兼容）。
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const APP_VERSION: &str = "4.0.0";
+pub const MIN_FPS: i32 = 10;
+pub const MAX_FPS: i32 = 240;
+pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+
+pub fn local_appdata() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn data_dir() -> PathBuf {
+    local_appdata().join("GameToolbox")
+}
+
+pub fn legacy_dir() -> PathBuf {
+    local_appdata().join("GameFridge")
+}
+
+pub fn bin_dir() -> PathBuf {
+    data_dir().join("bin")
+}
+
+/// 主目录优先，其次兼容旧版 GameFridge 的数据文件。
+pub fn find_data_file(name: &str) -> PathBuf {
+    let p = data_dir().join(name);
+    if p.exists() {
+        return p;
+    }
+    let old = legacy_dir().join(name);
+    if old.exists() {
+        return old;
+    }
+    p
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Settings {
+    pub freeze_mods: u32,
+    pub freeze_key: u32,
+    pub limit_mods: u32,
+    pub limit_key: u32,
+    pub last_target_name: String,
+    pub last_target_path: String,
+    pub limit_fps: i32,
+    pub limit_backend: i32,
+    pub limit_remember: bool,
+    pub limit_enabled: bool,
+    pub limit_exe_path: String,
+    pub limit_process_name: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            freeze_mods: MOD_ALT | MOD_CONTROL,
+            freeze_key: 0x77, // F8
+            limit_mods: MOD_ALT | MOD_CONTROL,
+            limit_key: 0x78, // F9
+            last_target_name: String::new(),
+            last_target_path: String::new(),
+            limit_fps: 60,
+            limit_backend: 0,
+            limit_remember: true,
+            limit_enabled: false,
+            limit_exe_path: String::new(),
+            limit_process_name: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = find_data_file("settings.json");
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(mut s) => {
+                if s.limit_fps < MIN_FPS || s.limit_fps > MAX_FPS {
+                    s.limit_fps = 60;
+                }
+                s
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let dir = data_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = fs::write(dir.join("settings.json"), json);
+        }
+    }
+
+    pub fn freeze_hotkey_text(&self) -> String {
+        format_hotkey(self.freeze_mods, self.freeze_key)
+    }
+
+    pub fn limit_hotkey_text(&self) -> String {
+        format_hotkey(self.limit_mods, self.limit_key)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct FrozenRecord {
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub start_ticks_utc: i64,
+    pub was_muted_before: bool,
+    pub muted_by_fridge: bool,
+    pub released_ram_mb: i32,
+    /// 写入 ISO 8601 字符串；读取旧版 JavaScriptSerializer 的 "\/Date(...)\/" 也按字符串收下（仅展示用）。
+    pub frozen_at_utc: String,
+    pub exe_path: String,
+}
+
+impl Default for FrozenRecord {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            process_name: String::new(),
+            display_name: String::new(),
+            start_ticks_utc: 0,
+            was_muted_before: false,
+            muted_by_fridge: false,
+            released_ram_mb: 0,
+            frozen_at_utc: String::new(),
+            exe_path: String::new(),
+        }
+    }
+}
+
+impl FrozenRecord {
+    pub fn title(&self) -> String {
+        if self.display_name.trim().is_empty() {
+            self.process_name.clone()
+        } else {
+            self.display_name.clone()
+        }
+    }
+
+    /// 本地时间 HH:MM（从 ISO 字符串粗略解析，失败返回空）。
+    pub fn frozen_time_hm(&self) -> String {
+        // ISO: 2026-12-25T10:22:31Z（UTC）→ 转本地时间 +8 仅作为展示近似；更严谨用文件时间不做。
+        if let Some(t) = self.frozen_at_utc.strip_prefix("L:") {
+            return t.to_string();
+        }
+        self.frozen_at_utc.get(11..16).map(|s| s.to_string()).unwrap_or_default()
+    }
+}
+
+pub fn load_frozen() -> Vec<FrozenRecord> {
+    let path = find_data_file("frozen.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<FrozenRecord>>(&text).unwrap_or_default()
+}
+
+pub fn save_frozen(records: &[FrozenRecord]) {
+    let dir = data_dir();
+    let path = dir.join("frozen.json");
+    if records.is_empty() {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(legacy_dir().join("frozen.json"));
+        return;
+    }
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string(records) {
+        let _ = fs::write(path, json);
+    }
+}
+
+// ------------------------------------------------------------ 时间 / 热键文本
+
+pub fn now_iso_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as i64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+pub fn format_hotkey(mods: u32, key: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        parts.push("Ctrl".into());
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt".into());
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift".into());
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win".into());
+    }
+    parts.push(key_name(key));
+    parts.join(" + ")
+}
+
+pub fn key_name(vk: u32) -> String {
+    if (0x70..=0x87).contains(&vk) {
+        return format!("F{}", vk - 0x6F);
+    }
+    if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
+        return char::from_u32(vk).map(|c| c.to_string()).unwrap_or_default();
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return format!("Num{}", vk - 0x60);
+    }
+    match vk {
+        0x20 => "Space".into(),
+        0x0D => "Enter".into(),
+        0x09 => "Tab".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x08 => "Backspace".into(),
+        _ => format!("0x{:02X}", vk),
+    }
+}
