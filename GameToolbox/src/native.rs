@@ -235,6 +235,8 @@ extern "system" {
         max_low: u32,
         name: *const u16,
     ) -> HANDLE;
+    pub fn OpenFileMappingW(access: u32, inherit: BOOL, name: *const u16) -> HANDLE;
+    pub fn SetDllDirectoryW(path: *const u16) -> BOOL;
     pub fn MapViewOfFile(
         mapping: HANDLE,
         access: u32,
@@ -904,6 +906,14 @@ pub fn create_file_mapping(name: &str, size: u32) -> HANDLE {
     }
 }
 
+pub fn open_file_mapping(name: &str, access: u32) -> HANDLE {
+    unsafe { OpenFileMappingW(access, 0, wide(name).as_ptr()) }
+}
+
+pub fn set_dll_directory(dir: &str) -> bool {
+    unsafe { SetDllDirectoryW(wide(dir).as_ptr()) != 0 }
+}
+
 // ------------------------------------------------------------ 注册表
 
 pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
@@ -952,6 +962,32 @@ pub fn shell_execute_minimized(exe: &str, dir: &str) -> bool {
         (h as usize) > 32
     }
 }
+/// 以管理员身份启动程序（ShellExecuteW + runas，UAC 授权由系统弹窗完成）。
+pub fn shell_execute_runas(exe: &str, args: &str) -> bool {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| dynamic_fn("shell32.dll", "ShellExecuteW").map(|p| p as usize));
+    let Some(p) = f else { return false };
+    unsafe {
+        let func: unsafe extern "system" fn(
+            HWND,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            i32,
+        ) -> HANDLE = std::mem::transmute(*p);
+        let h = func(
+            std::ptr::null_mut(),
+            wide("runas").as_ptr(),
+            wide(exe).as_ptr(),
+            wide(args).as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        );
+        (h as usize) > 32
+    }
+}
+
 /// 用系统默认关联程序打开文件（等价于资源管理器里双击该文件）。
 pub fn shell_open_file(path: &str) -> bool {
     if path.is_empty() {

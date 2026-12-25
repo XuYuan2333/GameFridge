@@ -669,9 +669,9 @@ impl App {
         }
         let rtss_sub = if rtss_installed {
             if rtss_running {
-                "已安装 · 运行中"
+                "VK / GL · 运行中"
             } else {
-                "已安装 · VK / GL"
+                "VK / GL · 未运行"
             }
         } else {
             "未检测到 RTSS"
@@ -718,20 +718,23 @@ impl App {
         // ---------- 状态卡片 ----------
         let st_card = Rect::from_min_size(Pos2::new(body.left(), act_rect.bottom() + 10.0), egui::vec2(cw, (body.bottom() - act_rect.bottom() - 10.0).max(124.0)));
         let err_mode = !last_error.is_empty() && !active;
+        // 已锁帧但带有重要提示（例如 RTSS 晚于游戏启动、需重启游戏才生效）时，也在状态卡上持续展示
+        let active_notice = active && !notice.is_empty();
         let notice_mode = !notice.is_empty() && !active && !err_mode;
+        let warn_card = notice_mode || active_notice;
         panel_card(
             &p,
             st_card,
             if err_mode {
                 mix(CARD2, RED_BG, 0.6)
-            } else if notice_mode {
+            } else if warn_card {
                 mix(CARD2, AMBER_BG, 0.5)
             } else {
                 CARD2
             },
             if err_mode {
                 alpha(RED, 150)
-            } else if notice_mode {
+            } else if warn_card {
                 alpha(AMBER, 140)
             } else {
                 BORDER
@@ -763,7 +766,9 @@ impl App {
         let bw = p.layout_no_wrap(big, bold(32.0), big_color).size().x;
         p.text(Pos2::new(st_card.left() + 26.0 + bw, st_card.top() + 84.0), Align2::LEFT_CENTER, suffix, prop(10.5), TEXT3);
 
-        let caption = if active {
+        let caption = if active_notice {
+            notice.clone()
+        } else if active {
             format!("「{}」 · PID {} · 目标 {} FPS", active_title, active_pid, fps)
         } else if err_mode {
             last_error.clone()
@@ -772,7 +777,7 @@ impl App {
         } else {
             format!("当前引擎：{} · 目标 {} FPS", backend.label(), fps)
         };
-        let cap_color = if err_mode { RED } else if notice_mode { AMBER } else { TEXT2 };
+        let cap_color = if err_mode { RED } else if warn_card { AMBER } else { TEXT2 };
         text_elided(
             &p,
             Pos2::new(st_card.left() + 16.0, st_card.top() + 116.0),
@@ -784,7 +789,7 @@ impl App {
         );
 
         let hint = if st_card.height() > 150.0 {
-            Some("Y 切换引擎 · 内置引擎需与游戏同级权限 · Vulkan / OpenGL 用 RTSS")
+            Some("Y 切换引擎 · 使用 RTSS 时会请求一次管理员授权并自动启动 RTSS")
         } else {
             None
         };

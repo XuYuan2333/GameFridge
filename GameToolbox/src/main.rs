@@ -16,6 +16,11 @@ mod store;
 mod ui;
 
 fn main() {
+    // RTSS 管理员辅助进程：由主进程通过 UAC 启动，仅负责启动/保活 RTSS 并写入全局帧率上限。
+    if std::env::args().any(|a| a == limiter::rtss::HELPER_ARG) {
+        limiter::rtss::helper_main();
+        return;
+    }
     if !native::acquire_single_instance() {
         native::message_box(
             "掌机拓展工具箱已经在运行。\n请点击任务栏右下角的托盘图标展开右侧面板。",

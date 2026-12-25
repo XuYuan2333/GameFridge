@@ -1,6 +1,7 @@
-# GameToolbox 掌机拓展工具箱（v5.1 · Rust + egui + 自研 CPU 光栅）
+# GameToolbox 掌机拓展工具箱（v0.5.1 · Rust + egui + 自研 CPU 光栅）
 
 面向 ROG Ally 等 Windows 掌机的**右侧全高置顶拓展面板**：常驻托盘、不占桌面，通过**键盘全局快捷键或手柄组合键**（默认键盘 `Ctrl+Alt+T`、手柄 `LB+RB+菜单`，也可分别在设置里录制）或点击托盘图标，从屏幕右侧滑入展开（约 32% 宽、100% 高、覆盖底部任务栏、置顶），视觉风格参照 **ROG Command Center（奥创控制中心）**——深蓝灰底、大号方形磁贴、ROG 红高亮。内置 **游戏冰箱**（挂起 / 静音 / 回收内存）、**帧率锁定**（内置引擎 / RTSS）、**按进程静音**、**自定义宏磁贴**（全局快捷键 / 鼠标 / 手柄组合键触发，顺序执行键盘 / 鼠标 / 延迟动作）。v4.3 起全局字体放大 **1.2×** 并重排全部页面；**v4.4 移除与 ROG 控制中心的联动**（避免点击别处导致控制中心关闭、面板跟着收起），改为独立的键盘 / 手柄呼出热键，并加入可开关的轻量动画与覆盖任务栏的全屏置顶。v4.6 把默认手柄呼出键改为 `LB+RB+菜单`（只保留一套）、移除冻结 / 锁帧全局快捷键、去掉各页顶部标题行，并让磁贴支持**添加文件**（点击 = 双击打开）；v4.7 交互简化：点击工具箱以外的位置、按 Esc 或手柄 B 键均直接收起工具箱（不再先返回首页；录制热键时仍只取消录制）；托盘点击与外部点击自动收起不冲突。v4.8 移除毛玻璃与透明度功能（纯色不透明界面），并把启动提示动画改为主窗口内 egui 绘制，修复 1080P 150% 缩放下动画全屏且不消失；**v4.9 新增长按冻结 3 秒 → 冻结完成后自动进入 3 秒全屏透明遮罩倒计时 → 自动系统睡眠（任意触屏 / 鼠标 / 键盘 / 手柄键取消，游戏保持冻结）**。**v5.0 内存专项优化**：移除 eframe/glow(OpenGL)，改用 winit 0.30 + egui-winit + 自研 CPU 光栅渲染（u8 字模图集 + 32bpp DIB `BitBlt`）；字体 mmap 只读单份映射；字号收敛为 14 档；图集宽 2048；收起/启动动画结束后收缩工作集。界面与功能保持不变。**v5.1 面板打开时手柄独占**：面板展开期间把目标游戏进程读到的 XInput 按键 / 摇杆 / 扳机清零，手柄只能操作工具箱，不再同时作用于游戏（面板收起立即恢复；免驱动、不改游戏文件）。
+**v0.5.1 RTSS 锁帧修复与版本号重置**：自本版起版本号从 0.5.1 重新编号（上一版 5.1.0）。RTSS 后端改为通过一次 UAC 启动同 exe 的 `--rtss-helper` 管理员辅助进程，由它启动/保活 RTSS、写入并校验全局帧率上限、停止/退出时恢复原值；锁帧页状态卡在 RTSS 晚于游戏启动时持续显示琥珀色重启提示；修复 RTSS 切回内置引擎未恢复全局上限的问题。
 
 > 冻结逻辑来自 [HaloDeck](https://github.com/Lokilankaaa/HaloDeck)，帧率锁定思路参考 Handheld Companion / RTSS，按 **GPL-3.0** 发布。
 
@@ -33,6 +34,38 @@ v4.0 是一个整窗应用；v4.1 改为**「托盘 + 右侧停靠面板」**的
 - **实现**：主进程 `src/padblock.rs` 创建命名共享内存 `Local\GameToolboxPadBlock`（16 字节：magic / active / ownerPid / heartbeat，输入线程每 60–100ms 续心跳）；打开面板时在后台线程异步注入内嵌的 `gtpadblock_x64/x86.dll`（`CreateRemoteThread + LoadLibraryW`，复用限帧引擎的注入器，按目标 32/64 位自动选 DLL），**不装驱动、不改游戏文件、游戏退出前不卸载**。DLL 用 MinHook（BSD-2-Clause，源码在 `native/minhook/`）钩住 `xinput1_4 / 1_3 / 1_2 / 1_1 / 9_1_0` 的 `XInputGetState`、隐藏序号 100 的 `XInputGetStateEx` 与 `XInputGetKeystroke`；延迟加载的 xinput 由 DLL 内轮询补挂（约 100 秒后线程自行退出）。
 - **触发范围**：呼出前的前台游戏窗口、当前目标游戏、锁帧中的游戏，以及窗口列表中判定为游戏的后台进程，去重后逐个注入（通常只有 1 个）；在桌面点击托盘展开时仍能拦住后台运行的游戏。注入线程自动跳过系统外壳 / 浏览器 / 聊天工具 / 启动器 / 奥创（Armoury Crate），并复用 `fridge::detect_anti_cheat` 扫描游戏目录反作弊文件——**检测到反作弊特征直接跳过注入**（与锁帧引擎同一安全策略，避免封号）。若游戏以管理员运行而工具箱是普通权限，首次打开面板会 toast 提示“请同样以管理员身份运行工具箱”。
 - **已知边界**：只拦截 XInput。少数使用 DirectInput / Raw Input / 新版 GameInput 的游戏，以及厂商桌面“手柄映射鼠标键盘”或系统级按键不受影响；极少数导出过短或被 MinHook 判定无法挂接的 XInput 函数会被跳过（不影响游戏本身）。注入后 DLL 常驻游戏约 22KB，空闲时不轮询、不绘制；真实游戏兼容性需在 ROG Ally 上实测（见下方验证清单）。
+
+## RTSS 锁帧修复（v0.5.1）
+
+### 调研结论：RTSS 到底怎么调用、是否必须先启动 RTSS
+
+参考开源掌机前端 **Handheld Companion**（`RTSSPlatform.cs`）与本机 RTSS 7.3.7 实测 / 接口逆向，结论如下：
+
+1. **社区调用方式本身与旧版一致**：`LoadProfile("") → SetProfileProperty("FramerateLimit", fps, 4) → SaveProfile("") → UpdateProfiles()`，改的是 RTSS 全局 profile 的帧率上限。Handheld Companion 的版本判断是「RTSS ≥ 7.3.4 + RTSS.exe 正在运行」。
+2. **是的，RTSS 必须在游戏启动前运行**：RTSS 在游戏进程创建时挂接图形 API（DXGI / D3D9 / Vulkan / OpenGL）；游戏已经在跑再启动 RTSS，通常挂接不到当前游戏，需要重启游戏。RTSS 自己的说明文档也要求保持 RTSS 驻留运行。
+3. **RTSS.exe 必须以管理员运行**（7.3.7 清单为 `requireAdministrator`）。更关键的是，`SaveProfile` 实际是向 RTSS 主窗口发送 `WM_COPYDATA`：
+   - RTSS 未运行时，接口仍返回成功，但 `Profiles\Global` 里的 `Limit` 不会变（本机实测：设置 60 后文件仍是 0），旧版只检查返回值会误以为写入成功；
+   - 即使 RTSS 在运行，如果调用它的工具箱是普通权限，也会被 UIPI 拦截 `WM_COPYDATA`，同样静默失败。Handheld Companion 能直接调用，是因为它整个程序以管理员身份运行（`requireAdministrator uiAccess=true`）。
+   - RTSS 只有在收到保存请求后才会由 RTSS 进程写入 Program Files 下的 `Profiles\Global` 并更新已挂接游戏，所以不能只靠普通权限主进程调 `RTSSHooks64.dll`。
+
+### 新实现（v0.5.1）
+
+- **管理员辅助进程**：工具箱主进程继续保持普通权限；在选择 RTSS 引擎、恢复 RTSS 锁帧目标启动或开启 RTSS 锁帧时，通过 `ShellExecuteW("runas")` 启动同一个 exe 的 `--rtss-helper` 模式（**Windows 弹一次 UAC，点「是」即可；同一工具箱会话内不再重复弹**）。辅助进程与 RTSS 同为管理员权限，不再受 UIPI 拦截。
+- **辅助进程做什么**（`src/limiter/rtss.rs` 的 `helper_main`，与主进程通过 `Local\GameToolboxRtss` 共享内存通信）：
+  1. 若 `RTSS.exe` 未运行，启动它并等待其主窗口就绪（`RTSS` 类 / `RivaTuner Statistics Server` 标题，正是 `SaveProfile` 查找的窗口）；设置 `SetDllDirectoryW` 后加载 `RTSSHooks64.dll`。
+  2. 写入前记录当前 `Profiles\Global` 的 `FramerateLimit`（原值）；写入后轮询读回文件，确认 `[Framerate] Limit=<目标 FPS>` 确实落盘才返回成功，否则给出明确错误，不再假成功。
+  3. 锁帧期间每秒检查 RTSS 是否退出、全局上限是否被重置，自动重新拉起/补写；主进程退出或崩溃（辅助进程用 `OpenProcess(SYNCHRONIZE)` 监视主进程句柄）时把全局上限恢复为开启前的值并退出。
+  4. 主进程用限帧试运行看门狗（每约 2 秒）检查辅助进程存活与运行时错误；主进程不需要也不直接调用 RTSS 接口。
+- **预启动时机**：在锁帧页切到 RTSS 引擎时立即后台请求授权拉起 RTSS；若 `settings.json` 中 `LimitBackend=1` 且记住了锁帧目标，工具箱启动时会在后台预启动 RTSS/辅助进程（不弹 toast；首次仍会弹一次 UAC），保证下一次游戏启动时 RTSS 已经就绪、自动恢复锁帧真正生效。
+- **提示修复**：若 RTSS 仍晚于当前游戏启动，锁帧状态卡会用琥珀色**持续显示**「RTSS 是在游戏启动之后才运行的…重启游戏后锁帧才会真正生效」，不再被「锁帧中」状态遮盖。
+- **顺带修复**：锁帧运行中从 RTSS 切到内置引擎时，旧版先改 `self.backend` 再调 `stop_runtime()`，导致 RTSS 全局上限没被清掉；现在先按旧后端停止（恢复原全局上限）再切换并启动新后端。
+
+### 使用方式与限制
+
+- 无需再手动先打开 RTSS；首次使用 RTSS 相关功能时在 UAC 弹窗点「是」。若不想看到 UAC，可右键 `GameToolbox.exe` →「以管理员身份运行」。
+- 若游戏已经启动后才首次启用 RTSS，按状态卡提示重启一次游戏即可。
+- RTSS 后端修改的是**全局** profile；如果你在 RTSS 里给某个游戏单独建了 exe profile 并设置了帧率上限，RTSS 会优先使用独立 profile，此时请把该独立 profile 的限帧关掉或改成同样数值。
+- 只支持 x64 工具箱；需要安装在默认的 `Program Files (x86)\RivaTuner Statistics Server`（或注册表 `InstallDir` 指向的位置），并要求 `RTSS.exe` 与 `RTSSHooks64.dll` 存在。
 
 ## 内存占用优化（v5.0，界面不变）
 
@@ -113,7 +146,7 @@ v4.0 是一个整窗应用；v4.1 改为**「托盘 + 右侧停靠面板」**的
 | 引擎 | 原理 | 适用范围 | 要求 |
 | --- | --- | --- | --- |
 | **内置引擎**（默认） | 把内嵌的 `gtlimiter_x64/x86.dll` 释放到 `bin` 后注入游戏进程，给 `IDXGISwapChain::Present / Present1`（以及 `IDirect3DDevice9::Present`）打补丁，每帧按 QPC 下一帧截止时间 Sleep + 自旋精确限帧；目标帧率、心跳、状态走共享内存 `Local\GameToolboxLimiter` | DXGI / D3D11 / D3D9 游戏 | 免安装；需要能向游戏进程注入（游戏以管理员运行时工具箱也要用管理员运行） |
-| **RTSS** | 调用 `RTSSHooks64.dll` 的 `LoadProfile / SetProfileProperty("FramerateLimit") / SaveProfile / UpdateProfiles` 修改 RTSS **全局**配置的帧率上限 | 所有 RTSS 支持的游戏（含 Vulkan / OpenGL） | 需安装 RTSS；RTSS 必须先于游戏启动，否则会提示重启游戏生效 |
+| **RTSS** | 由管理员辅助进程（同 exe `--rtss-helper`）调用 `RTSSHooks64.dll` 的 `LoadProfile / SetProfileProperty("FramerateLimit") / SaveProfile / UpdateProfiles` 修改 RTSS **全局**配置的帧率上限，读回 `Profiles\Global` 校验真实生效，并保活 RTSS、停止/退出时恢复原值 | 所有 RTSS 支持的游戏（含 Vulkan / OpenGL） | 需安装 RTSS（实测 7.3.7）；首次选择/启用或启动时预启动会弹一次 UAC；RTSS 必须先于游戏启动，否则状态卡会持续提示需重启游戏 |
 
 - 帧率范围 **10–240 FPS**，后台读取共享内存的帧计数差分得到平滑后的「实测 FPS」。
 - **安全保护**：内置引擎检测到目标进程有反作弊特征时拒绝注入（目录 / 进程特征扫描）；游戏被冻结时不能锁帧，锁帧中的游戏不能冻结；心跳 9 秒超时会让钩子自动停止限帧。
@@ -168,7 +201,7 @@ GameToolbox/
    │  ├─ mod.rs                锁帧状态机（启动 / 测量 / 看门狗 / 自动恢复 / 记忆）
    │  ├─ shm.rs                共享内存布局（与 gtlimiter.c 一致）
    │  ├─ inject.rs             LoadLibraryW 远程注入（按 WOW64 选 x86/x64）
-   │  └─ rtss.rs               RTSS 检测与全局帧率上限读写
+   │  └─ rtss.rs               v0.5.1 RTSS：管理员辅助进程（--rtss-helper）/ 共享内存通信 / 写入校验 / 保活恢复
    └─ ui/
       ├─ mod.rs                壳层 App：右侧全高面板显隐滑入滑出 / 呼出热键与手柄录制 / 页面切换动画 / 顶部标题 / 底部导航 / Toast / 热键录制遮罩 / 手柄键盘输入 / 重绘调度
       ├─ splash_view.rs        v4.8 启动提示动画（在主窗口里用 egui 绘制，DPI 自动适配）
@@ -209,8 +242,9 @@ cd native && ./build.sh     # 产出 ../resources/gtlimiter_x64/x86.dll 与 gtpa
 - 游戏以管理员身份运行时，本工具也需「以管理员身份运行」。
 - 内置引擎仅支持 D3D11 / D3D9（通过 DXGI / D3D9 的 Present）；**Vulkan 或 OpenGL 游戏请切到 RTSS 引擎**，或直接用游戏内置的帧率上限。
 - 内置引擎对带反作弊的游戏主动拒绝注入；在线游戏请自行评估风险，优先使用 RTSS / 游戏内限帧。
+- **v0.5.1 RTSS 锁帧需真机验证**：① 切到 RTSS 引擎或开启 RTSS 锁帧时是否弹出一次 UAC，同意后 RTSS 是否出现在托盘/进程且 `Profiles\Global` 的 `Limit` 变为目标值；② 若游戏早于 RTSS 启动，锁帧状态卡是否持续琥珀色提示重启游戏，重启后帧率是否稳定到目标值（含一款 Vulkan / OpenGL 游戏）；③ 关闭锁帧 / 退出工具箱后 `Limit` 是否恢复原值（通常 0）；④ 任务管理器结束 RTSS.exe 后，锁帧期间是否自动拉起并补回上限；⑤ 取消 UAC 是否给出明确错误而非假成功。
 - **v5.1 手柄独占需真机验证**：① 打开面板后用摇杆 / 方向键 / A / B 操作工具箱，游戏角色 / 镜头 / 菜单是否完全不动；② B / Esc / 点击外部关闭面板后，手柄是否立即恢复控制游戏（无按键卡住）；③ 在桌面点托盘打开时是否同样拦住正在后台运行的游戏；④ 带反作弊的游戏是否跳过注入并提示一次（不注入、不封号）；⑤ 游戏以管理员身份运行时工具箱普通权限是否出现管理员提示；⑥ 个别游戏使用 DirectInput / Raw Input / 新版 GameInput 时可能仍会响应手柄，如遇到请提供游戏名。
-- RTSS 后端修改的是 RTSS 的**全局**帧率上限：关闭工具箱锁帧时会写回 0，会覆盖你在 RTSS 里手动设的全局上限。
+- RTSS 后端修改的是 RTSS 的**全局**帧率上限；开启前会记录原值，关闭锁帧 / 退出工具箱 / 主进程异常退出时由辅助进程恢复原值（原值通常为 0）。若辅助进程被任务管理器结束，全局上限可能保留在最后设置的值，重新开启一次 RTSS 锁帧再关闭即可恢复。
 - 退出工具箱会关闭当前锁帧、解冻冰箱里的游戏（自动恢复设置保留）；退出后已绑定的磁贴全局快捷键随之注销。
 - 宏磁贴的全局快捷键在录制期间全部暂停，录制结束自动恢复；宏触发与输出依赖 Windows `RegisterHotKey` / `XInput` / `SendInput`，不同游戏 / 反作弊下的兼容性需按上面「限制说明」实测。
 - 未签名单 exe，首次运行可能触发 SmartScreen，选择「仍要运行」即可。

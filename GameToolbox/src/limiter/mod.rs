@@ -71,7 +71,7 @@ pub struct FrameLimiter {
 
 impl FrameLimiter {
     pub fn new(settings: &Settings) -> Self {
-        Self {
+        let limiter = Self {
             backend: if settings.limit_backend == 1 {
                 LimitBackend::Rtss
             } else {
@@ -103,7 +103,12 @@ impl FrameLimiter {
             auto_blocked_pid: 0,
             rtss_ticks: 0,
             clock_start: Instant::now(),
+        };
+        // 已选 RTSS 且记住了锁帧：启动时就静默申请授权拉起 RTSS，保证它早于游戏启动。
+        if limiter.backend == LimitBackend::Rtss && Self::has_remembered_target(settings) {
+            rtss::prewarm_async(false);
         }
+        limiter
     }
 
     fn now_ms(&self) -> u64 {
@@ -147,21 +152,35 @@ impl FrameLimiter {
         if backend == self.backend || self.busy {
             return;
         }
-        self.backend = backend;
-        settings.limit_backend = backend as i32;
-        settings.save();
-        self.last_error.clear();
-        self.notice.clear();
-        if self.active {
-            let entry = WindowEntry {
+        let old_entry = if self.active {
+            Some(WindowEntry {
                 pid: self.active_pid,
                 name: self.active_proc_name.clone(),
                 title: self.active_title.clone(),
                 exe_path: self.active_exe_path.clone(),
                 ..Default::default()
-            };
+            })
+        } else {
+            None
+        };
+        // 先按旧后端停掉运行时状态（例如 RTSS → 内置时要把 RTSS 全局上限恢复），再切换后端。
+        if old_entry.is_some() {
             self.stop_runtime();
+        }
+        self.backend = backend;
+        settings.limit_backend = backend as i32;
+        settings.save();
+        self.last_error.clear();
+        self.notice.clear();
+        if let Some(entry) = old_entry {
             self.begin_start(entry, false, settings);
+        } else if backend == LimitBackend::Rtss {
+            if rtss::installed() {
+                self.notify("正在请求管理员权限启动 RTSS（用于 Vulkan / OpenGL 游戏）…", false);
+                rtss::prewarm_async(true);
+            } else {
+                self.notify("未检测到 RTSS：请先安装 RTSS，或切回内置引擎。", true);
+            }
         }
     }
 
@@ -292,7 +311,9 @@ impl FrameLimiter {
         self.last_attempt_pid = target.pid;
         self.inject_rx = None;
         self.rtss_rx = None;
-        self.start_deadline = Instant::now() + Duration::from_millis(9000);
+        // RTSS 启动包含 UAC 等待 + 拉起 RTSS，给更宽裕的兜底超时（真正的错误会由工作线程立即返回）
+        let wait_ms = if self.backend == LimitBackend::Rtss { 120_000 } else { 9000 };
+        self.start_deadline = Instant::now() + Duration::from_millis(wait_ms);
         self.pending = Some(target.clone());
 
         match self.backend {
@@ -457,6 +478,11 @@ impl FrameLimiter {
         settings: &mut Settings,
     ) -> bool {
         let mut changed = false;
+        let rtss_notes = rtss::take_notices();
+        if !rtss_notes.is_empty() {
+            self.toasts.extend(rtss_notes);
+            changed = true;
+        }
         if self.busy {
             changed |= self.tick_busy(settings);
         }
@@ -619,16 +645,9 @@ impl FrameLimiter {
         // ---- RTSS ----
         self.rtss_ticks = self.rtss_ticks.wrapping_add(1);
         if self.rtss_ticks % 8 == 0 {
-            if rtss::running().is_none() {
-                if let Err(e) = rtss::ensure_running() {
-                    self.stop_with_error(&format!("RTSS 已退出，锁帧已停止：{}", e));
-                    return true;
-                }
-            }
-            if let Some(cur) = rtss::try_get_global_limit() {
-                if cur != self.target_fps {
-                    let _ = rtss::apply(self.target_fps); // RTSS 配置被重置时补回去
-                }
+            if let Err(e) = rtss::check_active() {
+                self.stop_with_error(&e);
+                return true;
             }
         }
         false
@@ -720,7 +739,7 @@ pub fn clamp_fps(fps: i32) -> i32 {
 
 fn rtss_worker(pid: u32, fps: i32) -> RtssStartResult {
     let game_start = native::process_start_ticks(pid);
-    match rtss::apply(fps) {
+    match rtss::apply_start(fps) {
         Err(e) => RtssStartResult {
             ok: false,
             error: e,
