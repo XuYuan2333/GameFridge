@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.6.0";
+pub const APP_VERSION: &str = "4.7.0";
 pub const GLASS_TR_MIN: u8 = 0;
 pub const GLASS_TR_MAX: u8 = 90;
 /// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合

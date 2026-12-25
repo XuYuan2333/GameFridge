@@ -120,12 +120,9 @@ impl App {
 
     /// 弹出系统文件选择框，新建一个「文件磁贴」：点击磁贴即用默认程序打开（等价于双击）。
     pub fn macro_add_file(&mut self, ctx: &Context) {
-        let Some(path) = native::pick_file_dialog(self.hwnd as native::HWND) else {
+        let Some(path) = self.pick_file_guarded() else {
             return;
         };
-        if self.hwnd != 0 {
-            native::force_foreground(self.hwnd as native::HWND);
-        }
         let id = self.macro_store.add_file_macro(path);
         self.macro_editing = None;
         self.macro_modal = None;
@@ -290,10 +287,7 @@ impl App {
                     .map(macros::is_file_macro)
                     .unwrap_or(false)
                 {
-                    if let Some(path) = native::pick_file_dialog(self.hwnd as native::HWND) {
-                        if self.hwnd != 0 {
-                            native::force_foreground(self.hwnd as native::HWND);
-                        }
+                    if let Some(path) = self.pick_file_guarded() {
                         if let Some(m) = self.macro_store.get_mut(mid) {
                             m.file_path = path;
                         }

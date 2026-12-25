@@ -223,6 +223,10 @@ pub struct App {
     slide_dur: Duration,
     prev_fg: isize,
     last_topmost: Instant,
+    /// 面板本次显示后是否已经拿到过前台焦点（避免强抢焦点失败的极端情况被误判“外部点击”）
+    focus_seen: bool,
+    /// 呼出 / 文件对话框返回后的短暂宽限，期间不触发“点击外部自动关闭”
+    focus_guard_until: Instant,
     hwnd: isize,
     first_frame: bool,
     /// 毛玻璃原生生效方式：0 关闭 / 1 Acrylic / 2 DWM 系统背景 / 3 不支持
@@ -345,6 +349,8 @@ impl App {
             slide_dur: Duration::from_millis(180),
             prev_fg: 0,
             last_topmost: Instant::now() - Duration::from_secs(5),
+            focus_seen: false,
+            focus_guard_until: Instant::now(),
             hwnd,
             first_frame: true,
             glass_native: 0,
@@ -479,6 +485,8 @@ impl App {
 
         self.visible = true;
         self.closing = false;
+        self.focus_seen = false;
+        self.focus_guard_until = Instant::now() + Duration::from_millis(280);
         self.nav.reset_base();
         let f = self.default_focus(self.page);
         self.nav.focus(f);
@@ -514,6 +522,12 @@ impl App {
         if !self.visible || self.closing {
             return;
         }
+        // 收起时清掉弹窗 / 编辑器临时状态，下次打开回到干净的当前页
+        self.macro_modal = None;
+        self.macro_delay_modal = None;
+        self.macro_editing = None;
+        self.last_macro_editing = false;
+        self.macro_view_anim = None;
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;
@@ -559,6 +573,42 @@ impl App {
         } else {
             self.show_panel(ctx);
         }
+    }
+
+    /// 点击工具箱以外的位置（或 Alt+Tab 切到别的窗口）→ 直接收起工具箱。
+    /// 依赖 winit 的焦点事件即时触发重绘；用前台窗口句柄二次确认，并确认本次显示确实拿到过焦点。
+    fn check_outside_focus(&mut self, ctx: &Context) {
+        if self.hwnd == 0 || !self.visible || self.closing {
+            return;
+        }
+        let winit_focused = ctx.input(|i| i.focused);
+        if winit_focused || native::foreground_window() == self.hwnd {
+            self.focus_seen = true;
+            return;
+        }
+        if !self.focus_seen {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.focus_guard_until {
+            ctx.request_repaint_after(self.focus_guard_until - now + Duration::from_millis(12));
+            return;
+        }
+        self.hide_panel(ctx);
+    }
+
+    /// 弹出系统文件选择框；对话框期间焦点会离开面板，返回后恢复前台并给一个宽限期，避免被当成外部点击自动关闭。
+    pub fn pick_file_guarded(&mut self) -> Option<String> {
+        let res = if self.hwnd != 0 {
+            native::pick_file_dialog(self.hwnd as native::HWND)
+        } else {
+            None
+        };
+        self.focus_guard_until = Instant::now() + Duration::from_millis(420);
+        if self.hwnd != 0 {
+            native::force_foreground(self.hwnd as native::HWND);
+        }
+        res
     }
 
     /// 每帧推进面板滑入 / 滑出动画；同时低频重新置顶，确保覆盖任务栏。
@@ -862,7 +912,12 @@ impl App {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Toggle => {
-                    self.toggle_panel(ctx);
+                    // 托盘点击本身会先让面板失焦触发自动收起；收起动画中再点托盘保持收起，不要又弹开
+                    if self.visible {
+                        self.hide_panel(ctx);
+                    } else {
+                        self.show_panel(ctx);
+                    }
                 }
                 TrayEvent::Exit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -951,27 +1006,13 @@ impl App {
         if self.closing {
             return;
         }
+        // hotkey 录制中：Esc / B 只取消录制，不关闭工具箱
         if self.recording.is_some() {
             self.cancel_recording(ctx);
             return;
         }
-        if self.macro_modal.take().is_some() | self.macro_delay_modal.take().is_some() {
-            self.nav.focus(self.default_focus(self.page));
-            ctx.request_repaint();
-            return;
-        }
-        if self.page == Page::Macros && self.macro_editing.is_some() {
-            self.macro_editing = None;
-            self.nav.reset_base();
-            let f = self.default_focus(Page::Macros);
-            self.nav.focus(f);
-            ctx.request_repaint();
-            return;
-        }
-        if self.page != Page::Home {
-            self.goto(Page::Home);
-        } else if self.visible {
-            // 总览页按 B / Esc：收起面板回到托盘
+        // Esc / 手柄 B：无论在哪个页面、弹窗还是磁贴编辑页，都直接收起工具箱（不再返回首页）
+        if self.visible {
             self.hide_panel(ctx);
         }
         ctx.request_repaint();
@@ -1851,6 +1892,9 @@ impl eframe::App for App {
 
         // 1.2) 面板滑入 / 滑出动画 + 覆盖任务栏的周期性置顶
         self.tick_panel_anim(ctx);
+
+        // 1.25) 点击工具箱以外（窗口失焦）→ 直接收起
+        self.check_outside_focus(ctx);
 
         // 1.3) 手柄呼出组合键录制（轮询原始 XInput 按键位）
         if self.recording.is_some() {

@@ -943,7 +943,7 @@ impl App {
         panel_card(&p, tips_card, CARD2, BORDER);
         p.text(Pos2::new(tips_card.left() + 14.0, tips_card.top() + 20.0), Align2::LEFT_CENTER, "掌机操作提示", bold(10.8), TEXT3);
         let tips = [
-            "十字键 移动焦点 · A 确认 · B 返回 / 首页再按收起面板".to_string(),
+            "十字键 移动焦点 · A 确认 · B / Esc / 点面板外 直接关闭".to_string(),
             "LB / RB 切页 · Y 快捷操作 · 开始键 进设置".to_string(),
             format!(
                 "呼出：{} / 手柄 {}（也可点托盘）",
