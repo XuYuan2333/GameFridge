@@ -1,9 +1,8 @@
 //! 启动提示动画（v4.8）：改为直接在主 eframe 窗口里用 egui 绘制，不再另开 Win32 分层窗口 / 后台线程。
 //! 这样启动动画和主面板共用同一套 per-monitor DPI 缩放窗口与字体，150% / 200% 缩放下尺寸与位置都正确，
 //! 且由 egui 主循环计时，到点由主窗口收回屏外，不会再出现「全屏且不消失」。
-use crate::ui::theme::mix;
-use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Stroke, Ui};
-use std::sync::Arc;
+use crate::ui::theme::{self, mix};
+use egui::{Align2, Color32, Pos2, Rect, Rounding, Stroke, Ui};
 
 /// 卡片逻辑尺寸（与 v4.1 的 360×76 卡片一致，egui 会按 DPI 自动换算成物理像素）。
 pub const WIDTH: f32 = 360.0;
@@ -77,14 +76,14 @@ pub fn draw(ui: &mut Ui, t_ms: f32) {
         Pos2::new(tx, full.top() + 27.0),
         Align2::LEFT_CENTER,
         "掌机拓展工具箱 已启动",
-        FontId::new(21.0, FontFamily::Name(Arc::from("bold"))),
+        theme::bold(17.5),
         fade(white, alpha),
     );
     p.text(
         Pos2::new(tx, full.top() + 51.0),
         Align2::LEFT_CENTER,
         "已驻留系统托盘 · 点击图标展开右侧面板",
-        FontId::new(11.0, FontFamily::Proportional),
+        theme::prop(9.5),
         fade(grey, alpha),
     );
 

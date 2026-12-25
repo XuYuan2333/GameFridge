@@ -8,6 +8,8 @@ mod limiter;
 mod macros;
 mod monitor;
 mod native;
+mod render;
+mod shell;
 mod sleep;
 mod store;
 mod ui;
@@ -21,28 +23,10 @@ fn main() {
         return;
     }
 
-    // 主窗口是一个无边框的「右侧 30% 停靠面板」：
-    // 启动时先停在屏幕外（不打扰桌面、不占任务栏），点击托盘或呼出 ROG 控制中心时再滑到右侧置顶显示。
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GameToolboxPanel")
-            .with_inner_size([400.0, 700.0])
-            .with_position([-32000.0, -32000.0])
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_visible(true)
-            .with_active(false)
-            .with_taskbar(false)
-            .with_icon(std::sync::Arc::new(appicon::icon_data())),
-        vsync: true,
-        ..Default::default()
-    };
-
-    if let Err(e) = eframe::run_native(
-        "GameToolbox",
-        options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
-    ) {
+    // 主窗口是一个无边框的「右侧 32% 停靠面板」：
+    // 启动时先停在屏幕外（不打扰桌面、不占任务栏），启动动画结束后只驻留托盘；
+    // 点击托盘或按呼出快捷键时再滑到右侧置顶显示。
+    if let Err(e) = shell::run() {
         native::message_box(&format!("启动失败：{}", e), "掌机拓展工具箱");
     }
 }

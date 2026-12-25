@@ -280,6 +280,7 @@ extern "system" {
     pub fn GetLastError() -> u32;
     pub fn GetTickCount() -> u32;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentProcess() -> HANDLE;
     pub fn LoadLibraryW(path: *const u16) -> HANDLE;
     pub fn GetModuleHandleW(name: *const u16) -> HANDLE;
     pub fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut c_void;
@@ -880,6 +881,12 @@ pub fn empty_working_set(h: HANDLE) -> bool {
         let func: unsafe extern "system" fn(HANDLE) -> BOOL = std::mem::transmute(*p);
         func(h) != 0
     }
+}
+
+/// v5.0：面板收起 / 启动动画结束后，把本进程工作集里暂时不用的页换出（只减工作集，不改变逻辑内存）。
+/// 重新呼出面板时页面会按需软缺页回来，字体与界面绘制正常。
+pub fn trim_own_working_set() -> bool {
+    unsafe { empty_working_set(GetCurrentProcess()) }
 }
 
 // ------------------------------------------------------------ 共享内存

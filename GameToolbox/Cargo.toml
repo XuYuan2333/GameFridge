@@ -1,8 +1,8 @@
 [package]
 name = "GameToolbox"
-version = "4.9.0"
+version = "5.0.0"
 edition = "2021"
-description = "掌机拓展工具箱：ROG Ally 掌机右侧置顶拓展面板 — 游戏冰箱 + 帧率锁定 + 按进程静音（Rust + egui）"
+description = "掌机拓展工具箱：ROG Ally 掌机右侧置顶拓展面板 — 游戏冰箱 + 帧率锁定 + 按进程静音 + 宏磁贴（Rust + egui + 自研 CPU 光栅）"
 license = "GPL-3.0-only"
 
 [[bin]]
@@ -12,14 +12,15 @@ path = "src/main.rs"
 [dependencies]
 egui = "0.29.1"
 ab_glyph = "0.2"
-eframe = { version = "0.29.1", default-features = false, features = ["glow", "default_fonts"] }
+egui-winit = { version = "0.29.1", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 raw-window-handle = "0.6"
 windows = { version = "0.58", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_Foundation"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"

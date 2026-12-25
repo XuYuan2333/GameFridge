@@ -14,12 +14,10 @@ use crate::monitor::Monitor;
 use crate::native;
 use crate::sleep::{self, SleepOutcome};
 use crate::store::{self, Settings};
-use eframe::CreationContext;
 use egui::{
     Align2, Color32, Context, Event, Id, Key, Modifiers, Order, Pos2, Rect, Rounding, Sense,
     Stroke, Ui, ViewportCommand,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::AtomicIsize;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -299,17 +297,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &CreationContext) -> Self {
-        let ctx = cc.egui_ctx.clone();
+    /// v5.0：不再依赖 eframe::CreationContext；由纯 winit 壳层传入 egui Context 与窗口句柄。
+    pub fn new(ctx: &Context, hwnd: isize) -> Self {
+        let ctx = ctx.clone();
         theme::setup(&ctx);
-
-        let hwnd = match cc.window_handle() {
-            Ok(h) => match h.as_raw() {
-                RawWindowHandle::Win32(w) => w.hwnd.get(),
-                _ => 0,
-            },
-            Err(_) => 0,
-        };
 
         let settings = Settings::load();
         theme::set_animations(settings.animations);
@@ -541,6 +532,8 @@ impl App {
             unsafe {
                 native::hide_panel_window(self.hwnd as native::HWND, w, h);
             }
+            // 收起后把不活跃页换出工作集，后台常驻内存更低；再呼出时按需恢复。
+            native::trim_own_working_set();
         }
         self.visible = false;
         self.closing = false;
@@ -589,6 +582,7 @@ impl App {
                 native::set_noactivate(self.hwnd as native::HWND, false);
                 native::hide_panel_window(self.hwnd as native::HWND, w, h);
             }
+            native::trim_own_working_set();
         }
         ctx.request_repaint();
     }
@@ -2112,8 +2106,8 @@ fn key_to_vk(key: Key) -> Option<u32> {
     })
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+impl App {
+    pub fn update(&mut self, ctx: &Context) {
         // 首次帧：把无边框窗口设成工具窗口；v4.8 起启动动画直接用主窗口渲染，
         // 先在屏外把窗口调成卡片尺寸并等一帧让 winit 处理 WM_SIZE，避免 150% 缩放时首帧错位。
         if self.first_frame {

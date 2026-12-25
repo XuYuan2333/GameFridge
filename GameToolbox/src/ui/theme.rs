@@ -139,26 +139,147 @@ pub fn ease_in_out(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// v5.0 字号档位收敛：界面原有 30+ 个零散字号（8.5/8.6/8.8/9.0/9.2/9.3/9.4/9.5/9.6…），
+/// 每个字号在 epaint 里都是一套独立的 FontImpl + 全量汉字栅格，导致字模图集和内存暴涨。
+/// 这里把输入字号吸附到 14 个档位（最大偏差约 ±0.5pt，视觉几乎无感）；
+/// 实际 FontId 仍乘 FONT_SCALE=1.2，所以最终字号分别是 10.68 / 11.4 / 12.24 / 13.2 / 14.16 /
+/// 15.24 / 16.32 / 18.0 / 19.2 / 21.0 / 25.2 / 36.0 / 38.4 / 40.8。
+const FONT_SIZE_LADDER: [f32; 14] = [
+    8.9, 9.5, 10.2, 11.0, 11.8, 12.7, 13.6, 15.0, 16.0, 17.5, 21.0, 30.0, 32.0, 34.0,
+];
+
+#[inline]
+fn snap_font_size(size: f32) -> f32 {
+    let mut best = FONT_SIZE_LADDER[0];
+    let mut best_d = (size - best).abs();
+    for &s in &FONT_SIZE_LADDER[1..] {
+        let d = (size - s).abs();
+        if d < best_d {
+            best_d = d;
+            best = s;
+        }
+    }
+    best
+}
+
 pub fn prop(size: f32) -> FontId {
-    FontId::new(size * FONT_SCALE, FontFamily::Proportional)
+    FontId::new(snap_font_size(size) * FONT_SCALE, FontFamily::Proportional)
 }
 
 pub fn bold(size: f32) -> FontId {
-    FontId::new(size * FONT_SCALE, FontFamily::Name(Arc::from("bold")))
+    FontId::new(snap_font_size(size) * FONT_SCALE, FontFamily::Name(Arc::from("bold")))
 }
 
-/// 从系统字体目录加载微软雅黑常规 + 粗体，挂到 Proportional 与自定义 "bold" 家族。
+/// v5.0 字体 mmap：把系统字体以只读内存映射（file-backed clean pages）方式交给 epaint。
+/// `FontData::from_static` 让 epaint / ab_glyph 直接引用映射内存（Cow::Borrowed），
+/// 不再 `fs::read` 到堆里、也不再被 `FontVec` 二次 clone；未被用到的字形页不会占用工作集。
+/// 映射视图保持到进程退出（进程生命周期内只读且有效），所以可以安全地视作 `'static`。
+#[cfg(windows)]
+fn map_font_file(path: &str) -> Option<&'static [u8]> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn GetFileSize(h: Handle, high: *mut u32) -> u32;
+        fn CreateFileMappingW(
+            h: Handle,
+            sa: *mut c_void,
+            protect: u32,
+            max_hi: u32,
+            max_lo: u32,
+            name: *const u16,
+        ) -> Handle;
+        fn MapViewOfFile(h: Handle, access: u32, off_hi: u32, off_lo: u32, bytes: usize) -> *mut c_void;
+        fn CloseHandle(h: Handle) -> i32;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let file = CreateFileW(
+            wide.as_ptr(),
+            0x8000_0000, // GENERIC_READ
+            0x0000_0001 | 0x0000_0002, // FILE_SHARE_READ | FILE_SHARE_WRITE
+            std::ptr::null_mut(),
+            3, // OPEN_EXISTING
+            0x80, // FILE_ATTRIBUTE_NORMAL
+            std::ptr::null_mut(),
+        );
+        if file.is_null() || file == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let size = GetFileSize(file, std::ptr::null_mut());
+        if size == 0 || size == u32::MAX {
+            CloseHandle(file);
+            return None;
+        }
+        let map = CreateFileMappingW(
+            file,
+            std::ptr::null_mut(),
+            0x02, // PAGE_READONLY
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if map.is_null() {
+            CloseHandle(file);
+            return None;
+        }
+        let view = MapViewOfFile(map, 0x0004 /* FILE_MAP_READ */, 0, 0, 0);
+        // 映射视图会持有 section 引用，文件句柄与映射句柄可以立即关闭。
+        CloseHandle(map);
+        CloseHandle(file);
+        if view.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view as *const u8, size as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn map_font_file(path: &str) -> Option<&'static [u8]> {
+    std::fs::read(path)
+        .ok()
+        .map(|v| &*Box::leak(v.into_boxed_slice()))
+}
+
+fn load_font(candidates: &[String]) -> Option<&'static [u8]> {
+    for p in candidates {
+        if let Some(bytes) = map_font_file(p) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// 从系统字体目录映射微软雅黑常规 + 粗体，挂到 Proportional 与自定义 "bold" 家族。
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let font_dir = format!("{}\\Fonts", win_dir);
-    let regular = std::fs::read(format!("{}\\msyh.ttc", font_dir))
-        .or_else(|_| std::fs::read(format!("{}\\msyh.ttf", font_dir)))
-        .or_else(|_| std::fs::read(format!("{}\\simhei.ttf", font_dir)))
-        .ok();
-    let bold_bytes = std::fs::read(format!("{}\\msyhbd.ttc", font_dir))
-        .or_else(|_| std::fs::read(format!("{}\\msyhbd.ttf", font_dir)))
-        .ok();
+    let regular = load_font(&[
+        format!("{}\\msyh.ttc", font_dir),
+        format!("{}\\msyh.ttf", font_dir),
+        format!("{}\\simhei.ttf", font_dir),
+    ]);
+    let bold_bytes = load_font(&[
+        format!("{}\\msyhbd.ttc", font_dir),
+        format!("{}\\msyhbd.ttf", font_dir),
+    ]);
 
     let fallback: Vec<String> = fonts
         .families
@@ -167,7 +288,7 @@ pub fn setup(ctx: &egui::Context) {
         .unwrap_or_default();
 
     let has_reg = if let Some(bytes) = regular {
-        let mut fd = FontData::from_owned(bytes);
+        let mut fd = FontData::from_static(bytes);
         fd.index = 0;
         fonts.font_data.insert("yahei".to_owned(), fd);
         true
@@ -175,7 +296,7 @@ pub fn setup(ctx: &egui::Context) {
         false
     };
     let has_bold = if let Some(bytes) = bold_bytes {
-        let mut fd = FontData::from_owned(bytes);
+        let mut fd = FontData::from_static(bytes);
         fd.index = 0;
         fonts.font_data.insert("yahei_bold".to_owned(), fd);
         true
