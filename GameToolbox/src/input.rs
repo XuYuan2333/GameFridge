@@ -1,7 +1,6 @@
-//! 输入线程：XInput 手柄轮询（60ms，带方向键长按连发）+ 全局热键隐藏消息窗口。
+//! 输入线程：XInput 手柄轮询（带方向键长按连发 + 全局呼出组合键）+ 全局热键隐藏消息窗口。
 //! 两个线程都在后台跑，只在有事件时通过 channel 唤醒 UI 重绘 —— 界面空闲时不占 CPU。
 use crate::native;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -92,10 +91,7 @@ const PAD_ACTIONS: [(PadAction, u16, bool); 12] = [
     (PadAction::Back, 0x0020, false),
 ];
 
-/// 原始 XInput 按键位 + LT/RT 触发位（0x10000 / 0x20000），供宏磁贴的手柄组合键触发使用。
-/// 不包含左摇杆映射的方向位，避免推摇杆误触发组合键。
-pub fn read_pad_raw() -> Option<u32> {
-    let pad = read_pad()?;
+fn raw_bits_from_pad(pad: &XInputGamepad) -> u32 {
     let mut bits = pad.buttons as u32;
     if pad.left_trigger > 128 {
         bits |= 0x0001_0000;
@@ -103,7 +99,13 @@ pub fn read_pad_raw() -> Option<u32> {
     if pad.right_trigger > 128 {
         bits |= 0x0002_0000;
     }
-    Some(bits)
+    bits
+}
+
+/// 原始 XInput 按键位 + LT/RT 触发位（0x10000 / 0x20000），供宏磁贴与呼出热键的手柄组合键使用。
+/// 不包含左摇杆映射的方向位，避免推摇杆误触发组合键。
+pub fn read_pad_raw() -> Option<u32> {
+    read_pad().map(|p| raw_bits_from_pad(&p))
 }
 
 fn pad_bits(pad: &XInputGamepad) -> u16 {
@@ -123,13 +125,48 @@ fn pad_bits(pad: &XInputGamepad) -> u16 {
 }
 
 /// 后台手柄轮询线程：按下立即发事件；方向键 / LB / RB 长按 380ms 后每 120ms 连发。
-pub fn spawn_pad_thread(ctx: egui::Context, tx: mpsc::Sender<PadAction>) {
+/// 同时检测全局呼出组合键（LB+RB / 查看+菜单，或用户自定义），命中时发送 TogglePanel 并吞掉该轮面板导航。
+pub fn spawn_pad_thread(
+    ctx: egui::Context,
+    tx: mpsc::Sender<PadAction>,
+    hk_tx: mpsc::Sender<HotkeyEvent>,
+    hotkey_cfg: SharedHotkeyCfg,
+) {
     thread::spawn(move || {
         let mut prev_bits: u16 = 0;
+        let mut prev_raw: u32 = 0;
         let mut next_repeat = [Instant::now(); 12];
+        let mut suppress_until = Instant::now();
         loop {
-            let raw = read_pad().map(|p| pad_bits(&p)).unwrap_or(0);
+            let pad_opt = read_pad();
+            let raw = pad_opt.as_ref().map(pad_bits).unwrap_or(0);
+            let raw_bits = pad_opt.as_ref().map(raw_bits_from_pad).unwrap_or(0);
             let now = Instant::now();
+
+            // ---- 呼出组合键（全局生效，不受面板焦点影响） ----
+            let hot = hotkey_cfg
+                .lock()
+                .ok()
+                .map(|c| (c.suspended, c.panel_pad_mask, c.panel_pad_alt_mask))
+                .unwrap_or((true, 0, 0));
+            let (suspended, m1, m2) = hot;
+            let mut combo_hit = false;
+            if !suspended {
+                for mask in [m1, m2] {
+                    if mask != 0 && (raw_bits & mask) == mask && (prev_raw & mask) != mask {
+                        combo_hit = true;
+                    }
+                }
+            }
+            if combo_hit {
+                let _ = hk_tx.send(HotkeyEvent::TogglePanel);
+                let _ = ctx.request_repaint();
+                suppress_until = now + Duration::from_millis(320);
+            }
+            prev_raw = raw_bits;
+
+            // ---- 面板导航事件 ----
+            let suppress = now < suppress_until;
             let mut any_pressed = false;
             for (i, (action, bit, repeatable)) in PAD_ACTIONS.iter().enumerate() {
                 let down = raw & bit != 0;
@@ -137,18 +174,23 @@ pub fn spawn_pad_thread(ctx: egui::Context, tx: mpsc::Sender<PadAction>) {
                 if down {
                     any_pressed = true;
                     if !was {
-                        let _ = tx.send(*action);
+                        if !suppress {
+                            let _ = tx.send(*action);
+                            let _ = ctx.request_repaint();
+                        }
                         next_repeat[i] = now + Duration::from_millis(380);
-                        let _ = ctx.request_repaint();
                     } else if *repeatable && now >= next_repeat[i] {
-                        let _ = tx.send(*action);
+                        if !suppress {
+                            let _ = tx.send(*action);
+                            let _ = ctx.request_repaint();
+                        }
                         next_repeat[i] = now + Duration::from_millis(120);
-                        let _ = ctx.request_repaint();
                     }
                 }
             }
             prev_bits = raw;
-            thread::sleep(Duration::from_millis(if any_pressed { 30 } else { 100 }));
+            let idle_ms = if !suspended && (m1 != 0 || m2 != 0) { 60 } else { 100 };
+            thread::sleep(Duration::from_millis(if any_pressed { 30 } else { idle_ms }));
         }
     });
 }
@@ -161,9 +203,22 @@ pub struct HotkeyCfg {
     pub freeze_key: u32,
     pub limit_mods: u32,
     pub limit_key: u32,
+    /// 呼出 / 收起面板的全局键盘快捷键
+    pub panel_mods: u32,
+    pub panel_key: u32,
+    /// 呼出 / 收起面板的手柄组合键（主 / 备用）
+    pub panel_pad_mask: u32,
+    pub panel_pad_alt_mask: u32,
     pub suspended: bool,
     /// 宏磁贴的全局键盘快捷键： (macro_id, mods, vk)
     pub macros: Vec<(u64, u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyKind {
+    Freeze,
+    Limit,
+    Panel,
 }
 
 pub type SharedHotkeyCfg = Arc<Mutex<HotkeyCfg>>;
@@ -172,13 +227,13 @@ pub type SharedHotkeyCfg = Arc<Mutex<HotkeyCfg>>;
 pub enum HotkeyEvent {
     Freeze,
     Limit,
-    RegisterFailed { freeze: bool },
+    /// 全局呼出 / 收起面板（键盘全局热键或手柄组合键）
+    TogglePanel,
+    RegisterFailed(HotkeyKind),
     /// 宏磁贴的键盘快捷键被触发
     Macro(u64),
     /// 宏磁贴的快捷键注册失败（被占用或重复）
     MacroRegisterFailed { id: u64 },
-    /// 后台 Raw Input 键盘事件（虚拟键码，仅按下沿）：供联动控制中心、面板无焦点时做键盘导航
-    PanelKey(u32),
 }
 
 /// 托盘图标事件：左键切换右侧面板，右键菜单显示/退出。
@@ -235,12 +290,14 @@ static HOTKEY_GLOBALS: OnceLock<HotkeyGlobals> = OnceLock::new();
 
 const HOTKEY_ID_FREEZE: i32 = 1;
 const HOTKEY_ID_LIMIT: i32 = 2;
+const HOTKEY_ID_PANEL: i32 = 3;
 const HOTKEY_ID_MACRO_BASE: i32 = 100;
 
 unsafe fn apply_hotkeys(hwnd: native::HWND) {
     let Some(g) = HOTKEY_GLOBALS.get() else { return };
     native::UnregisterHotKey(hwnd, HOTKEY_ID_FREEZE);
     native::UnregisterHotKey(hwnd, HOTKEY_ID_LIMIT);
+    native::UnregisterHotKey(hwnd, HOTKEY_ID_PANEL);
     for slot in 0..64 {
         native::UnregisterHotKey(hwnd, HOTKEY_ID_MACRO_BASE + slot);
     }
@@ -255,7 +312,7 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
         cfg.freeze_key,
     ) != 0;
     if !ok_f {
-        let _ = g.tx.send(HotkeyEvent::RegisterFailed { freeze: true });
+        let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Freeze));
         let _ = g.ctx.request_repaint();
     }
     let ok_l = native::RegisterHotKey(
@@ -265,8 +322,20 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
         cfg.limit_key,
     ) != 0;
     if !ok_l {
-        let _ = g.tx.send(HotkeyEvent::RegisterFailed { freeze: false });
+        let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Limit));
         let _ = g.ctx.request_repaint();
+    }
+    if cfg.panel_key != 0 {
+        let ok_p = native::RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_PANEL,
+            cfg.panel_mods | native::MOD_NOREPEAT,
+            cfg.panel_key,
+        ) != 0;
+        if !ok_p {
+            let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Panel));
+            let _ = g.ctx.request_repaint();
+        }
     }
     for (slot, (mid, mods, vk)) in cfg.macros.iter().take(64).enumerate() {
         if *vk == 0 {
@@ -298,6 +367,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 let ev = match wid {
                     HOTKEY_ID_FREEZE => Some(HotkeyEvent::Freeze),
                     HOTKEY_ID_LIMIT => Some(HotkeyEvent::Limit),
+                    HOTKEY_ID_PANEL => Some(HotkeyEvent::TogglePanel),
                     _ if (HOTKEY_ID_MACRO_BASE..HOTKEY_ID_MACRO_BASE + 64).contains(&wid) => {
                         let idx = (wid - HOTKEY_ID_MACRO_BASE) as usize;
                         let mid = g
@@ -318,35 +388,6 @@ unsafe extern "system" fn hotkey_wnd_proc(
         }
         native::WM_APP_RELOAD => {
             apply_hotkeys(hwnd);
-            0
-        }
-        native::WM_INPUT => {
-            // 背景键盘输入（RIDEV_INPUTSINK）：即使 ROG 控制中心占据前台、面板没有焦点，也能用方向键 / Enter / Esc 操作面板。
-            if let Some(g) = HOTKEY_GLOBALS.get() {
-                let mut buf = [0u8; 128];
-                let mut size = buf.len() as u32;
-                let n = native::GetRawInputData(
-                    lp as native::HANDLE,
-                    native::RID_INPUT,
-                    buf.as_mut_ptr() as *mut c_void,
-                    &mut size,
-                    std::mem::size_of::<native::RAWINPUTHEADER>() as u32,
-                );
-                let hdr_sz = std::mem::size_of::<native::RAWINPUTHEADER>();
-                let kb_sz = std::mem::size_of::<native::RAWKEYBOARD>();
-                if n != u32::MAX && (size as usize) >= hdr_sz + kb_sz {
-                    let hdr = &*(buf.as_ptr() as *const native::RAWINPUTHEADER);
-                    if hdr.dw_type == native::RIM_TYPEKEYBOARD {
-                        let kb = &*(buf.as_ptr().add(hdr_sz) as *const native::RAWKEYBOARD);
-                        let vk = kb.vkey as u32;
-                        let is_break = kb.flags & 0x0001 != 0;
-                        if !is_break && vk != 0 && vk != 0xFF {
-                            let _ = g.tx.send(HotkeyEvent::PanelKey(vk));
-                            let _ = g.ctx.request_repaint();
-                        }
-                    }
-                }
-            }
             0
         }
         WM_TRAY => {
@@ -427,19 +468,6 @@ pub fn spawn_hotkey_thread(
         slot.store(hwnd as isize, Ordering::SeqCst);
         apply_hotkeys(hwnd);
 
-        // 注册后台键盘 Raw Input（输入即接收，不需要窗口焦点；仅用于联动控制中心时的面板导航）
-        let rid = native::RAWINPUTDEVICE {
-            us_usage_page: 0x01,
-            us_usage: 0x06,
-            dw_flags: native::RIDEV_INPUTSINK,
-            hwnd_target: hwnd,
-        };
-        native::RegisterRawInputDevices(
-            &rid,
-            1,
-            std::mem::size_of::<native::RAWINPUTDEVICE>() as u32,
-        );
-
         // ---- 托盘图标 ----
         let icon = crate::appicon::icon_data();
         let hicon = native::create_icon_from_rgba(&icon.rgba, icon.width, icon.height);
@@ -490,4 +518,3 @@ pub fn reload_hotkeys(hwnd_slot: &Arc<AtomicIsize>) {
     }
 }
 
-pub fn _unused(_: *mut c_void) {}

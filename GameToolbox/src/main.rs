@@ -2,7 +2,6 @@
 
 mod appicon;
 mod audio;
-mod companion;
 mod fridge;
 mod input;
 mod limiter;

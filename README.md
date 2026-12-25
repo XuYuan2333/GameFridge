@@ -1,13 +1,13 @@
 # GameToolbox 游戏工具箱（由 GameFridge 重构）
 
-把 Windows 掌机（ROG Ally 等）最常用的游戏体验工具合进一个常驻托盘的单文件 exe；v4.1 起改为 **ROG Command Center 风格的右侧停靠面板**（约 30% 宽、100% 高、置顶），点托盘图标或联动呼出 ROG 控制中心时在屏幕右侧并排展开：
+把 Windows 掌机（ROG Ally 等）最常用的游戏体验工具合进一个常驻托盘的单文件 exe；v4.1 起改为 **ROG Command Center 风格的右侧全高置顶面板**（约 32% 宽、100% 高、覆盖任务栏），点托盘图标或按呼出快捷键（v4.4 默认键盘 `Ctrl+Alt+T` 或手柄 `LB+RB` / `查看+菜单`，可分别录制）时从屏幕右侧滑入：
 
 - **游戏冰箱**（原有功能，逻辑来自 [HaloDeck](https://github.com/Lokilankaaa/HaloDeck)）：把游戏冻结进冰箱——挂起全部线程、静音、最小化并回收工作集内存；再点一下解冻，游戏从原地继续。
 - **帧率锁定**：把游戏帧率稳定锁定到目标值（10–240 FPS，常用预设 30 / 40 / 45 / 60 / 90 / 120），降低掌机功耗、发热与风扇噪音。内置免安装的 Present 钩子引擎（D3D11 / D3D9），也支持切换到 RTSS 后端（兼容 Vulkan / OpenGL）。
 
-**v4.x 使用 Rust + egui**：GPU 直接绘制、事件驱动刷新（手柄 / 热键 / 托盘 / 控制中心侦测线程主动唤醒）；v4.1 面板隐藏时完全不绘制，只保留约 1 次/秒的心跳，后台常驻占用极低。旧的 WPF v3.0 源码归档在 [`legacy/wpf-v3/`](legacy/wpf-v3/)。
+**v4.x 使用 Rust + egui**：GPU 直接绘制、事件驱动刷新（手柄 / 热键 / 托盘线程主动唤醒）；面板隐藏时完全不绘制，只保留约 1 次/秒的心跳，后台常驻占用极低。旧的 WPF v3.0 源码归档在 [`legacy/wpf-v3/`](legacy/wpf-v3/)。
 
-新增 **按进程静音**（只静音当前游戏）与 **自定义宏磁贴**（v4.2：小磁贴可增删，每个磁贴可绑定全局快捷键、鼠标或手柄组合键触发，顺序执行键盘组合键 / 鼠标点击滚轮 / 延迟；手柄无驱只能作触发）。界面参照 ROG 控制中心：深蓝灰底、大号方形磁贴、ROG 红高亮；v4.3 全局字体放大 1.2× 并重排布局（面板约 32% 宽），新增联动共存模式（不抢焦点 + 持续置顶 + 后台键盘），与控制中心并排时右侧面板可同时操作；底部五页导航（控制台 / 冰箱 / 锁帧 / 磁贴 / 设置），**触屏 / 手柄 / 键盘都可操作**（方向键或左摇杆 + A 确认 + B 返回 + LB·RB 切页 + X 刷新 + Y 页面功能 + 数字 1–5）。启动时右下角播放「掌机拓展工具箱 已启动」提示动画后驻留托盘。
+新增 **按进程静音**（只静音当前游戏）与 **自定义宏磁贴**（v4.2：小磁贴可增删，每个磁贴可绑定全局快捷键、鼠标或手柄组合键触发，顺序执行键盘组合键 / 鼠标点击滚轮 / 延迟；手柄无驱只能作触发）。界面参照 ROG 控制中心：深蓝灰底、大号方形磁贴、ROG 红高亮；v4.3 全局字体放大 1.2× 并重排布局；v4.4 移除 ROG 控制中心联动，改为独立的键盘 / 手柄呼出热键（默认 `Ctrl+Alt+T`、`LB+RB`、`查看+菜单`，可分别录制），新增可开关的滑入滑出 / 页面 / 按钮 / 弹窗动画，面板覆盖底部任务栏并置顶；底部五页导航（控制台 / 冰箱 / 锁帧 / 磁贴 / 设置），**触屏 / 手柄 / 键盘都可操作**（方向键或左摇杆 + A 确认 + B 返回 + LB·RB 切页 + X 刷新 + Y 页面功能 + 数字 1–5）。启动时右下角播放「掌机拓展工具箱 已启动」提示动画后驻留托盘。
 
 > 冻结逻辑来自 HaloDeck（GPL-3.0），因此同样以 **GPL-3.0** 发布，见 [LICENSE](LICENSE)。
 
@@ -15,7 +15,7 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| [`GameToolbox/`](GameToolbox/) | **v4.3（当前版本）**：Rust + egui/eframe，掌机拓展工具箱（托盘驻留 + 右侧 30% 置顶面板 + 联动 ROG 控制中心），五页：控制台 / 游戏冰箱 / 帧率锁定 / 自定义宏磁贴 / 设置，单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
+| [`GameToolbox/`](GameToolbox/) | **v4.4（当前版本）**：Rust + egui/eframe，掌机拓展工具箱（托盘驻留 + 右侧约 32% 全高置顶面板 + 键盘/手柄呼出热键 + 可开关动画），五页：控制台 / 游戏冰箱 / 帧率锁定 / 自定义宏磁贴 / 设置，单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
 | [`legacy/wpf-v3/`](legacy/wpf-v3/) | v3.0 归档：.NET Framework 4.8 + WPF 实现（保留备查） |
 | [`GameFridge-Net48/`](GameFridge-Net48/) | v1.2，.NET Framework 4.8 + WinForms 手绘界面（历史版本） |
 | [`GameFridge-GUI/`](GameFridge-GUI/) | v1.2，.NET 8 WinForms（历史版本） |
@@ -26,7 +26,7 @@
 需要 Rust 工具链（stable）与 `x86_64-pc-windows-gnu` 目标，以及 llvm-mingw（Linux 云主机交叉编译）；脚本会自动处理 libgcc shim。
 
 ```bash
-# 主程序（v4.3 GameToolbox，Rust + egui）
+# 主程序（v4.4 GameToolbox，Rust + egui）
 cd GameToolbox
 ./build-win.sh
 # 产物：target/x86_64-pc-windows-gnu/release/GameToolbox.exe（单 exe，已内嵌 gtlimiter_x64/x86.dll）
@@ -43,7 +43,7 @@ cd GameToolbox/native && ./build.sh
 - 锁帧内置引擎只支持 D3D11 / D3D9，Vulkan / OpenGL 游戏请切到 RTSS 引擎；检测到反作弊特征的游戏会被内置引擎拒绝注入。RTSS 后端需安装 RTSS 并先于游戏启动。
 - 宏磁贴：手柄只能作触发、不能作输出（无驱限制）；键盘 / 鼠标输出走 `SendInput`，对 DirectInput / 反作弊游戏可能无效；鼠标左右键作触发会与日常点击叠加，推荐侧键或修饰键；`Alt+Tab` / `Win+D` 等请用动作弹窗预设，自定义录制可能抓不到系统组合。
 - 数据目录：`%LOCALAPPDATA%\GameToolbox`（含 `macros.json`；首次启动自动读取旧版 `%LOCALAPPDATA%\GameFridge` 的设置与冻结记录；JSON 字段与旧版兼容）。
-- 控制中心联动：Armoury Crate SE 的窗口名未公开，采用进程 / 标题 / 左侧覆盖层几何的启发式侦测，设置页有诊断行；真机若未自动弹出，把诊断行文本反馈即可调整规则。v4.3 联动共存：`WS_EX_NOACTIVATE` 不抢焦点 + 每 130 ms 重新置顶 + Raw Input 后台键盘，鼠标 / 触屏 / 手柄 / 键盘均可同时操作右侧面板。详细见 [GameToolbox/README.md](GameToolbox/README.md)。
+- v4.4 呼出热键：键盘全局热键 `Ctrl+Alt+T`，手柄 `LB+RB`（备用 `查看+菜单`），均可在设置页分别录制；显隐 / 页面 / 按钮 / 弹窗有轻量动画，可在设置页一键关闭。面板高度覆盖任务栏并持续置顶。详细见 [GameToolbox/README.md](GameToolbox/README.md)。
 - 未签名的 exe，首次运行可能触发 SmartScreen，选择「仍要运行」即可。
 
 ## 致谢

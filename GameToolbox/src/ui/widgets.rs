@@ -44,21 +44,18 @@ pub fn button(
         BtnKind::Ghost => (CARD2, TEXT, BORDER),
         BtnKind::Amber => (AMBER, Color32::from_rgb(0x1B, 0x12, 0x02), Color32::TRANSPARENT),
     };
+    let hover_t = anim_bool(ui.ctx(), Id::new(("btn_hover", id)), hovered, 0.10);
+    let press_t = anim_bool(
+        ui.ctx(),
+        Id::new(("btn_press", id)),
+        enabled && resp.is_pointer_button_down_on(),
+        0.07,
+    );
+    // 按下时轻微内缩 + 悬停颜色渐变：纯几何 / 混色，开销忽略不计
+    let dr = rect.shrink(press_t * 1.1);
     let fill = match kind {
-        BtnKind::Soft | BtnKind::Ghost => {
-            if hovered {
-                CARD_HOVER
-            } else {
-                base_fill
-            }
-        }
-        _ => {
-            if hovered {
-                mix(base_fill, Color32::WHITE, 0.14)
-            } else {
-                base_fill
-            }
-        }
+        BtnKind::Soft | BtnKind::Ghost => mix(base_fill, CARD_HOVER, hover_t),
+        _ => mix(base_fill, Color32::WHITE, 0.14 * hover_t),
     };
     let (fill, fg, border) = if enabled {
         (fill, fg, border)
@@ -66,7 +63,7 @@ pub fn button(
         (alpha(fill, 70), alpha(fg, 110), alpha(border, 90))
     };
     let radius = 9.0;
-    p.rect(rect, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
+    p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
 
     let font = theme::bold(14.0);
     let label_galley = p.layout_no_wrap(label.to_string(), font.clone(), fg);
@@ -75,13 +72,13 @@ pub fn button(
     let icon_sz = if icon.is_some() { 10.5 } else { 0.0 };
     let gap = if icon.is_some() { 8.0 } else { 0.0 };
     let total = icon_sz * 2.0 + gap + tw;
-    let start_x = rect.center().x - total / 2.0;
-    let cy = rect.center().y;
+    let start_x = dr.center().x - total / 2.0;
+    let cy = dr.center().y;
     if let Some(ic) = icon {
         if !label.is_empty() {
             draw_icon(p, ic, Pos2::new(start_x + icon_sz, cy), icon_sz, fg, 1.9);
         } else {
-            draw_icon(p, ic, rect.center(), 11.0, fg, 2.0);
+            draw_icon(p, ic, dr.center(), 11.0, fg, 2.0);
         }
     }
     if !label.is_empty() {
@@ -126,57 +123,51 @@ pub fn tile(
         nav.focus(id);
     }
 
-    let base = if active {
-        mix(CARD2, accent, 0.10)
-    } else if hovered {
-        CARD_HOVER
-    } else {
-        CARD2
-    };
+    let hover_t = anim_bool(ui.ctx(), Id::new(("tile_hover", id)), hovered, 0.10);
+    let active_t = anim_bool(ui.ctx(), Id::new(("tile_active", id)), active, 0.16);
+    let press_t = anim_bool(
+        ui.ctx(),
+        Id::new(("tile_press", id)),
+        enabled && resp.is_pointer_button_down_on(),
+        0.07,
+    );
+    let dr = rect.shrink(press_t * 1.4);
+    let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.10 * active_t);
     let (fill, border) = if enabled {
-        (
-            base,
-            if active {
-                alpha(accent, 190)
-            } else if hovered {
-                BORDER_LIGHT
-            } else {
-                BORDER
-            },
-        )
+        let b_hover = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
+        (base, alpha(mix(b_hover, accent, active_t), 190))
     } else {
         (alpha(CARD2, 120), alpha(BORDER, 120))
     };
     let radius = 9.0;
-    p.rect(rect, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
-    if active {
-        // 底部强调条（ROG Command Center 选中磁贴的彩色描边感）
+    p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
+    if active_t > 0.01 {
+        // 底部强调条（随激活状态展开）
+        let bw = (dr.width() - 28.0) * (0.35 + 0.65 * active_t);
         let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 14.0, rect.bottom() - 3.0),
-            egui::vec2(rect.width() - 28.0, 3.0),
+            Pos2::new(dr.center().x - bw / 2.0, dr.bottom() - 3.0),
+            egui::vec2(bw, 3.0),
         );
-        p.rect_filled(bar, Rounding::same(1.5), accent);
+        p.rect_filled(bar, Rounding::same(1.5), alpha(accent, (255.0 * active_t) as u8));
     }
 
     let ic_color = if !enabled {
         alpha(TEXT3, 140)
-    } else if active {
-        accent
     } else {
-        TEXT2
+        mix(mix(TEXT2, TEXT, hover_t), accent, active_t)
     };
     let label_color = if enabled { TEXT } else { alpha(TEXT2, 120) };
     let sub_color = if enabled { TEXT3 } else { alpha(TEXT3, 120) };
-    let icon_size = if rect.height() >= 88.0 { 16.5 } else { 13.5 };
-    let cx = rect.center().x;
+    let icon_size = if dr.height() >= 88.0 { 16.5 } else { 13.5 };
+    let cx = dr.center().x;
     let has_sub = sub.is_some();
     let icon_cy = if has_sub {
-        rect.top() + rect.height() * 0.34
+        dr.top() + dr.height() * 0.34
     } else {
-        rect.top() + rect.height() * 0.40
+        dr.top() + dr.height() * 0.40
     };
     draw_icon(p, icon, Pos2::new(cx, icon_cy), icon_size, ic_color, 2.1);
-    let label_y = rect.top() + rect.height() * if has_sub { 0.64 } else { 0.72 };
+    let label_y = dr.top() + dr.height() * if has_sub { 0.64 } else { 0.72 };
     p.text(Pos2::new(cx, label_y), Align2::CENTER_CENTER, label, bold(13.5), label_color);
     if let Some(s) = sub {
         text_elided(
@@ -279,14 +270,13 @@ pub fn toggle(
     if clicked {
         nav.focus(id);
     }
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(Id::new(("toggle_anim", id)), on, 0.12);
+    let t = anim_bool(ui.ctx(), Id::new(("toggle_anim", id)), on, 0.12);
+    let hover_t = anim_bool(ui.ctx(), Id::new(("toggle_hover", id)), hovered, 0.10);
     let track_w = 48.0;
     let track_h = 26.0;
     let track = Rect::from_center_size(rect.center(), egui::vec2(track_w, track_h));
     let track_fill = mix(CARD3, ROG_RED, t);
-    let track_fill = if hovered { mix(track_fill, Color32::WHITE, 0.08) } else { track_fill };
+    let track_fill = mix(track_fill, Color32::WHITE, 0.08 * hover_t);
     let track_fill = if enabled { track_fill } else { alpha(track_fill, 110) };
     p.rect_filled(track, Rounding::same(track_h / 2.0), track_fill);
     let knob_r = 10.0;

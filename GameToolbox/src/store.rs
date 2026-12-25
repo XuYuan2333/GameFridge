@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.3.0";
+pub const APP_VERSION: &str = "4.4.0";
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
@@ -13,6 +13,14 @@ pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
+
+// XInput 原始按键位（与 macros::PAD_* 一致），用于手柄呼出组合键
+pub const PAD_LT: u32 = 0x0001_0000;
+pub const PAD_RT: u32 = 0x0002_0000;
+pub const PAD_BACK: u32 = 0x0020; // 查看键（View）
+pub const PAD_START: u32 = 0x0010; // 菜单键（Menu）
+pub const PAD_LB: u32 = 0x0100;
+pub const PAD_RB: u32 = 0x0200;
 
 pub fn local_appdata() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -60,8 +68,14 @@ pub struct Settings {
     pub limit_enabled: bool,
     pub limit_exe_path: String,
     pub limit_process_name: String,
-    /// 联动 ROG Ally 控制中心：控制中心呼出时自动在右侧并排展开工具箱
-    pub cc_link: bool,
+    /// 呼出 / 收起面板的全局键盘快捷键
+    pub panel_mods: u32,
+    pub panel_key: u32,
+    /// 呼出 / 收起面板的手柄组合键（默认为 LB+RB，备用为 查看+菜单）
+    pub panel_pad_mask: u32,
+    pub panel_pad_alt_mask: u32,
+    /// 界面 / 面板显隐动画开关
+    pub animations: bool,
 }
 
 impl Default for Settings {
@@ -79,7 +93,11 @@ impl Default for Settings {
             limit_enabled: false,
             limit_exe_path: String::new(),
             limit_process_name: String::new(),
-            cc_link: true,
+            panel_mods: MOD_CONTROL | MOD_ALT,
+            panel_key: 0x54, // T
+            panel_pad_mask: PAD_LB | PAD_RB,
+            panel_pad_alt_mask: PAD_BACK | PAD_START,
+            animations: true,
         }
     }
 }
@@ -116,6 +134,52 @@ impl Settings {
     pub fn limit_hotkey_text(&self) -> String {
         format_hotkey(self.limit_mods, self.limit_key)
     }
+
+    pub fn panel_hotkey_text(&self) -> String {
+        format_hotkey(self.panel_mods, self.panel_key)
+    }
+
+    pub fn panel_pad_text(&self) -> String {
+        format_pad_hotkey(self.panel_pad_mask)
+    }
+
+    pub fn panel_pad_alt_text(&self) -> String {
+        format_pad_hotkey(self.panel_pad_alt_mask)
+    }
+}
+
+/// 手柄组合键文本（呼出热键用，查看 / 菜单 按掌机习惯命名）。
+pub fn format_pad_hotkey(mask: u32) -> String {
+    const ITEMS: [(u32, &str); 12] = [
+        (PAD_LB, "LB"),
+        (PAD_RB, "RB"),
+        (PAD_LT, "LT"),
+        (PAD_RT, "RT"),
+        (0x0040, "L3"),
+        (0x0080, "R3"),
+        (PAD_BACK, "查看"),
+        (PAD_START, "菜单"),
+        (0x1000, "A"),
+        (0x2000, "B"),
+        (0x4000, "X"),
+        (0x8000, "Y"),
+    ];
+    let mut parts: Vec<&str> = Vec::new();
+    for (bit, label) in ITEMS {
+        if mask & bit != 0 {
+            parts.push(label);
+        }
+    }
+    if parts.is_empty() {
+        "未设置".to_string()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+/// 呼出手柄组合键是否可用：至少 2 个按键，或单独 L3 / R3。
+pub fn pad_hotkey_valid(mask: u32) -> bool {
+    mask.count_ones() >= 2 || mask == 0x0040 || mask == 0x0080
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

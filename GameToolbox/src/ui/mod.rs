@@ -1,13 +1,12 @@
-//! 应用壳层：常驻托盘 + 右侧 30% 置顶停靠面板 + ROG 控制中心联动 + 输入分发 + ROG Command Center 风格壳层。
+//! 应用壳层：常驻托盘 + 右侧约 32% 全高置顶面板（覆盖任务栏）+ 呼出热键 + 轻量动画 + 输入分发。
 mod macro_page;
 pub mod pages;
 pub mod theme;
 pub mod widgets;
 
 use crate::audio;
-use crate::companion::{self, CompanionInfo};
 use crate::fridge::{FridgeResult, FridgeService};
-use crate::input::{self, HotkeyCfg, HotkeyEvent, PadAction, SharedHotkeyCfg, TrayEvent};
+use crate::input::{self, HotkeyCfg, HotkeyEvent, HotkeyKind, PadAction, SharedHotkeyCfg, TrayEvent};
 use crate::limiter::{rtss, FrameLimiter, LimitBackend};
 use crate::macros::{self, MacroAction, MacroFire, MacroStore, Trigger};
 use crate::monitor::Monitor;
@@ -54,8 +53,11 @@ pub mod ids {
     pub const SET_HOTKEY_FREEZE: u64 = 40;
     pub const SET_HOTKEY_LIMIT: u64 = 41;
     pub const SET_OPEN_DATA: u64 = 42;
-    pub const SET_CC_LINK: u64 = 43;
+    pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
     pub const SET_EXIT: u64 = 44;
+    pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
+    pub const SET_HOTKEY_PANEL_PAD2: u64 = 46;
+    pub const SET_ANIMATIONS: u64 = 47;
 
     // ---- 宏磁贴页 ----
     pub const MACRO_ADD: u64 = 50;
@@ -179,6 +181,10 @@ impl Page {
 pub enum RecordTarget {
     Freeze,
     Limit,
+    /// 呼出 / 收起面板的键盘快捷键
+    PanelKey,
+    /// 呼出 / 收起面板的手柄组合键（0 = 主组合 LB+RB，1 = 备用组合 查看+菜单）
+    PanelPad(usize),
     /// 录制当前编辑磁贴的键盘触发快捷键
     MacroTrigger,
     /// 录制当前编辑磁贴第 idx 条「键盘」动作
@@ -208,16 +214,28 @@ pub struct App {
     pub status: Option<(String, bool, Instant)>,
     pub rtss_installed: bool,
 
-    // 面板状态
+    // 面板状态：visible = 在屏上（含滑入中）；closing = 滑出动画中
     pub visible: bool,
-    pub pinned: bool,
-    pub cc_forced: bool,
-    cc_suppressed: bool,
-    pub companion: CompanionInfo,
+    closing: bool,
+    slide_t: f32,
+    slide_from: f32,
+    slide_start: Instant,
+    slide_dur: Duration,
+    prev_fg: isize,
+    last_topmost: Instant,
     hwnd: isize,
     first_frame: bool,
-    just_shown: bool,
-    last_topmost: Instant,
+
+    // 界面动画
+    pub page_slide: Option<(Instant, f32)>,
+    pub macro_view_anim: Option<(Instant, f32)>,
+    pub last_macro_editing: bool,
+    pub modal_kind: u8,
+    pub modal_open_at: Instant,
+
+    // 手柄呼出组合键录制
+    pad_capture_seen: u32,
+    pad_capture_raw: u32,
 
     // 快捷静音（按进程 WASAPI 会话）
     pub muted_pid: u32,
@@ -243,7 +261,6 @@ pub struct App {
     hotkey_hwnd: Arc<AtomicIsize>,
     hk_rx: mpsc::Receiver<HotkeyEvent>,
     tray_rx: mpsc::Receiver<TrayEvent>,
-    cc_rx: mpsc::Receiver<CompanionInfo>,
     pad_rx: mpsc::Receiver<PadAction>,
 
     pub pending_actions: Vec<u64>,
@@ -264,12 +281,12 @@ impl App {
         };
 
         let settings = Settings::load();
+        theme::set_animations(settings.animations);
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
 
         let (pad_tx, pad_rx) = mpsc::channel::<PadAction>();
-        input::spawn_pad_thread(ctx.clone(), pad_tx);
 
         let macro_store = MacroStore::load();
         macros::sync_runtime(&macro_store.macros);
@@ -289,16 +306,19 @@ impl App {
             freeze_key: settings.freeze_key,
             limit_mods: settings.limit_mods,
             limit_key: settings.limit_key,
+            panel_mods: settings.panel_mods,
+            panel_key: settings.panel_key,
+            panel_pad_mask: settings.panel_pad_mask,
+            panel_pad_alt_mask: settings.panel_pad_alt_mask,
             suspended: false,
             macros: macro_hotkeys,
         }));
-        let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx, tray_tx, hotkey_cfg.clone());
+        let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx.clone(), tray_tx, hotkey_cfg.clone());
+        // 手柄线程同时负责全局呼出组合键（LB+RB / 查看+菜单）
+        input::spawn_pad_thread(ctx.clone(), pad_tx, hk_tx, hotkey_cfg.clone());
 
         let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
         macros::spawn_engine(ctx.clone(), macro_tx);
-
-        let (cc_tx, cc_rx) = mpsc::channel::<CompanionInfo>();
-        companion::spawn_watcher(ctx.clone(), cc_tx);
 
         // 启动提示动画：右下角「掌机拓展工具箱 已启动」淡入淡出卡片
         crate::splash::spawn();
@@ -313,14 +333,22 @@ impl App {
             status: None,
             rtss_installed: rtss::installed(),
             visible: false,
-            pinned: false,
-            cc_forced: false,
-            cc_suppressed: false,
-            companion: CompanionInfo::default(),
+            closing: false,
+            slide_t: 0.0,
+            slide_from: 0.0,
+            slide_start: Instant::now(),
+            slide_dur: Duration::from_millis(180),
+            prev_fg: 0,
+            last_topmost: Instant::now() - Duration::from_secs(5),
             hwnd,
             first_frame: true,
-            just_shown: false,
-            last_topmost: Instant::now() - Duration::from_secs(5),
+            page_slide: None,
+            macro_view_anim: None,
+            last_macro_editing: false,
+            modal_kind: 0,
+            modal_open_at: Instant::now(),
+            pad_capture_seen: 0,
+            pad_capture_raw: 0,
             muted_pid: 0,
             muted_on: false,
             scroll_fridge: 0.0,
@@ -336,7 +364,6 @@ impl App {
             hotkey_hwnd,
             hk_rx,
             tray_rx,
-            cc_rx,
             pad_rx,
             pending_actions: Vec::new(),
             last_scan: Instant::now(),
@@ -346,10 +373,11 @@ impl App {
     // ------------------------------------------------------------ 面板显示 / 隐藏
 
     fn panel_geometry() -> (i32, i32, i32, i32) {
-        let wa = native::work_area();
+        // 用完整屏幕区域（包含底部任务栏）：面板 100% 高 + 置顶，覆盖任务栏
+        let wa = native::full_screen_rect();
         let wa_w = (wa.right - wa.left).max(1);
         let wa_h = (wa.bottom - wa.top).max(1);
-        // 右侧约 32% 宽（大字体版略加宽）、100% 高；小屏保底 460px，最大 760px
+        // 右侧约 32% 宽（大字体版），小屏保底 460px，最大 760px
         let mut w = (wa_w as f32 * 0.32).round() as i32;
         w = w.max(460).min((wa_w as f32 * 0.45).round() as i32).min(760);
         let x = wa.right - w;
@@ -368,7 +396,7 @@ impl App {
             }
             Page::Limiter => ids::LIMIT_TOGGLE,
             Page::Macros => {
-                if let Some(mid) = self.macro_editing {
+                if self.macro_editing.is_some() {
                     if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
                         ids::MACRO_MODAL_CANCEL
                     } else {
@@ -382,118 +410,167 @@ impl App {
                         .unwrap_or(ids::MACRO_ADD)
                 }
             }
-            Page::Settings => ids::SET_CC_LINK,
+            Page::Settings => ids::SET_HOTKEY_PANEL_KEY,
         }
     }
 
-    fn show_panel(&mut self, ctx: &Context, from_cc: bool) {
+    fn show_panel(&mut self, ctx: &Context) {
         if self.hwnd == 0 {
             return;
         }
-        if self.visible && from_cc {
+        if self.visible && !self.closing {
             return;
         }
+        if !self.visible {
+            self.prev_fg = native::foreground_window();
+        }
         let (x, y, w, h) = Self::panel_geometry();
-        // 联动共存：只要 ROG 控制中心在场（或本次由联动呼出），面板就以 WS_EX_NOACTIVATE + SWP_NOACTIVATE 显示：
-        // 点击 / 触摸面板不会把前台焦点从控制中心抢走（避免控制中心被顶掉或自动关闭），面板仍能收到鼠标与触摸；
-        // 键盘导航由后台 Raw Input 接管，手柄仍由 XInput 后台线程读取。
-        let coexist = from_cc || self.companion.present;
-        unsafe {
-            native::configure_tool_window(self.hwnd as native::HWND);
-            native::set_no_activate(self.hwnd as native::HWND, coexist);
-            native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, coexist);
-        }
-        if !coexist {
-            // 托盘独立模式：正常激活窗口，键盘直接可用
-            unsafe {
-                let _ = native::SetForegroundWindow(self.hwnd as native::HWND);
-            }
-        }
+        let anim = theme::animations_enabled();
+        let from = if self.visible && self.closing { self.slide_t } else { 0.0 };
+
         self.visible = true;
-        self.just_shown = true;
-        self.last_topmost = Instant::now() - Duration::from_secs(1);
-        if from_cc {
-            self.cc_forced = !self.pinned;
-            self.cc_suppressed = false;
-        } else {
-            self.pinned = true;
-            self.cc_forced = false;
-        }
+        self.closing = false;
         self.nav.reset_base();
         let f = self.default_focus(self.page);
         self.nav.focus(f);
+
+        unsafe {
+            native::configure_tool_window(self.hwnd as native::HWND);
+        }
+        if anim && from < 0.995 {
+            self.slide_from = from;
+            self.slide_t = from;
+            self.slide_start = Instant::now();
+            self.slide_dur = Duration::from_millis(((170.0 * (1.0 - from)).max(70.0)) as u64);
+            // 起始位置：右边缘外（面板左边缘 = 屏幕右边缘）
+            // 保留 2px 在屏内，保证窗口被视为可见、SetForegroundWindow 更容易成功
+            let start_x = (x + ((w as f32) * (1.0 - from)).round() as i32).min(x + w - 2);
+            unsafe {
+                native::show_panel_window(self.hwnd as native::HWND, start_x, y, w, h, true);
+            }
+        } else {
+            self.slide_from = 1.0;
+            self.slide_t = 1.0;
+            self.slide_start = Instant::now();
+            self.slide_dur = Duration::ZERO;
+            unsafe {
+                native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, true);
+            }
+        }
+        self.last_topmost = Instant::now();
         ctx.request_repaint();
     }
 
     fn hide_panel(&mut self, ctx: &Context) {
+        if !self.visible || self.closing {
+            return;
+        }
+        // 收起时取消正在进行的录制，避免热键一直处于暂停状态
+        if self.recording.is_some() {
+            self.recording = None;
+            self.pad_capture_seen = 0;
+            self.pad_capture_raw = 0;
+            if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+                cfg.suspended = false;
+            }
+            input::reload_hotkeys(&self.hotkey_hwnd);
+        }
+        if theme::animations_enabled() && self.slide_t > 0.02 {
+            self.closing = true;
+            self.slide_from = self.slide_t;
+            self.slide_start = Instant::now();
+            self.slide_dur = Duration::from_millis(((150.0 * self.slide_t).max(60.0)) as u64);
+            ctx.request_repaint();
+        } else {
+            self.finish_hide(ctx);
+        }
+    }
+
+    fn finish_hide(&mut self, ctx: &Context) {
         if self.hwnd != 0 {
             let (_, _, w, h) = Self::panel_geometry();
             unsafe {
-                native::set_no_activate(self.hwnd as native::HWND, false);
                 native::hide_panel_window(self.hwnd as native::HWND, w, h);
             }
         }
-        let cc_active = self.companion.present;
         self.visible = false;
-        self.pinned = false;
-        self.cc_forced = false;
-        self.recording = None;
-        if cc_active {
-            // 用户手动关掉面板：本控制中心会话内不再自动弹出，等控制中心关闭后复位
-            self.cc_suppressed = true;
+        self.closing = false;
+        self.slide_t = 0.0;
+        self.slide_from = 0.0;
+        if self.prev_fg != 0 {
+            native::restore_foreground(self.prev_fg);
+            self.prev_fg = 0;
         }
         ctx.request_repaint();
     }
 
-    /// 根据「是否联动控制中心 / 是否在录制」同步窗口的 NOACTIVATE 状态，并在联动时压到置顶带最上层。
-    fn sync_link_window(&mut self) {
-        if self.hwnd == 0 {
+    fn toggle_panel(&mut self, ctx: &Context) {
+        if self.visible && !self.closing {
+            self.hide_panel(ctx);
+        } else {
+            self.show_panel(ctx);
+        }
+    }
+
+    /// 每帧推进面板滑入 / 滑出动画；同时低频重新置顶，确保覆盖任务栏。
+    fn tick_panel_anim(&mut self, ctx: &Context) {
+        if self.hwnd == 0 || !self.visible {
             return;
         }
-        let no_act = self.visible && self.companion.present && self.recording.is_none();
-        let h = self.hwnd as native::HWND;
-        unsafe {
-            native::set_no_activate(h, no_act);
-            if self.visible && self.companion.present {
-                native::assert_panel_topmost(h);
+        let (x, y, w, _h) = Self::panel_geometry();
+        if self.closing || self.slide_t < 1.0 {
+            let anim = theme::animations_enabled();
+            let to = if self.closing { 0.0 } else { 1.0 };
+            let t = if anim && !self.slide_dur.is_zero() {
+                (self.slide_start.elapsed().as_secs_f32() * 1000.0
+                    / self.slide_dur.as_millis().max(1) as f32)
+                    .min(1.0)
+            } else {
+                1.0
+            };
+            let e = if self.closing {
+                ease_in_out(t)
+            } else {
+                ease_out_cubic(t)
+            };
+            let v = (self.slide_from + (to - self.slide_from) * e).clamp(0.0, 1.0);
+            self.slide_t = v;
+            let cur_x = x + ((w as f32) * (1.0 - v)).round() as i32;
+            unsafe {
+                native::move_panel_window(self.hwnd as native::HWND, cur_x, y);
+            }
+            if t >= 1.0 {
+                if self.closing {
+                    self.finish_hide(ctx);
+                    return;
+                }
+                self.slide_t = 1.0;
+                unsafe {
+                    native::move_panel_window(self.hwnd as native::HWND, x, y);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(15));
             }
         }
-        self.last_topmost = Instant::now();
-    }
-
-    /// 联动控制中心且面板没有键盘焦点时，改用后台 Raw Input 做键盘导航。
-    fn raw_keys_active(&self) -> bool {
-        self.visible
-            && self.companion.present
-            && self.recording.is_none()
-            && self.hwnd != 0
-            && native::foreground_window() != self.hwnd
-    }
-
-    fn handle_raw_key(&mut self, vk: u32, ctx: &Context) {
-        if !self.raw_keys_active() {
-            return;
+        if self.visible && self.last_topmost.elapsed() >= Duration::from_millis(400) {
+            unsafe {
+                native::assert_topmost(self.hwnd as native::HWND);
+            }
+            self.last_topmost = Instant::now();
         }
-        let ia = match vk {
-            0x26 => InputAction::Dir(NavDir::Up),
-            0x28 => InputAction::Dir(NavDir::Down),
-            0x25 => InputAction::Dir(NavDir::Left),
-            0x27 => InputAction::Dir(NavDir::Right),
-            0x0D | 0x20 => InputAction::Accept,
-            0x1B => InputAction::Back,
-            0x09 | 0x22 => InputAction::PageNext,
-            0x21 => InputAction::PagePrev,
-            0x74 => InputAction::Refresh,
-            0x59 => InputAction::AuxY,
-            0x31 => InputAction::GotoPage(Page::Home),
-            0x32 => InputAction::GotoPage(Page::Fridge),
-            0x33 => InputAction::GotoPage(Page::Limiter),
-            0x34 => InputAction::GotoPage(Page::Macros),
-            0x35 => InputAction::GotoPage(Page::Settings),
-            _ => return,
-        };
-        self.handle_input(ia, ctx);
-        ctx.request_repaint();
+    }
+
+    fn sync_hotkey_cfg(&self) {
+        if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+            cfg.freeze_mods = self.settings.freeze_mods;
+            cfg.freeze_key = self.settings.freeze_key;
+            cfg.limit_mods = self.settings.limit_mods;
+            cfg.limit_key = self.settings.limit_key;
+            cfg.panel_mods = self.settings.panel_mods;
+            cfg.panel_key = self.settings.panel_key;
+            cfg.panel_pad_mask = self.settings.panel_pad_mask;
+            cfg.panel_pad_alt_mask = self.settings.panel_pad_alt_mask;
+        }
     }
 
     // ------------------------------------------------------------ 状态小工具
@@ -504,11 +581,19 @@ impl App {
 
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
+            let dir = if page.index() > self.page.index() { 1.0 } else { -1.0 };
             self.page = page;
+            self.page_slide = if theme::animations_enabled() {
+                Some((Instant::now(), dir))
+            } else {
+                None
+            };
             self.scroll_fridge = 0.0;
             self.scroll_macro = 0.0;
             if self.recording.is_some() {
                 self.recording = None;
+                self.pad_capture_seen = 0;
+                self.pad_capture_raw = 0;
                 if let Ok(mut cfg) = self.hotkey_cfg.lock() {
                     cfg.suspended = false;
                 }
@@ -518,6 +603,8 @@ impl App {
                 self.macro_editing = None;
                 self.macro_modal = None;
                 self.macro_delay_modal = None;
+                self.last_macro_editing = false;
+                self.macro_view_anim = None;
             }
             self.nav.reset_base();
             let f = self.default_focus(page);
@@ -703,12 +790,20 @@ impl App {
                 HotkeyEvent::Limit => {
                     self.action_limit(ctx);
                 }
-                HotkeyEvent::RegisterFailed { freeze } => {
+                HotkeyEvent::TogglePanel => {
+                    // 录制热键时忽略刚入队的呼出事件，避免面板被误收起
+                    if self.recording.is_none() {
+                        self.toggle_panel(ctx);
+                    }
+                }
+                HotkeyEvent::RegisterFailed(kind) => {
+                    let name = match kind {
+                        HotkeyKind::Freeze => "冻结",
+                        HotkeyKind::Limit => "锁帧",
+                        HotkeyKind::Panel => "呼出面板",
+                    };
                     self.toast(
-                        format!(
-                            "{}热键被其它程序占用，请在设置页重新录制",
-                            if freeze { "冻结" } else { "锁帧" }
-                        ),
+                        format!("{}热键被其它程序占用，请在设置页重新录制", name),
                         true,
                     );
                 }
@@ -724,9 +819,6 @@ impl App {
                         .unwrap_or_else(|| "未知磁贴".to_string());
                     self.toast(format!("磁贴快捷键被占用或无效：{}", desc), true);
                 }
-                HotkeyEvent::PanelKey(vk) => {
-                    self.handle_raw_key(vk, ctx);
-                }
             }
         }
 
@@ -734,42 +826,10 @@ impl App {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Toggle => {
-                    if self.visible {
-                        self.hide_panel(ctx);
-                    } else {
-                        self.show_panel(ctx, false);
-                    }
+                    self.toggle_panel(ctx);
                 }
                 TrayEvent::Exit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-        }
-
-        // ---- 控制中心联动 ----
-        let mut cc_latest: Option<CompanionInfo> = None;
-        while let Ok(info) = self.cc_rx.try_recv() {
-            cc_latest = Some(info);
-        }
-        if let Some(info) = cc_latest {
-            let was_present = self.companion.present;
-            self.companion = info;
-            let now = self.companion.present;
-            if !now {
-                self.cc_suppressed = false;
-            }
-            if now && !was_present {
-                if self.settings.cc_link && !self.cc_suppressed && !self.visible {
-                    self.show_panel(ctx, true);
-                } else if self.visible {
-                    self.sync_link_window();
-                }
-            } else if !now && was_present {
-                if self.cc_forced && self.visible && !self.pinned && self.recording.is_none() {
-                    self.hide_panel(ctx);
-                } else {
-                    self.cc_forced = false;
-                    self.sync_link_window();
                 }
             }
         }
@@ -792,7 +852,18 @@ impl App {
         while let Ok(a) = self.pad_rx.try_recv() {
             pads.push(a);
         }
+        let pad_recording = matches!(self.recording, Some(RecordTarget::PanelPad(_)));
         for a in pads {
+            if !self.visible || self.closing || pad_recording {
+                continue;
+            }
+            if self.recording.is_some() {
+                // 键盘热键录制期间：手柄只保留 B 取消，其余忽略，避免误操作底层界面
+                if a == PadAction::B {
+                    self.handle_input(InputAction::Back, ctx);
+                }
+                continue;
+            }
             if suppress_pad {
                 continue;
             }
@@ -841,6 +912,9 @@ impl App {
     }
 
     fn handle_back(&mut self, ctx: &Context) {
+        if self.closing {
+            return;
+        }
         if self.recording.is_some() {
             self.cancel_recording(ctx);
             return;
@@ -868,6 +942,9 @@ impl App {
     }
 
     fn process_keyboard(&mut self, ctx: &Context) {
+        if self.closing {
+            return;
+        }
         // ---- 录制热键模式：只关心按键事件本身 ----
         if let Some(target) = self.recording {
             let evs: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
@@ -892,6 +969,9 @@ impl App {
                     self.cancel_recording(ctx);
                     break;
                 }
+                if matches!(target, RecordTarget::PanelPad(_)) {
+                    continue; // 手柄录制时忽略其它键盘按键
+                }
                 let Some(vk) = key_to_vk(key) else {
                     continue;
                 };
@@ -906,13 +986,19 @@ impl App {
                             continue;
                         }
                     }
+                    RecordTarget::PanelKey => {
+                        if !macros::key_trigger_valid(m, vk) {
+                            self.toast("呼出快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
+                            continue;
+                        }
+                    }
                     RecordTarget::MacroTrigger => {
                         if !macros::key_trigger_valid(m, vk) {
                             self.toast("磁贴快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
                             continue;
                         }
                     }
-                    RecordTarget::MacroKey(_) => {}
+                    RecordTarget::MacroKey(_) | RecordTarget::PanelPad(_) => {}
                 }
                 self.apply_recording(target, m, vk, ctx);
                 break;
@@ -976,24 +1062,31 @@ impl App {
 
     fn start_recording(&mut self, target: RecordTarget, ctx: &Context) {
         self.recording = Some(target);
+        self.pad_capture_seen = 0;
+        self.pad_capture_raw = 0;
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
             cfg.suspended = true;
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
-        // 录制需要键盘焦点：退出 NOACTIVATE 并激活面板窗口
         if self.hwnd != 0 {
             unsafe {
-                native::set_no_activate(self.hwnd as native::HWND, false);
-                let _ = native::SetForegroundWindow(self.hwnd as native::HWND);
+                native::force_foreground(self.hwnd as native::HWND);
             }
         }
-        self.toast("按下新的组合键（需含 Ctrl / Alt / Shift），Esc 取消", false);
+        let tip = match target {
+            RecordTarget::PanelPad(_) => "同时按下新的手柄组合键（2 个键以上），松开自动保存，Esc 取消",
+            RecordTarget::PanelKey => "按下新的键盘呼出快捷键，Esc 取消",
+            _ => "按下新的组合键（需含 Ctrl / Alt / Shift），Esc 取消",
+        };
+        self.toast(tip, false);
         ctx.request_repaint();
     }
 
     fn cancel_recording(&mut self, ctx: &Context) {
         let target = self.recording;
         self.recording = None;
+        self.pad_capture_seen = 0;
+        self.pad_capture_raw = 0;
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
             cfg.suspended = false;
         }
@@ -1004,10 +1097,77 @@ impl App {
                 self.nav.reset_base();
                 self.nav.focus(ids::MACRO_TRIG_RECORD);
             }
-            _ => {}
+            Some(RecordTarget::Freeze) => {
+                self.nav.focus(ids::SET_HOTKEY_FREEZE);
+            }
+            Some(RecordTarget::Limit) => {
+                self.nav.focus(ids::SET_HOTKEY_LIMIT);
+            }
+            Some(RecordTarget::PanelKey) => {
+                self.nav.focus(ids::SET_HOTKEY_PANEL_KEY);
+            }
+            Some(RecordTarget::PanelPad(0)) => {
+                self.nav.focus(ids::SET_HOTKEY_PANEL_PAD);
+            }
+            Some(RecordTarget::PanelPad(_)) => {
+                self.nav.focus(ids::SET_HOTKEY_PANEL_PAD2);
+            }
+            None => {}
         }
-        self.sync_link_window();
         self.toast("已取消录制", false);
+        ctx.request_repaint();
+    }
+
+    /// 手柄组合键录制：轮询 XInput 原始按键位，累计本次按下的所有键，全部松开后校验并保存。
+    fn poll_pad_recording(&mut self, ctx: &Context) {
+        let Some(RecordTarget::PanelPad(slot)) = self.recording else {
+            return;
+        };
+        let raw = input::read_pad_raw().unwrap_or(0);
+        if raw != 0 {
+            self.pad_capture_seen |= raw;
+            self.pad_capture_raw = raw;
+            ctx.request_repaint();
+        } else if self.pad_capture_raw != 0 {
+            self.pad_capture_raw = 0;
+            let mask = self.pad_capture_seen;
+            self.pad_capture_seen = 0;
+            if mask == macros::PAD_B {
+                // 掌机没有键盘时可单独按 B 取消录制
+                self.cancel_recording(ctx);
+            } else if store::pad_hotkey_valid(mask) {
+                self.apply_pad_recording(slot, mask, ctx);
+            } else {
+                self.toast("手柄快捷键需同时按 2 个按键（或单独 L3 / R3），请重新按下", true);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_pad_recording(&mut self, slot: usize, mask: u32, ctx: &Context) {
+        if slot == 0 {
+            self.settings.panel_pad_mask = mask;
+        } else {
+            self.settings.panel_pad_alt_mask = mask;
+        }
+        self.settings.save();
+        self.recording = None;
+        self.pad_capture_seen = 0;
+        self.pad_capture_raw = 0;
+        self.sync_hotkey_cfg();
+        if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+            cfg.suspended = false;
+        }
+        input::reload_hotkeys(&self.hotkey_hwnd);
+        self.nav.focus(if slot == 0 {
+            ids::SET_HOTKEY_PANEL_PAD
+        } else {
+            ids::SET_HOTKEY_PANEL_PAD2
+        });
+        self.toast(
+            format!("手柄呼出快捷键已保存：{}", store::format_pad_hotkey(mask)),
+            false,
+        );
         ctx.request_repaint();
     }
 
@@ -1021,6 +1181,11 @@ impl App {
                 self.settings.limit_mods = mods;
                 self.settings.limit_key = vk;
             }
+            RecordTarget::PanelKey => {
+                self.settings.panel_mods = mods;
+                self.settings.panel_key = vk;
+            }
+            RecordTarget::PanelPad(_) => return,
             RecordTarget::MacroTrigger => {
                 if let Some(mid) = self.macro_editing {
                     if let Some(m) = self.macro_store.get_mut(mid) {
@@ -1032,10 +1197,12 @@ impl App {
                     cfg.suspended = false;
                 }
                 self.save_macros(ctx);
+                self.sync_hotkey_cfg();
+                input::reload_hotkeys(&self.hotkey_hwnd);
                 self.nav.reset_base();
                 self.nav.focus(ids::MACRO_TRIG_RECORD);
-                self.sync_link_window();
                 self.toast(format!("磁贴快捷已绑定：{}", store::format_hotkey(mods, vk)), false);
+                ctx.request_repaint();
                 return;
             }
             RecordTarget::MacroKey(idx) => {
@@ -1051,34 +1218,39 @@ impl App {
                     cfg.suspended = false;
                 }
                 self.save_macros(ctx);
+                self.sync_hotkey_cfg();
+                input::reload_hotkeys(&self.hotkey_hwnd);
                 self.focus_action_row(idx);
-                self.sync_link_window();
                 self.toast(format!("键盘操作已设为：{}", store::format_hotkey(mods, vk)), false);
+                ctx.request_repaint();
                 return;
             }
         }
         self.settings.save();
+        self.recording = None;
+        self.pad_capture_seen = 0;
+        self.pad_capture_raw = 0;
+        self.sync_hotkey_cfg();
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
-            cfg.freeze_mods = self.settings.freeze_mods;
-            cfg.freeze_key = self.settings.freeze_key;
-            cfg.limit_mods = self.settings.limit_mods;
-            cfg.limit_key = self.settings.limit_key;
             cfg.suspended = false;
         }
-        self.recording = None;
         input::reload_hotkeys(&self.hotkey_hwnd);
-        self.sync_link_window();
-        self.toast(
-            format!(
-                "热键已保存：{}",
-                if target == RecordTarget::Freeze {
-                    self.settings.freeze_hotkey_text()
-                } else {
-                    self.settings.limit_hotkey_text()
-                }
-            ),
-            false,
-        );
+        let msg = match target {
+            RecordTarget::Freeze => {
+                self.nav.focus(ids::SET_HOTKEY_FREEZE);
+                format!("热键已保存：{}", self.settings.freeze_hotkey_text())
+            }
+            RecordTarget::Limit => {
+                self.nav.focus(ids::SET_HOTKEY_LIMIT);
+                format!("热键已保存：{}", self.settings.limit_hotkey_text())
+            }
+            RecordTarget::PanelKey => {
+                self.nav.focus(ids::SET_HOTKEY_PANEL_KEY);
+                format!("呼出快捷键已保存：{}", self.settings.panel_hotkey_text())
+            }
+            _ => String::new(),
+        };
+        self.toast(msg, false);
         ctx.request_repaint();
     }
 
@@ -1145,28 +1317,40 @@ impl App {
 
             ids::SET_HOTKEY_FREEZE => self.start_recording(RecordTarget::Freeze, ctx),
             ids::SET_HOTKEY_LIMIT => self.start_recording(RecordTarget::Limit, ctx),
+            ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
+            ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad(0), ctx),
+            ids::SET_HOTKEY_PANEL_PAD2 => self.start_recording(RecordTarget::PanelPad(1), ctx),
+            ids::SET_ANIMATIONS => {
+                self.settings.animations = !self.settings.animations;
+                self.settings.save();
+                theme::set_animations(self.settings.animations);
+                if !self.settings.animations {
+                    // 关闭动画：立即结束进行中的过渡
+                    self.page_slide = None;
+                    self.macro_view_anim = None;
+                    if self.visible && !self.closing {
+                        let (x, y, _, _) = Self::panel_geometry();
+                        unsafe {
+                            native::move_panel_window(self.hwnd as native::HWND, x, y);
+                        }
+                        self.slide_t = 1.0;
+                    }
+                }
+                let on = self.settings.animations;
+                self.toast(
+                    if on {
+                        "已开启动画效果"
+                    } else {
+                        "已关闭动画效果（瞬时切换，占用更低）"
+                    },
+                    false,
+                );
+            }
             ids::SET_OPEN_DATA => {
                 let dir = store::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 self.toast(format!("已打开数据目录：{}", dir.display()), false);
-            }
-            ids::SET_CC_LINK => {
-                self.settings.cc_link = !self.settings.cc_link;
-                self.settings.save();
-                if !self.settings.cc_link && self.cc_forced {
-                    // 关闭联动时保留当前面板，转为手动展开
-                    self.cc_forced = false;
-                    self.pinned = true;
-                }
-                self.toast(
-                    if self.settings.cc_link {
-                        "已开启：呼出 ROG 控制中心时右侧自动展开工具箱"
-                    } else {
-                        "已关闭控制中心联动（仍可点托盘图标展开）"
-                    },
-                    false,
-                );
             }
             ids::SET_EXIT => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1210,15 +1394,36 @@ impl App {
         );
 
         self.draw_header(ui, ctx, header);
-        match self.page {
-            Page::Home => self.page_home(ui, content),
-            Page::Fridge => self.page_fridge(ui, content),
-            Page::Limiter => self.page_limiter(ui, content),
-            Page::Macros => self.page_macros(ui, ctx, content),
-            Page::Settings => self.page_settings(ui, content),
+
+        // 页面切换：轻量横向滑入（约 0.18s，纯坐标偏移，不额外分配纹理）
+        let mut page_dx = 0.0;
+        if let Some((start, dir)) = self.page_slide {
+            let t = (start.elapsed().as_secs_f32() / 0.18).min(1.0);
+            if t >= 1.0 {
+                self.page_slide = None;
+            } else {
+                page_dx = dir * (1.0 - ease_out_cubic(t)) * 26.0;
+                ctx.request_repaint_after(Duration::from_millis(15));
+            }
         }
+        let page_area = if page_dx.abs() > 0.05 {
+            content.translate(egui::vec2(page_dx, 0.0))
+        } else {
+            content
+        };
+        if page_dx.abs() > 0.05 {
+            ui.set_clip_rect(content);
+        }
+        match self.page {
+            Page::Home => self.page_home(ui, page_area),
+            Page::Fridge => self.page_fridge(ui, page_area),
+            Page::Limiter => self.page_limiter(ui, page_area),
+            Page::Macros => self.page_macros(ui, ctx, page_area),
+            Page::Settings => self.page_settings(ui, page_area),
+        }
+        ui.set_clip_rect(full);
         self.draw_bottom_nav(ui, ctx, nav_rect);
-        self.draw_toast(&p, nav_rect, content);
+        self.draw_toast(&p, nav_rect, content, ctx);
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
@@ -1237,18 +1442,13 @@ impl App {
             bold(16.0),
             TEXT,
         );
-        let (sub, sub_color) = if self.companion.present && self.settings.cc_link {
-            ("已联动控制中心 · 不抢焦点，可同时操作", BLUE)
-        } else {
-            ("GAME TOOLBOX · HANDHELD EXTENSION", TEXT3)
-        };
         text_elided(
             &p,
             Pos2::new(rect.left() + 27.0, rect.top() + 40.0),
             Align2::LEFT_CENTER,
-            sub,
+            "GAME TOOLBOX · HANDHELD EXTENSION",
             prop(8.6),
-            sub_color,
+            TEXT3,
             rect.width() - 27.0 - 56.0,
         );
 
@@ -1304,25 +1504,28 @@ impl App {
             let focused = self.nav.register(*id, r);
             let active = self.page == *page;
             let hovered = resp.hovered();
-            if active || hovered {
-                p.rect_filled(r, Rounding::same(9.0), if active { CARD2 } else { CARD });
+            let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", *id)), active, 0.16);
+            let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
+            let bg_t = active_t.max(hover_t * 0.65);
+            if bg_t > 0.01 {
+                let nav_bg = Color32::from_rgb(0x0B, 0x0D, 0x10);
+                let target_bg = if active { CARD2 } else { CARD };
+                p.rect_filled(r, Rounding::same(9.0), mix(nav_bg, target_bg, bg_t));
             }
-            if active {
-                // 顶部 ROG 红指示条
+            if active_t > 0.01 {
+                // 顶部 ROG 红指示条（随激活状态展开）
+                let bw = 30.0 * (0.35 + 0.65 * active_t);
                 let bar = Rect::from_min_size(
-                    Pos2::new(r.center().x - 15.0, r.top() + 2.0),
-                    egui::vec2(30.0, 3.0),
+                    Pos2::new(r.center().x - bw / 2.0, r.top() + 2.0),
+                    egui::vec2(bw, 3.0),
                 );
-                p.rect_filled(bar, Rounding::same(1.5), ROG_RED);
+                p.rect_filled(bar, Rounding::same(1.5), alpha(ROG_RED, (255.0 * active_t) as u8));
             }
-            let color = if active {
-                TEXT
-            } else if focused || hovered {
-                TEXT2
-            } else {
-                TEXT3
-            };
-            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 23.0), 11.0, if active { ROG_RED } else { color }, 1.9);
+            let focus_t = if focused { 1.0 } else { 0.0 };
+            let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.6);
+            let color = mix(TEXT3, TEXT, text_t);
+            let icon_color = mix(color, ROG_RED, active_t);
+            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 23.0), 11.0, icon_color, 1.9);
             p.text(
                 Pos2::new(r.center().x, r.top() + 44.0),
                 Align2::CENTER_CENTER,
@@ -1338,13 +1541,36 @@ impl App {
         }
     }
 
-    fn draw_toast(&self, p: &egui::Painter, nav_rect: Rect, content: Rect) {
+    fn draw_toast(&self, p: &egui::Painter, nav_rect: Rect, content: Rect, ctx: &Context) {
         let Some((text, error, at)) = &self.status else {
             return;
         };
-        if at.elapsed() > Duration::from_millis(4200) {
+        let elapsed = at.elapsed();
+        if elapsed > Duration::from_millis(4200) {
             return;
         }
+        let (t_in, t_out) = if animations_enabled() {
+            let t_in = ease_out_cubic((elapsed.as_secs_f32() / 0.16).min(1.0));
+            let t_out = if elapsed > Duration::from_millis(3980) {
+                (1.0 - ((elapsed.as_secs_f32() - 3.98) / 0.22).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (t_in, t_out)
+        } else {
+            (1.0, 1.0)
+        };
+        let opacity = (t_in * t_out).clamp(0.0, 1.0);
+        if opacity <= 0.01 {
+            if elapsed > Duration::from_millis(150) {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+            return;
+        }
+        let dy = (1.0 - t_in) * 10.0;
+        let mut pp = p.clone();
+        pp.set_opacity(opacity);
+        let p = &pp;
         let max_w = content.width() - 8.0;
         let tw = p
             .layout_no_wrap(text.clone(), prop(11.5), TEXT)
@@ -1353,7 +1579,7 @@ impl App {
             .min(max_w - 44.0);
         let w = (tw + 44.0).clamp(120.0, max_w);
         let r = Rect::from_min_size(
-            Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 50.0),
+            Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 50.0 + dy),
             egui::vec2(w, 40.0),
         );
         let (bg, border, fg) = if *error {
@@ -1403,6 +1629,27 @@ impl App {
                 "请按下新的组合键（需包含 Ctrl / Alt / Shift / Win 至少一个）",
                 "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
             ),
+            RecordTarget::PanelKey => (
+                "录制 · 键盘呼出快捷键".to_string(),
+                self.settings.panel_hotkey_text(),
+                "按下新的键盘呼出组合键（Ctrl / Alt / Shift / Win 修饰，或 F1–F24）",
+                "Esc 或手柄 B 取消 · 录制期间原快捷键暂时停用",
+            ),
+            RecordTarget::PanelPad(slot) => {
+                let cur = if self.pad_capture_seen != 0 {
+                    store::format_pad_hotkey(self.pad_capture_seen)
+                } else if slot == 0 {
+                    self.settings.panel_pad_text()
+                } else {
+                    self.settings.panel_pad_alt_text()
+                };
+                (
+                    "录制 · 手柄呼出组合键".to_string(),
+                    cur,
+                    "同时按下 2 个或以上手柄按键（如 LB+RB、查看+菜单），全部松开自动保存",
+                    "Esc 或单独按 B 取消 · 录制期间原呼出键暂时停用",
+                )
+            }
             RecordTarget::MacroTrigger => {
                 let cur = self
                     .macro_editing
@@ -1432,6 +1679,14 @@ impl App {
             }
         };
         p.text(Pos2::new(card.left() + 20.0, card.top() + 32.0), Align2::LEFT_CENTER, &title, bold(15.0), TEXT);
+        // 录制指示灯（呼吸闪烁；录制时本来就是 15ms 一帧，几乎不增加开销）
+        let sec = ctx.input(|i| i.time) as f32;
+        let pulse = 0.45 + 0.55 * (0.5 + 0.5 * (sec * 6.0).sin());
+        p.circle_filled(
+            Pos2::new(card.right() - 26.0, card.top() + 32.0),
+            5.0,
+            alpha(ROG_RED, (255.0 * pulse) as u8),
+        );
         p.text(
             Pos2::new(card.left() + 20.0, card.top() + 60.0),
             Align2::LEFT_CENTER,
@@ -1573,21 +1828,19 @@ impl eframe::App for App {
             }
         }
 
-        // 1) 异步结果 / 热键 / 托盘 / 控制中心联动 / 手柄事件
+        // 1) 异步结果 / 热键 / 托盘 / 手柄事件
         self.poll_async(ctx);
 
-        // 1.5) 联动控制中心时持续把面板压在置顶带最上层（覆盖层的全屏透明窗口不能拦截右侧面板的点击 / 触摸）
-        if self.visible && self.companion.present && self.hwnd != 0 {
-            if self.last_topmost.elapsed() >= Duration::from_millis(130) {
-                unsafe {
-                    native::assert_panel_topmost(self.hwnd as native::HWND);
-                }
-                self.last_topmost = Instant::now();
-            }
+        // 1.2) 面板滑入 / 滑出动画 + 覆盖任务栏的周期性置顶
+        self.tick_panel_anim(ctx);
+
+        // 1.3) 手柄呼出组合键录制（轮询原始 XInput 按键位）
+        if self.recording.is_some() {
+            self.poll_pad_recording(ctx);
         }
 
-        // 2) 键盘输入（面板可见时）
-        if self.visible {
+        // 2) 键盘输入（面板可见且不在收起动画中）
+        if self.visible && !self.closing {
             self.process_keyboard(ctx);
         }
 
@@ -1608,18 +1861,28 @@ impl eframe::App for App {
             }
         }
 
-        // 4) 隐藏状态：不绘制，只保留低频心跳
+        // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
             let fast = self.limiter.active || self.limiter.busy || self.fridge.busy;
             ctx.request_repaint_after(Duration::from_millis(if fast { 250 } else { 900 }));
             return;
         }
-
-        // 刚展开的那一帧等 winit 处理完 SetWindowPos 的 WM_SIZE，避免按旧尺寸画一帧
-        if self.just_shown {
-            self.just_shown = false;
-            ctx.request_repaint();
+        if self.closing {
+            ctx.request_repaint_after(Duration::from_millis(15));
             return;
+        }
+
+        // 记录弹窗出现时刻，用于弹窗入场动画
+        let mk = if self.macro_modal.is_some() {
+            1
+        } else if self.macro_delay_modal.is_some() {
+            2
+        } else {
+            0
+        };
+        if mk != self.modal_kind {
+            self.modal_kind = mk;
+            self.modal_open_at = Instant::now();
         }
 
         // 5) 绘制
@@ -1639,7 +1902,22 @@ impl eframe::App for App {
             self.handle_action(id, ctx);
         }
 
-        // 7) 下一帧调度：操作后短时加快刷新，静置时降频
+        // 7) 下一帧调度：动画 / 录制时 15ms 一帧；操作后短时加快；静置时降频到 450ms，降低占用
+        let toast_anim = self
+            .status
+            .as_ref()
+            .map(|(_, _, at)| {
+                let e = at.elapsed();
+                e < Duration::from_millis(260)
+                    || (e > Duration::from_millis(3950) && e < Duration::from_millis(4260))
+            })
+            .unwrap_or(false);
+        let modal_anim = self.modal_kind != 0
+            && self.modal_open_at.elapsed() < Duration::from_millis(220);
+        let animating = self.page_slide.is_some()
+            || self.macro_view_anim.is_some()
+            || toast_anim
+            || modal_anim;
         let hot = self.limiter.active
             || self.limiter.busy
             || self.fridge.busy
@@ -1651,9 +1929,8 @@ impl eframe::App for App {
                 .as_ref()
                 .map(|(_, _, at)| at.elapsed() < Duration::from_millis(4300))
                 .unwrap_or(false);
-        let linked = self.visible && self.companion.present;
-        let delay = if linked {
-            140
+        let delay = if self.recording.is_some() || animating {
+            15
         } else if hot {
             200
         } else {

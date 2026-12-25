@@ -209,6 +209,7 @@ pub struct MSG {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    pub fn GetCurrentThreadId() -> u32;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, size: *mut u32) -> BOOL;
     pub fn GetProcessTimes(
@@ -316,6 +317,9 @@ extern "system" {
     pub fn ShowWindowAsync(h: HWND, cmd: i32) -> BOOL;
     pub fn GetForegroundWindow() -> HWND;
     pub fn SetForegroundWindow(h: HWND) -> BOOL;
+    pub fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: BOOL) -> BOOL;
+    pub fn BringWindowToTop(h: HWND) -> BOOL;
+    pub fn SetActiveWindow(h: HWND) -> HWND;
     pub fn OpenThread(access: u32, inherit: BOOL, tid: u32) -> HANDLE;
     pub fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
     pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
@@ -943,7 +947,6 @@ pub fn shell_execute_minimized(exe: &str, dir: &str) -> bool {
 }
 // ============================================================ 托盘图标 / 窗口样式（v4.1 掌机扩展模式）
 
-pub const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const HWND_TOPMOST: HWND = -1isize as HWND;
 pub const SWP_NOSIZE: u32 = 0x0001;
@@ -952,6 +955,7 @@ pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const SWP_NOOWNERZORDER: u32 = 0x0200;
 
 pub const NIM_ADD: u32 = 0;
 pub const NIM_MODIFY: u32 = 1;
@@ -1143,29 +1147,6 @@ pub fn configure_tool_window(h: HWND) {
     }
 }
 
-/// 打开 / 关闭窗口的 WS_EX_NOACTIVATE（控制中心联动模式下不抢焦点）。
-pub fn set_no_activate(h: HWND, on: bool) {
-    if h.is_null() {
-        return;
-    }
-    unsafe {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as i32;
-        let new_ex = if on { ex | WS_EX_NOACTIVATE } else { ex & !WS_EX_NOACTIVATE };
-        if new_ex != ex {
-            SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-    }
-}
-
 /// 当前前台窗口句柄（0 表示无）。
 pub fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() as isize }
@@ -1176,7 +1157,7 @@ pub fn restore_foreground(prev: isize) {
     unsafe {
         let cur = GetForegroundWindow();
         let me = find_window_by_title("GameToolboxPanel");
-        if cur != me && cur != std::ptr::null_mut() {
+        if cur != me && !cur.is_null() {
             // 前台已经不是我们，不用抢
             return;
         }
@@ -1186,6 +1167,25 @@ pub fn restore_foreground(prev: isize) {
         }
         if !target.is_null() {
             SetForegroundWindow(target);
+        }
+    }
+}
+
+/// 强制把面板窗口带到前台并拿到键盘焦点（绕过 Windows 前台锁：手柄组合键不产生输入事件时也能激活）。
+pub fn force_foreground(h: HWND) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+        let me_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != me_tid && AttachThreadInput(me_tid, fg_tid, 1) != 0;
+        BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        SetActiveWindow(h);
+        if attached {
+            AttachThreadInput(me_tid, fg_tid, 0);
         }
     }
 }
@@ -1209,7 +1209,7 @@ extern "system" {
     pub fn GetSystemMetrics(index: i32) -> i32;
 }
 
-/// 主显示器工作区（物理像素，已排除任务栏）。
+/// 主显示器工作区（物理像素，已排除任务栏；启动动画用）。
 pub fn work_area() -> RECT {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe {
@@ -1220,35 +1220,57 @@ pub fn work_area() -> RECT {
             0,
         );
         if ok == 0 || r.right <= r.left || r.bottom <= r.top {
-            r = RECT {
-                left: 0,
-                top: 0,
-                right: GetSystemMetrics(0),
-                bottom: GetSystemMetrics(1),
-            };
+            r = full_screen_rect();
         }
     }
     r
 }
 
-/// 把面板窗口贴到指定物理像素位置并置顶显示；no_activate=true 时不抢前台焦点。
-pub fn show_panel_window(h: HWND, x: i32, y: i32, w: i32, hgt: i32, no_activate: bool) {
-    if h.is_null() {
-        return;
-    }
+/// 主显示器完整区域（物理像素，包含底部任务栏）：面板贴右侧 100% 高并置顶时覆盖任务栏。
+pub fn full_screen_rect() -> RECT {
     unsafe {
-        let mut flags = SWP_SHOWWINDOW;
-        if no_activate {
-            flags |= SWP_NOACTIVATE;
-        }
-        SetWindowPos(h, HWND_TOPMOST, x, y, w, hgt, flags);
-        if !no_activate {
-            let _ = SetForegroundWindow(h);
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(0).max(1),
+            bottom: GetSystemMetrics(1).max(1),
         }
     }
 }
 
-/// 隐藏面板到屏幕外（取消置顶，避免挡到屏幕外之外的东西不需要关心，但保持不抢焦点）。
+/// 把面板窗口贴到指定物理像素位置并置顶显示；activate=true 时把键盘焦点给面板。
+pub fn show_panel_window(h: HWND, x: i32, y: i32, w: i32, hgt: i32, activate: bool) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let flags = SWP_SHOWWINDOW | if activate { 0 } else { SWP_NOACTIVATE };
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, hgt, flags | SWP_NOOWNERZORDER);
+        if activate {
+            force_foreground(h);
+        }
+    }
+}
+
+/// 滑动动画期间只移动窗口位置（不改尺寸 / 不改变置顶带顺序 / 不抢焦点）。
+pub fn move_panel_window(h: HWND, x: i32, y: i32) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 隐藏面板到屏幕外（取消置顶）。
 pub fn hide_panel_window(h: HWND, keep_w: i32, keep_h: i32) {
     if h.is_null() {
         return;
@@ -1266,85 +1288,8 @@ pub fn hide_panel_window(h: HWND, keep_w: i32, keep_h: i32) {
     }
 }
 
-/// 把窗口直接放到屏幕外（保留可见状态，保证后台心跳与锁帧监控不断）。
-pub fn park_window_offscreen(h: HWND, x: i32, y: i32) {
-    if h.is_null() {
-        return;
-    }
-    unsafe {
-        SetWindowPos(
-            h,
-            std::ptr::null_mut(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-/// 隐藏面板后恢复焦点到先前窗口（如游戏 / 控制中心）。
-pub fn give_back_focus(prev: isize) {
-    restore_foreground(prev);
-}
-
-
-// ============================================================ v4.3 控制中心联动共存：Raw Input 键盘 + 置顶保持
-
-pub const WM_INPUT: u32 = 0x00FF;
-pub const RIDEV_INPUTSINK: u32 = 0x0000_0100;
-pub const RID_INPUT: u32 = 0x1000_0003;
-pub const RIM_TYPEKEYBOARD: u32 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RAWINPUTDEVICE {
-    pub us_usage_page: u16,
-    pub us_usage: u16,
-    pub dw_flags: u32,
-    pub hwnd_target: HWND,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RAWINPUTHEADER {
-    pub dw_type: u32,
-    pub dw_size: u32,
-    pub h_device: *mut c_void,
-    pub w_param: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct RAWKEYBOARD {
-    pub make_code: u16,
-    pub flags: u16,
-    pub reserved: u16,
-    pub vkey: u16,
-    pub message: u32,
-    pub extra_information: u32,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    pub fn RegisterRawInputDevices(
-        p_raw_input_devices: *const RAWINPUTDEVICE,
-        ui_num_devices: u32,
-        cb_size_device: u32,
-    ) -> BOOL;
-    pub fn GetRawInputData(
-        h_raw_input: HANDLE,
-        ui_command: u32,
-        p_data: *mut c_void,
-        pcb_size: *mut u32,
-        cb_size_header: u32,
-    ) -> u32;
-}
-
-/// 重新把面板提到置顶带最上层（不抢焦点、不改位置尺寸）。
-/// 联动 ROG 控制中心时，其覆盖层可能也是置顶窗口；定时调用可保证右侧面板始终压在最上面，点击 / 触摸才不会被它拦截。
-pub fn assert_panel_topmost(h: HWND) {
+/// 重新把面板压到置顶带最上层（不移动、不抢焦点）：盖住任务栏等其它置顶窗口。
+pub fn assert_topmost(h: HWND) {
     if h.is_null() {
         return;
     }
@@ -1356,7 +1301,7 @@ pub fn assert_panel_topmost(h: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }

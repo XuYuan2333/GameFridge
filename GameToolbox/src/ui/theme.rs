@@ -1,8 +1,9 @@
 //! 视觉主题（配色 / 字体 / 自绘图标）与几何焦点导航（手柄 / 方向键）。
 use egui::{
-    Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Rounding,
-    Shape, Stroke,
+    Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Pos2,
+    Rect, Rounding, Shape, Stroke,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 // ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
@@ -78,6 +79,38 @@ pub fn hairline(p: &Painter, x0: f32, x1: f32, y: f32) {
 /// 全局字体放大系数（v4.3）：掌机小屏上原始字号偏小，统一放大到 1.2×；
 /// 所有字号都走 `prop` / `bold`，因此各页面的布局数值按「基准字号 × 1.2」预留空间即可。
 pub const FONT_SCALE: f32 = 1.2;
+
+/// 动画总开关（设置页同步）：关闭后 hover / 切换 / 弹窗 / 显隐全部瞬间完成，进一步降低占用。
+static ANIMATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_animations(on: bool) {
+    ANIMATIONS_ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn animations_enabled() -> bool {
+    ANIMATIONS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// 带开关的 bool 动画：关闭动画时直接返回目标值，不申请重绘。
+pub fn anim_bool(ctx: &Context, id: Id, target: bool, secs: f32) -> f32 {
+    if animations_enabled() {
+        ctx.animate_bool_with_time(id, target, secs)
+    } else if target {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+}
+
+pub fn ease_in_out(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
 
 pub fn prop(size: f32) -> FontId {
     FontId::new(size * FONT_SCALE, FontFamily::Proportional)
@@ -225,9 +258,7 @@ pub fn text_wrapped(p: &Painter, pos: Pos2, s: &str, font: FontId, color: Color3
 
 /// 焦点视觉：外侧柔光环 + 内侧亮描边（不使用任何模糊特效，纯两个圆角矩形描边）。
 pub fn focus_ring(ui: &egui::Ui, p: &Painter, id: u64, rect: Rect, radius: f32, focused: bool) {
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(egui::Id::new(("focus_anim", id)), focused, 0.06);
+    let t = anim_bool(ui.ctx(), Id::new(("focus_anim", id)), focused, 0.07);
     if t <= 0.01 {
         return;
     }

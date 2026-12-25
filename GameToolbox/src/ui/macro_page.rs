@@ -6,6 +6,7 @@ use super::*;
 use crate::macros::{self, MacroAction, MouseButton, Trigger, KEY_PRESETS, MAX_ACTIONS, PAD_CHOICES};
 use crate::store::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui};
+use std::time::{Duration, Instant};
 
 const DELAY_PRESETS: [u32; 4] = [100, 200, 300, 500];
 const DELAY_PRESET_BASE: u64 = 0x3A00_0100;
@@ -36,20 +37,18 @@ fn chip(
     if clicked {
         nav.focus(id);
     }
-    let fill = if selected {
-        mix(CARD3, accent, 0.22)
-    } else if hovered || focused {
-        CARD_HOVER
-    } else {
-        CARD2
-    };
-    let border = if selected {
-        accent
-    } else if focused {
-        FOCUS_BORDER
-    } else {
-        BORDER
-    };
+    let hover_t = anim_bool(ui.ctx(), Id::new(("chip_hover", id)), hovered, 0.09);
+    let sel_t = anim_bool(ui.ctx(), Id::new(("chip_sel", id)), selected, 0.13);
+    let focus_t = if focused { 1.0 } else { 0.0 };
+    let fill = mix(mix(CARD2, CARD_HOVER, hover_t.max(focus_t * 0.6)), accent, 0.22 * sel_t);
+    let border = alpha(
+        mix(
+            mix(BORDER, FOCUS_BORDER, focus_t.max(hover_t * 0.5)),
+            accent,
+            sel_t,
+        ),
+        255,
+    );
     p.rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0_f32, border));
     text_elided(
         p,
@@ -57,7 +56,7 @@ fn chip(
         Align2::CENTER_CENTER,
         label,
         if selected { bold(11.5) } else { prop(11.5) },
-        if selected { Color32::WHITE } else { TEXT2 },
+        mix(TEXT2, Color32::WHITE, sel_t),
         rect.width() - 6.0,
     );
     focus_ring(ui, p, id, rect, 8.0, focused);
@@ -442,16 +441,45 @@ impl App {
     // ============================================================ 页面入口
 
     pub fn page_macros(&mut self, ui: &mut Ui, ctx: &Context, area: Rect) {
+        // 列表 <-> 编辑页切换：轻量横向滑入（16ms 帧，仅 ~0.16s）
+        let editing_now = self
+            .macro_editing
+            .map(|mid| self.macro_store.get(mid).is_some())
+            .unwrap_or(false);
+        if editing_now != self.last_macro_editing {
+            self.last_macro_editing = editing_now;
+            self.macro_view_anim = if animations_enabled() {
+                Some((Instant::now(), if editing_now { 1.0 } else { -1.0 }))
+            } else {
+                None
+            };
+        }
+        let mut view_dx = 0.0;
+        if let Some((start, dir)) = self.macro_view_anim {
+            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.0);
+            if t >= 1.0 {
+                self.macro_view_anim = None;
+            } else {
+                view_dx = dir * (1.0 - ease_out_cubic(t)) * 22.0;
+                ctx.request_repaint_after(Duration::from_millis(15));
+            }
+        }
+        let view_area = if view_dx.abs() > 0.05 {
+            area.translate(egui::vec2(view_dx, 0.0))
+        } else {
+            area
+        };
         if let Some(mid) = self.macro_editing {
             if self.macro_store.get(mid).is_some() {
-                self.draw_macro_editor(ui, ctx, area, mid);
+                self.draw_macro_editor(ui, ctx, view_area, mid);
             } else {
                 self.macro_editing = None;
-                self.draw_macro_list(ui, ctx, area);
+                self.draw_macro_list(ui, ctx, view_area);
             }
         } else {
-            self.draw_macro_list(ui, ctx, area);
+            self.draw_macro_list(ui, ctx, view_area);
         }
+        // 弹窗使用未偏移的 area
         if self.macro_modal.is_some() {
             self.draw_action_modal(ui, ctx, area);
         }
@@ -954,7 +982,18 @@ impl App {
         let is_key = matches!(action, MacroAction::Key { .. });
         let cw = (area.width() - 24.0).max(260.0);
         let card_h = if is_key { 424.0 } else { 312.0 };
-        let card = Rect::from_center_size(area.center(), egui::vec2(cw, card_h));
+        let t = if animations_enabled() && self.modal_kind == 1 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
 
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
@@ -964,7 +1003,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_size(area.size());
                 let p = ui.painter().clone();
-                p.rect_filled(area, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, 214));
+                p.rect_filled(area, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8));
                 // 吃掉底层点击
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF0), Sense::click());
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
@@ -1041,7 +1080,18 @@ impl App {
         let Some((idx, ms)) = self.macro_delay_modal else { return };
         let cw = (area.width() - 24.0).max(260.0);
         let card_h = 268.0;
-        let card = Rect::from_center_size(area.center(), egui::vec2(cw, card_h));
+        let t = if animations_enabled() && self.modal_kind == 2 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
         Area::new(Id::new("macro_delay_modal"))
@@ -1050,7 +1100,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_size(area.size());
                 let p = ui.painter().clone();
-                p.rect_filled(area, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, 214));
+                p.rect_filled(area, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8));
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF1), Sense::click());
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(AMBER, 180)));
 
