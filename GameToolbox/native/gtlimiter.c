@@ -43,9 +43,11 @@ typedef struct GtlState {
     LONG     dllReady;     /* 20 1 = 钩子已装好                    (DLL) */
     LONG     dllError;     /* 24 0 成功 / 1 无共享内存 / 2 建交换链失败 / 3 改虚表失败 / 4 钩子地址异常 (DLL) */
     LONG     hookedApi;    /* 28 bit0 Present, bit1 Present1, bit2 D3D9Present (DLL) */
-    LONGLONG frameCount;   /* 32 已提交的帧数（仅限帧生效期间累加） (DLL) */
+    LONGLONG frameCount;   /* 32 已提交的帧数（限帧或监控会话期间累加） (DLL) */
     LONG     fpsX10;       /* 40 保留：DLL 侧实时帧率 x10          (DLL) */
     LONG     pad;          /* 44 */
+    LONG     frameWrite;          /* 48 帧间隔环形缓冲累计写入次数（uint32 回绕） (DLL) */
+    DWORD    frameTimesUs[256];   /* 52 最近 256 帧的呈现间隔（微秒） (DLL) */
 } GtlState;
 #pragma pack(pop)
 
@@ -66,6 +68,7 @@ static LARGE_INTEGER g_qpf;
 static LARGE_INTEGER g_qpcBase;
 static double    g_nextDeadline = 0.0;
 static int       g_lastFps = 0;
+static double    g_lastFrameTime = 0.0;
 
 typedef HRESULT (WINAPI *PFN_Present)(void *self, UINT sync, UINT flags);
 typedef HRESULT (WINAPI *PFN_Present1)(void *self, UINT sync, UINT flags, const void *params);
@@ -86,14 +89,28 @@ static double NowSeconds(void)
     return (double)(c.QuadPart - g_qpcBase.QuadPart) / (double)g_qpf.QuadPart;
 }
 
+/* 记录每一帧的呈现间隔并累加帧数：限帧模式与「仅监控」模式（targetFps 无效）都工作。 */
+static void RecordFrame(GtlState *s, double now)
+{
+    if (g_lastFrameTime > 0.0) {
+        double dt = now - g_lastFrameTime;
+        /* 挂起/切出后第一帧间隔可能很大，丢弃异常间隔，避免污染 p99 */
+        if (dt >= 0.0001 && dt < 1.0) {
+            LONG w = s->frameWrite;
+            s->frameTimesUs[(DWORD)w & 255u] = (DWORD)(dt * 1000000.0);
+            InterlockedExchange(&s->frameWrite, w + 1);
+        }
+    }
+    g_lastFrameTime = now;
+    InterlockedIncrement64(&s->frameCount);
+}
+
 /* 所有 hook 都在游戏渲染线程上执行：只做 P/Invoke 级操作，不分配内存、不加锁。 */
 static void Pace(void)
 {
     GtlState *s = g_state;
     if (!s) return;
 
-    LONG fps = s->targetFps;
-    if (fps < 5 || fps > 1000) { g_lastFps = 0; g_nextDeadline = 0.0; return; }
     if (s->gamePid != (LONG)g_pid) return;
     if (s->hookPid != (LONG)g_pid) return;
 
@@ -102,28 +119,35 @@ static void Pace(void)
     if ((DWORD)(nowTick - hb) > GTL_HB_TIMEOUT) return;
 
     double now = NowSeconds();
-    if (fps != g_lastFps) { g_lastFps = (int)fps; g_nextDeadline = now; }
-    if (g_nextDeadline == 0.0) g_nextDeadline = now;
+    LONG fps = s->targetFps;
+    if (fps >= 5 && fps <= 1000) {
+        if (fps != g_lastFps) { g_lastFps = (int)fps; g_nextDeadline = now; }
+        if (g_nextDeadline == 0.0) g_nextDeadline = now;
 
-    double interval = 1.0 / (double)fps;
-    if (now - g_nextDeadline > 0.050) g_nextDeadline = now; /* 卡顿/切场景后重新对齐 */
-    g_nextDeadline += interval;
+        double interval = 1.0 / (double)fps;
+        if (now - g_nextDeadline > 0.050) g_nextDeadline = now; /* 卡顿/切场景后重新对齐 */
+        g_nextDeadline += interval;
 
-    double wait = g_nextDeadline - now;
-    if (wait > 0.0025) {
-        double ms = (wait - 0.0025) * 1000.0;
-        if (ms > 0.5) Sleep((DWORD)ms);
+        double wait = g_nextDeadline - now;
+        if (wait > 0.0025) {
+            double ms = (wait - 0.0025) * 1000.0;
+            if (ms > 0.5) Sleep((DWORD)ms);
+        }
+
+        for (;;) {
+            double t = NowSeconds();
+            double rem = g_nextDeadline - t;
+            if (rem <= 0.0) break;
+            if (rem > 0.0004) Sleep(0);
+            else YieldProcessor();
+        }
+        now = NowSeconds();
+    } else {
+        g_lastFps = 0;
+        g_nextDeadline = 0.0;
     }
 
-    for (;;) {
-        double t = NowSeconds();
-        double rem = g_nextDeadline - t;
-        if (rem <= 0.0) break;
-        if (rem > 0.0004) Sleep(0);
-        else YieldProcessor();
-    }
-
-    InterlockedIncrement64(&s->frameCount);
+    RecordFrame(s, now);
 }
 
 static HRESULT WINAPI Hooked_Present(void *self, UINT sync, UINT flags)

@@ -6,6 +6,7 @@ pub mod theme;
 pub mod widgets;
 
 use crate::audio;
+use crate::cpu_tune::CpuTune;
 use crate::fridge::{FridgeResult, FridgeService};
 use crate::input::{self, HotkeyCfg, HotkeyEvent, HotkeyKind, PadAction, SharedHotkeyCfg, TrayEvent};
 use crate::limiter::{rtss, FrameLimiter, LimitBackend};
@@ -30,6 +31,7 @@ pub mod ids {
     pub const NAV_SETTINGS: u64 = 4;
     pub const PANEL_HIDE: u64 = 5;
     pub const NAV_MACROS: u64 = 6;
+    pub const NAV_CPU: u64 = 7;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
@@ -74,6 +76,16 @@ pub mod ids {
     pub const MACRO_ADD_FILE: u64 = 62;
     pub const MACRO_FILE_REPLACE: u64 = 63;
     pub const MACRO_EDIT_MODE: u64 = 64;
+    pub const CPU_AUTO_TOGGLE: u64 = 65;
+    pub const CPU_RETUNE: u64 = 66;
+    pub const MACRO_MODAL_VK: u64 = 67;
+    pub const MACRO_TRIG_VK: u64 = 68;
+    pub const VK_CANCEL: u64 = 69;
+
+    pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
+    pub const CPU_MHZ_BASE: u64 = 0x3C00_0000;
+    pub const VK_MOD_BASE: u64 = 0x3D00_0000;
+    pub const VK_KEY_BASE: u64 = 0x3E00_0000;
 
     pub const MACRO_TILE_BASE: u64 = 0x3000_0000;
     pub const MACRO_DEL_BASE: u64 = 0x3100_0000;
@@ -120,7 +132,24 @@ pub mod ids {
     pub fn macro_mouse_opt(idx: usize) -> u64 {
         MACRO_MOUSE_OPT_BASE + idx as u64
     }
+    pub fn cpu_core(cores: u8) -> u64 {
+        CPU_CORE_BASE + cores as u64
+    }
+    pub fn cpu_mhz(idx: usize) -> u64 {
+        CPU_MHZ_BASE + idx as u64
+    }
+    pub fn vk_mod(bit_idx: usize) -> u64 {
+        VK_MOD_BASE + bit_idx as u64
+    }
+    pub fn vk_key(idx: usize) -> u64 {
+        VK_KEY_BASE + idx as u64
+    }
     /// 0..0x1000 范围内视为动态磁贴 id（静态 id 都 < 100）
+    pub fn is_vk_item(id: u64) -> bool {
+        id == VK_CANCEL
+            || (id >= VK_MOD_BASE && id < VK_MOD_BASE + 0x100)
+            || (id >= VK_KEY_BASE && id < VK_KEY_BASE + 0x1000)
+    }
     pub fn dyn_off(id: u64, base: u64) -> Option<usize> {
         if id >= base && id < base + 0x1000 {
             Some((id - base) as usize)
@@ -154,6 +183,7 @@ pub enum Page {
     Home,
     Fridge,
     Limiter,
+    Cpu,
     Macros,
     Settings,
 }
@@ -164,16 +194,18 @@ impl Page {
             Page::Home => 0,
             Page::Fridge => 1,
             Page::Limiter => 2,
-            Page::Macros => 3,
-            Page::Settings => 4,
+            Page::Cpu => 3,
+            Page::Macros => 4,
+            Page::Settings => 5,
         }
     }
     pub fn from_index(i: i32) -> Page {
-        match i.rem_euclid(5) {
+        match i.rem_euclid(6) {
             0 => Page::Home,
             1 => Page::Fridge,
             2 => Page::Limiter,
-            3 => Page::Macros,
+            3 => Page::Cpu,
+            4 => Page::Macros,
             _ => Page::Settings,
         }
     }
@@ -224,6 +256,7 @@ pub struct App {
     pub monitor: Monitor,
     pub fridge: FridgeService,
     pub limiter: FrameLimiter,
+    pub cpu_tune: CpuTune,
     pub nav: Nav,
     pub page: Page,
 
@@ -280,6 +313,10 @@ pub struct App {
     pub macro_modal: Option<usize>,
     /// 延迟动作弹窗：(下标, 草稿毫秒)
     pub macro_delay_modal: Option<(usize, u32)>,
+    /// 虚拟键盘弹窗的目标（磁贴键盘触发 / 键盘动作）；None = 未打开
+    pub vk_modal: Option<RecordTarget>,
+    /// 虚拟键盘已选中的修饰键位掩码（MOD_*）
+    pub vk_mods: u32,
     macro_rx: mpsc::Receiver<MacroFire>,
     pub last_pad_macro: Instant,
 
@@ -317,6 +354,7 @@ impl App {
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
+        let cpu_tune = CpuTune::new();
 
         let (pad_tx, pad_rx) = mpsc::channel::<PadAction>();
 
@@ -354,6 +392,7 @@ impl App {
             monitor,
             fridge: FridgeService::default(),
             limiter,
+            cpu_tune,
             nav: Nav::new(),
             page: Page::Home,
             status: None,
@@ -390,6 +429,8 @@ impl App {
             scroll_macro: 0.0,
             macro_modal: None,
             macro_delay_modal: None,
+            vk_modal: None,
+            vk_mods: 0,
             macro_rx,
             last_pad_macro: Instant::now() - Duration::from_secs(5),
             recording: None,
@@ -435,6 +476,7 @@ impl App {
                 }
             }
             Page::Limiter => ids::LIMIT_TOGGLE,
+            Page::Cpu => ids::CPU_AUTO_TOGGLE,
             Page::Macros => {
                 if self.macro_editing.is_some() {
                     if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
@@ -559,6 +601,8 @@ impl App {
         // 收起时清掉弹窗 / 编辑器临时状态，下次打开回到干净的当前页
         self.macro_modal = None;
         self.macro_delay_modal = None;
+        self.vk_modal = None;
+        self.vk_mods = 0;
         self.macro_editing = None;
         self.macro_edit_mode = false;
         self.last_macro_editing = false;
@@ -801,6 +845,8 @@ impl App {
                 self.macro_edit_mode = false;
                 self.macro_modal = None;
                 self.macro_delay_modal = None;
+                self.vk_modal = None;
+                self.vk_mods = 0;
                 self.last_macro_editing = false;
                 self.macro_view_anim = None;
             }
@@ -847,6 +893,11 @@ impl App {
                 };
                 self.limiter.set_backend(next, &mut self.settings);
                 self.toast(format!("锁帧引擎已切换为「{}」", next.label()), false);
+            }
+            Page::Cpu => {
+                let target = self.monitor.target().cloned();
+                self.cpu_tune.retune(&mut self.settings, target.as_ref());
+                self.drain_cpu_toasts();
             }
             Page::Macros => {
                 // Y：在磁贴列表页切换「编辑模式」（上方编辑 / 下方删除；B 退出）
@@ -1044,6 +1095,8 @@ impl App {
         self.suppress_freeze_click = false;
         self.macro_modal = None;
         self.macro_delay_modal = None;
+        self.vk_modal = None;
+        self.vk_mods = 0;
         self.macro_editing = None;
         self.last_macro_editing = false;
         self.recording = None;
@@ -1417,7 +1470,17 @@ impl App {
         }
         match ia {
             InputAction::Dir(d) => {
+                let before = self.nav.current();
                 if self.nav.navigate(d) {
+                    // 虚拟键盘弹窗：方向键焦点始终留在键盘内部，避免跳到下层控件
+                    if self.vk_modal.is_some() {
+                        let cur = self.nav.current().unwrap_or(0);
+                        if !ids::is_vk_item(cur) {
+                            if let Some(b) = before {
+                                self.nav.focus(b);
+                            }
+                        }
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -1466,6 +1529,19 @@ impl App {
         // 冰箱结束任务确认框：B 取消
         if self.fridge_close_confirm.is_some() {
             self.cancel_fridge_close(ctx);
+            return;
+        }
+        // 虚拟键盘弹窗：B 返回上一层（动作弹窗 / 磁贴编辑页）
+        if self.vk_modal.is_some() {
+            self.vk_modal = None;
+            self.vk_mods = 0;
+            self.nav.reset_base();
+            if self.macro_modal.is_some() {
+                self.nav.focus(ids::MACRO_MODAL_VK);
+            } else {
+                self.nav.focus(ids::MACRO_TRIG_VK);
+            }
+            ctx.request_repaint();
             return;
         }
         // 磁贴动作 / 延迟弹窗：B 关闭弹窗，回到动作行
@@ -1551,6 +1627,15 @@ impl App {
             return;
         }
 
+        // 虚拟键盘打开时：只允许 Esc 返回，避免方向键/数字键穿透到下层页面
+        if self.vk_modal.is_some() {
+            let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+            if esc {
+                self.handle_back(ctx);
+            }
+            return;
+        }
+
         let mut actions: Vec<InputAction> = Vec::new();
         ctx.input(|i| {
             let k = |key: Key| i.key_pressed(key);
@@ -1597,9 +1682,12 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Limiter));
             }
             if k(Key::Num4) {
-                actions.push(InputAction::GotoPage(Page::Macros));
+                actions.push(InputAction::GotoPage(Page::Cpu));
             }
             if k(Key::Num5) {
+                actions.push(InputAction::GotoPage(Page::Macros));
+            }
+            if k(Key::Num6) {
                 actions.push(InputAction::GotoPage(Page::Settings));
             }
         });
@@ -1769,6 +1857,13 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub fn drain_cpu_toasts(&mut self) {
+        let toasts = self.cpu_tune.take_toasts();
+        for (t, err) in toasts {
+            self.toast(t, err);
+        }
+    }
+
     // ------------------------------------------------------------ 动作分发
 
     pub fn handle_action(&mut self, id: u64, ctx: &Context) {
@@ -1795,8 +1890,34 @@ impl App {
             ids::NAV_HOME => self.goto(Page::Home),
             ids::NAV_FRIDGE => self.goto(Page::Fridge),
             ids::NAV_LIMITER => self.goto(Page::Limiter),
+            ids::NAV_CPU => self.goto(Page::Cpu),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
+
+            ids::CPU_AUTO_TOGGLE => {
+                let on = !self.settings.cpu_smart;
+                let target = self.monitor.target().cloned();
+                self.cpu_tune.on_auto_toggled(on, &mut self.settings, target.as_ref());
+                self.drain_cpu_toasts();
+            }
+            ids::CPU_RETUNE => {
+                let target = self.monitor.target().cloned();
+                self.cpu_tune.retune(&mut self.settings, target.as_ref());
+                self.drain_cpu_toasts();
+            }
+            _ if id >= ids::CPU_CORE_BASE && id < ids::CPU_CORE_BASE + 0x100 => {
+                let cores = (id - ids::CPU_CORE_BASE) as u8;
+                let target = self.monitor.target().cloned();
+                self.cpu_tune.apply_manual(Some(cores), None, &mut self.settings, target.as_ref());
+                self.drain_cpu_toasts();
+            }
+            _ if ids::dyn_off(id, ids::CPU_MHZ_BASE).is_some() => {
+                let idx = ids::dyn_off(id, ids::CPU_MHZ_BASE).unwrap_or(0);
+                let mhz = crate::cpu_tune::FREQ_OPTIONS.get(idx).map(|x| x.0).unwrap_or(0);
+                let target = self.monitor.target().cloned();
+                self.cpu_tune.apply_manual(None, Some(mhz), &mut self.settings, target.as_ref());
+                self.drain_cpu_toasts();
+            }
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
             ids::HOME_LIMIT | ids::LIMIT_TOGGLE => self.action_limit(ctx),
@@ -1949,6 +2070,7 @@ impl App {
             Page::Home => self.page_home(ui, page_area),
             Page::Fridge => self.page_fridge(ui, page_area),
             Page::Limiter => self.page_limiter(ui, page_area),
+            Page::Cpu => self.page_cpu(ui, page_area),
             Page::Macros => self.page_macros(ui, ctx, page_area),
             Page::Settings => self.page_settings(ui, page_area),
         }
@@ -2009,14 +2131,15 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let items: [(u64, &str, &str, Page); 5] = [
+        let items: [(u64, &str, &str, Page); 6] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
+            (ids::NAV_CPU, "cpu", "CPU", Page::Cpu),
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let tw = rect.width() / 5.0;
+        let tw = rect.width() / 6.0;
         for (i, (id, icon, label, page)) in items.iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 4.0),
@@ -2378,6 +2501,20 @@ impl App {
                 self.drain_limiter_toasts();
             }
         }
+        // 3.2) 智能 CPU 调度：目标变化 / 调优遥测 / 退出恢复
+        {
+            let target = self.monitor.target().cloned();
+            let frozen_pid = self.monitor.frozen.as_ref().map(|f| f.pid).unwrap_or(0);
+            let fg_pid = crate::padblock::pid_of_window(native::foreground_window());
+            self.cpu_tune.tick(
+                &mut self.settings,
+                target.as_ref(),
+                frozen_pid,
+                fg_pid,
+                &self.limiter,
+            );
+            self.drain_cpu_toasts();
+        }
 
         // 3.5) 启动提示动画：直接在主窗口里用 egui 画，到点自动收回屏外
         if self.splash_mode {
@@ -2387,7 +2524,8 @@ impl App {
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
-            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze;
+            let tuning = self.cpu_tune.is_tuning();
+            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze || tuning;
             let hidden_delay = if self.sleep_after_freeze { 30 } else if fast { 250 } else { 900 };
             ctx.request_repaint_after(Duration::from_millis(hidden_delay));
             return;
@@ -2401,7 +2539,9 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.macro_modal.is_some() {
+        let mk = if self.vk_modal.is_some() {
+            4
+        } else if self.macro_modal.is_some() {
             1
         } else if self.macro_delay_modal.is_some() {
             2
@@ -2439,6 +2579,7 @@ impl App {
         if self.freeze_hold.is_none() {
             self.suppress_freeze_click = false;
         }
+        self.drain_cpu_toasts();
 
         // 7) 下一帧调度：动画 / 录制时 15ms 一帧；操作后短时加快；静置时降频到 450ms，降低占用
         let toast_anim = self
@@ -2463,6 +2604,8 @@ impl App {
             || self.recording.is_some()
             || self.macro_modal.is_some()
             || self.macro_delay_modal.is_some()
+            || self.vk_modal.is_some()
+            || self.cpu_tune.is_tuning()
             || self.fridge_close_confirm.is_some()
             || self
                 .status
@@ -2486,6 +2629,7 @@ impl Drop for App {
     fn drop(&mut self) {
         // 退出工具箱：放行手柄、停止锁帧、把冰箱里的游戏全部解冻（与原 WPF 版行为一致）
         crate::padblock::set_active(false);
+        self.cpu_tune.shutdown();
         self.limiter.shutdown();
         crate::fridge::thaw_all();
     }

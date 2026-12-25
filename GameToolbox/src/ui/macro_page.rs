@@ -12,6 +12,134 @@ use std::time::{Duration, Instant};
 const DELAY_PRESETS: [u32; 4] = [100, 200, 300, 500];
 const DELAY_PRESET_BASE: u64 = 0x3A00_0100;
 
+const VK_MOD_LABELS: [(&str, u32); 4] = [
+    ("Ctrl", MOD_CONTROL),
+    ("Alt", MOD_ALT),
+    ("Shift", MOD_SHIFT),
+    ("Win", MOD_WIN),
+];
+const VK_SPECIAL: [(&str, u32); 6] = [
+    ("Ins", 0x2D),
+    ("Home", 0x24),
+    ("PgUp", 0x21),
+    ("Del", 0x2E),
+    ("End", 0x23),
+    ("PgDn", 0x22),
+];
+const VK_F1: [(&str, u32); 6] = [
+    ("F1", 0x70),
+    ("F2", 0x71),
+    ("F3", 0x72),
+    ("F4", 0x73),
+    ("F5", 0x74),
+    ("F6", 0x75),
+];
+const VK_F2: [(&str, u32); 6] = [
+    ("F7", 0x76),
+    ("F8", 0x77),
+    ("F9", 0x78),
+    ("F10", 0x79),
+    ("F11", 0x7A),
+    ("F12", 0x7B),
+];
+const VK_NUMS: [(&str, u32); 12] = [
+    ("1", 0x31),
+    ("2", 0x32),
+    ("3", 0x33),
+    ("4", 0x34),
+    ("5", 0x35),
+    ("6", 0x36),
+    ("7", 0x37),
+    ("8", 0x38),
+    ("9", 0x39),
+    ("0", 0x30),
+    ("-", 0xBD),
+    ("=", 0xBB),
+];
+const VK_QWERTY: [(&str, u32); 12] = [
+    ("Q", 0x51),
+    ("W", 0x57),
+    ("E", 0x45),
+    ("R", 0x52),
+    ("T", 0x54),
+    ("Y", 0x59),
+    ("U", 0x55),
+    ("I", 0x49),
+    ("O", 0x4F),
+    ("P", 0x50),
+    ("[", 0xDB),
+    ("]", 0xDD),
+];
+const VK_ASDF: [(&str, u32); 11] = [
+    ("A", 0x41),
+    ("S", 0x53),
+    ("D", 0x44),
+    ("F", 0x46),
+    ("G", 0x47),
+    ("H", 0x48),
+    ("J", 0x4A),
+    ("K", 0x4B),
+    ("L", 0x4C),
+    (";", 0xBA),
+    ("'", 0xDE),
+];
+const VK_ZXCV: [(&str, u32); 10] = [
+    ("Z", 0x5A),
+    ("X", 0x58),
+    ("C", 0x43),
+    ("V", 0x56),
+    ("B", 0x42),
+    ("N", 0x4E),
+    ("M", 0x4D),
+    (",", 0xBC),
+    (".", 0xBE),
+    ("/", 0xBF),
+];
+const VK_BOTTOM: [(&str, u32); 7] = [
+    ("Esc", 0x1B),
+    ("Back", 0x08),
+    ("Space", 0x20),
+    ("←", 0x25),
+    ("↑", 0x26),
+    ("↓", 0x28),
+    ("→", 0x27),
+];
+const VK_ROWS: [(&[(&str, u32)], f32); 8] = [
+    (&VK_SPECIAL, 38.0),
+    (&VK_F1, 36.0),
+    (&VK_F2, 36.0),
+    (&VK_NUMS, 34.0),
+    (&VK_QWERTY, 34.0),
+    (&VK_ASDF, 34.0),
+    (&VK_ZXCV, 34.0),
+    (&VK_BOTTOM, 38.0),
+];
+
+fn vk_key_at(idx: usize) -> Option<(&'static str, u32)> {
+    let mut n = 0usize;
+    for (keys, _) in VK_ROWS.iter() {
+        if idx < n + keys.len() {
+            return Some(keys[idx - n]);
+        }
+        n += keys.len();
+    }
+    None
+}
+
+fn vk_mods_preview(mods: u32) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for (label, bit) in VK_MOD_LABELS {
+        if mods & bit != 0 {
+            parts.push(label);
+        }
+    }
+    if parts.is_empty() {
+        "…".to_string()
+    } else {
+        format!("{} + …", parts.join(" + "))
+    }
+}
+
 fn macro_kind_idx(t: &Trigger) -> usize {
     match t {
         Trigger::Key { .. } => 0,
@@ -75,6 +203,7 @@ fn action_visual(a: &MacroAction) -> (&'static str, Color32, Color32) {
 fn is_action_modal(id: u64) -> bool {
     id == ids::MACRO_MODAL_CANCEL
         || id == ids::MACRO_MODAL_CUSTOM
+        || id == ids::MACRO_MODAL_VK
         || id == ids::MACRO_DELAY_MINUS
         || id == ids::MACRO_DELAY_PLUS
         || id == ids::MACRO_DELAY_OK
@@ -85,6 +214,65 @@ fn is_action_modal(id: u64) -> bool {
 
 impl App {
     // ============================================================ 数据与动作
+
+    fn open_vk_modal(&mut self, target: RecordTarget, ctx: &Context) {
+        let prefill = match target {
+            RecordTarget::MacroKey(idx) => self
+                .macro_editing
+                .and_then(|mid| self.macro_store.get(mid))
+                .and_then(|m| m.actions.get(idx))
+                .and_then(|a| match a {
+                    MacroAction::Key { mods, .. } => Some(*mods),
+                    _ => None,
+                }),
+            RecordTarget::MacroTrigger => self
+                .macro_editing
+                .and_then(|mid| self.macro_store.get(mid))
+                .and_then(|m| match m.trigger {
+                    Trigger::Key { mods, .. } => Some(mods),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        self.vk_mods = prefill.unwrap_or(0);
+        self.vk_modal = Some(target);
+        self.nav.reset_base();
+        self.nav.focus(ids::vk_key(0));
+        ctx.request_repaint();
+    }
+
+    fn apply_virtual_key(&mut self, target: RecordTarget, vk: u32, ctx: &Context) {
+        let mods = self.vk_mods;
+        match target {
+            RecordTarget::MacroKey(idx) => {
+                self.vk_modal = None;
+                self.vk_mods = 0;
+                self.macro_modal = None;
+                self.apply_recording(RecordTarget::MacroKey(idx), mods, vk, ctx);
+            }
+            RecordTarget::MacroTrigger => {
+                if !macros::key_trigger_valid(mods, vk) {
+                    self.toast("快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F12", true);
+                    ctx.request_repaint();
+                    return;
+                }
+                self.vk_modal = None;
+                self.vk_mods = 0;
+                self.apply_recording(RecordTarget::MacroTrigger, mods, vk, ctx);
+            }
+            RecordTarget::PanelKey => {
+                if !macros::key_trigger_valid(mods, vk) {
+                    self.toast("快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F12", true);
+                    ctx.request_repaint();
+                    return;
+                }
+                self.vk_modal = None;
+                self.vk_mods = 0;
+                self.apply_recording(RecordTarget::PanelKey, mods, vk, ctx);
+            }
+            RecordTarget::PanelPad => {}
+        }
+    }
 
     pub fn save_macros(&mut self, ctx: &Context) {
         self.macro_store.save();
@@ -225,7 +413,53 @@ impl App {
 
     /// 返回 true 表示 id 属于磁贴页（已处理或已忽略）。
     pub fn handle_macro_action(&mut self, id: u64, ctx: &Context) -> bool {
+        // ---- 虚拟键盘弹窗优先处理 ----
+        if id == ids::VK_CANCEL {
+            if self.vk_modal.is_some() {
+                self.vk_modal = None;
+                self.vk_mods = 0;
+                self.nav.reset_base();
+                self.nav.focus(if self.macro_modal.is_some() {
+                    ids::MACRO_MODAL_VK
+                } else {
+                    ids::MACRO_TRIG_VK
+                });
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        if let Some(bi) = ids::dyn_off(id, ids::VK_MOD_BASE) {
+            if self.vk_modal.is_some() && bi < VK_MOD_LABELS.len() {
+                self.vk_mods ^= VK_MOD_LABELS[bi].1;
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        if let Some(ki) = ids::dyn_off(id, ids::VK_KEY_BASE) {
+            if let Some(target) = self.vk_modal {
+                if let Some((_, vk)) = vk_key_at(ki) {
+                    self.apply_virtual_key(target, vk, ctx);
+                }
+            }
+            return true;
+        }
+        if id == ids::MACRO_MODAL_VK {
+            if let Some(idx) = self.macro_modal {
+                self.open_vk_modal(RecordTarget::MacroKey(idx), ctx);
+            }
+            return true;
+        }
+        if id == ids::MACRO_TRIG_VK {
+            if self.macro_editing.is_some() {
+                self.open_vk_modal(RecordTarget::MacroTrigger, ctx);
+            }
+            return true;
+        }
+
         let modal_open = self.macro_modal.is_some() || self.macro_delay_modal.is_some();
+        if self.vk_modal.is_some() {
+            return true;
+        }
 
         // ---- 弹窗内控件优先 ----
         if id == ids::MACRO_MODAL_CANCEL {
@@ -615,11 +849,15 @@ impl App {
             self.draw_macro_list(ui, ctx, view_area);
         }
         // 弹窗使用未偏移的 area
-        if self.macro_modal.is_some() {
-            self.draw_action_modal(ui, ctx, area);
-        }
-        if self.macro_delay_modal.is_some() {
-            self.draw_delay_modal(ui, ctx, area);
+        if self.vk_modal.is_some() {
+            self.draw_vk_modal(ui, ctx, area);
+        } else {
+            if self.macro_modal.is_some() {
+                self.draw_action_modal(ui, ctx, area);
+            }
+            if self.macro_delay_modal.is_some() {
+                self.draw_delay_modal(ui, ctx, area);
+            }
         }
     }
 
@@ -905,7 +1143,10 @@ impl App {
         let y0 = tabs_y + 44.0;
         match &m.trigger {
             Trigger::Key { mods: _, vk } => {
-                let chip_rect = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0, y0 + 1.0), egui::vec2(cw - 28.0 - 98.0 - 8.0, 42.0));
+                let vk_rect = Rect::from_min_size(Pos2::new(trig_card.right() - 14.0 - 96.0, y0), egui::vec2(96.0, 44.0));
+                let rec_rect = Rect::from_min_size(Pos2::new(vk_rect.left() - 8.0 - 84.0, y0), egui::vec2(84.0, 44.0));
+                let chip_w = (rec_rect.left() - 8.0 - (trig_card.left() + 14.0)).max(80.0);
+                let chip_rect = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0, y0 + 1.0), egui::vec2(chip_w, 42.0));
                 p.rect(chip_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, if *vk == 0 { BORDER } else { BORDER_LIGHT }));
                 let txt = macros::trigger_combo_text(&m.trigger);
                 text_elided(
@@ -917,10 +1158,12 @@ impl App {
                     if *vk == 0 { TEXT3 } else { TEXT },
                     chip_rect.width() - 12.0,
                 );
-                let rec_rect = Rect::from_min_size(Pos2::new(trig_card.right() - 14.0 - 98.0, y0), egui::vec2(98.0, 44.0));
                 let kind = if *vk == 0 { BtnKind::Primary } else { BtnKind::Soft };
                 if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_RECORD, rec_rect, true, kind, Some("bolt"), if *vk == 0 { "录制" } else { "重录" }) {
                     self.pending_actions.push(ids::MACRO_TRIG_RECORD);
+                }
+                if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_VK, vk_rect, true, BtnKind::Soft, Some("tune"), "虚拟键盘") {
+                    self.pending_actions.push(ids::MACRO_TRIG_VK);
                 }
             }
             Trigger::Mouse { button: cur_btn, mods } => {
@@ -1181,9 +1424,14 @@ impl App {
                             clicks.push(ids::macro_preset(i));
                         }
                     }
-                    let custom = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 292.0), egui::vec2(cw - 36.0, 42.0));
-                    if button(ui, &p, nav, ids::MACRO_MODAL_CUSTOM, custom, true, BtnKind::Soft, Some("bolt"), "自定义录制组合键") {
+                    let half_w = (cw - 36.0 - 8.0) / 2.0;
+                    let custom = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 292.0), egui::vec2(half_w, 42.0));
+                    let vk_btn = Rect::from_min_size(Pos2::new(custom.right() + 8.0, card.top() + 292.0), egui::vec2(half_w, 42.0));
+                    if button(ui, &p, nav, ids::MACRO_MODAL_CUSTOM, custom, true, BtnKind::Soft, Some("bolt"), "录制") {
                         clicks.push(ids::MACRO_MODAL_CUSTOM);
+                    }
+                    if button(ui, &p, nav, ids::MACRO_MODAL_VK, vk_btn, true, BtnKind::Primary, Some("tune"), "虚拟键盘") {
+                        clicks.push(ids::MACRO_MODAL_VK);
                     }
                     let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 344.0), egui::vec2(cw - 36.0, 38.0));
                     if button(ui, &p, nav, ids::MACRO_MODAL_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
@@ -1217,6 +1465,113 @@ impl App {
             self.handle_macro_action(cid, ctx);
         }
         let _ = ui;
+    }
+
+    // ============================================================ 虚拟键盘弹窗
+
+    fn draw_vk_modal(&mut self, _ui: &mut Ui, ctx: &Context, area: Rect) {
+        if self.vk_modal.is_none() {
+            return;
+        }
+        let cw = (area.width() - 24.0).max(300.0);
+        let card_h = 494.0;
+        let t = if animations_enabled() && self.modal_kind == 4 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
+        let mods = self.vk_mods;
+        let mut clicks: Vec<u64> = Vec::new();
+        let nav = &mut self.nav;
+        Area::new(Id::new("macro_vk_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(area.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(area.size());
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    area,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 7, (218.0 * t) as u8),
+                );
+                let _ = ui.interact(area, Id::new(0x3AFF_FFF2), Sense::click());
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
+
+                p.text(
+                    Pos2::new(card.left() + 16.0, card.top() + 25.0),
+                    Align2::LEFT_CENTER,
+                    "虚拟键盘",
+                    bold(15.0),
+                    TEXT,
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(card.right() - 16.0, card.top() + 25.0),
+                    Align2::RIGHT_CENTER,
+                    &vk_mods_preview(mods),
+                    bold(12.5),
+                    if mods != 0 { BLUE } else { TEXT3 },
+                    cw - 130.0,
+                );
+
+                let inner = cw - 24.0;
+                // 修饰键
+                let mods_y = card.top() + 48.0;
+                let mh = 40.0;
+                let mgap = 6.0;
+                let mw = (inner - mgap * 3.0) / 4.0;
+                for (i, (label, bit)) in VK_MOD_LABELS.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        Pos2::new(card.left() + 12.0 + i as f32 * (mw + mgap), mods_y),
+                        egui::vec2(mw, mh),
+                    );
+                    let id = ids::vk_mod(i);
+                    if chip(ui, &p, nav, id, r, label, mods & *bit != 0, BLUE) {
+                        clicks.push(id);
+                    }
+                }
+
+                // 键位行
+                let mut y = mods_y + mh + 6.0;
+                let mut key_idx = 0usize;
+                for (keys, kh) in VK_ROWS.iter() {
+                    let n = keys.len() as f32;
+                    let gap = if keys.len() > 8 { 4.0 } else { 6.0 };
+                    let kw = (inner - gap * (n - 1.0)) / n;
+                    let total = n * kw + gap * (n - 1.0);
+                    let x0 = card.center().x - total / 2.0;
+                    for (j, (label, _)) in keys.iter().enumerate() {
+                        let r = Rect::from_min_size(
+                            Pos2::new(x0 + j as f32 * (kw + gap), y),
+                            egui::vec2(kw, *kh),
+                        );
+                        let id = ids::vk_key(key_idx);
+                        if chip(ui, &p, nav, id, r, label, false, BLUE) {
+                            clicks.push(id);
+                        }
+                        key_idx += 1;
+                    }
+                    y += *kh + 6.0;
+                }
+
+                let cancel = Rect::from_min_size(
+                    Pos2::new(card.left() + 12.0, card.top() + card_h - 54.0),
+                    egui::vec2(inner, 40.0),
+                );
+                if button(ui, &p, nav, ids::VK_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
+                    clicks.push(ids::VK_CANCEL);
+                }
+            });
+        for cid in clicks {
+            self.handle_macro_action(cid, ctx);
+        }
     }
 
     // ============================================================ 延迟弹窗

@@ -1,7 +1,8 @@
 //! 与注入到游戏里的 gtlimiter DLL 之间的共享内存（内存映射文件 "Local\GameToolboxLimiter"）。
 //! 布局必须与 native/gtlimiter.c 的 GtlState 一致（pack=1）：
 //!   0 magic(4) | 4 targetFps | 8 gamePid | 12 heartbeatMs | 16 hookPid | 20 dllReady |
-//!   24 dllError | 28 hookedApi | 32 frameCount(8) | 40 fpsX10 | 44 pad
+//!   24 dllError | 28 hookedApi | 32 frameCount(8) | 40 fpsX10 | 44 pad |
+//!   48 frameWrite | 52 frameTimesUs[256]（微秒，环形缓冲）
 use crate::native::{self, HANDLE};
 
 pub const MAP_NAME: &str = "Local\\GameToolboxLimiter";
@@ -18,6 +19,9 @@ pub const OFF_DLL_ERROR: usize = 24;
 pub const OFF_HOOKED_API: usize = 28;
 pub const OFF_FRAME_COUNT: usize = 32;
 pub const OFF_FPS_X10: usize = 40;
+pub const OFF_FRAME_WRITE: usize = 48;
+pub const OFF_FRAME_TIMES: usize = 52;
+pub const FRAME_RING: usize = 256;
 
 pub struct Shm {
     mapping: HANDLE,
@@ -96,6 +100,59 @@ impl Shm {
         self.read_i64(OFF_FRAME_COUNT)
     }
 
+    fn read_u32(&self, off: usize) -> u32 {
+        if self.ptr.is_null() {
+            return 0;
+        }
+        unsafe { std::ptr::read_volatile(self.ptr.add(off) as *const u32) }
+    }
+
+    pub fn frame_write(&self) -> i32 {
+        self.read_i32(OFF_FRAME_WRITE)
+    }
+
+    /// 读取最近最多 256 帧的呈现间隔（微秒）。无数据时返回空。
+    pub fn recent_frame_times(&self) -> Vec<u32> {
+        let written = self.frame_write();
+        if written <= 0 || self.ptr.is_null() {
+            return Vec::new();
+        }
+        let n = (written as usize).min(FRAME_RING);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = (written as usize).wrapping_sub(n).wrapping_add(i) & (FRAME_RING - 1);
+            let v = self.read_u32(OFF_FRAME_TIMES + idx * 4);
+            if v > 0 && v < 1_000_000 {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// 读取从 `start_write`（frame_write 快照）之后写入的帧间隔（最多保留最近 256 条）。
+    /// 只统计当前评估窗口内产生的帧，避免上一档试验残留的慢帧污染 p99。
+    pub fn frame_times_since(&self, start_write: i32) -> Vec<u32> {
+        let end = self.frame_write();
+        if self.ptr.is_null() {
+            return Vec::new();
+        }
+        let avail = (end as u32).wrapping_sub(start_write.max(0) as u32);
+        if avail == 0 {
+            return Vec::new();
+        }
+        let n = (avail as usize).min(FRAME_RING);
+        let base = (end as u32).wrapping_sub(n as u32);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = (base.wrapping_add(i as u32) as usize) & (FRAME_RING - 1);
+            let v = self.read_u32(OFF_FRAME_TIMES + idx * 4);
+            if v > 0 && v < 1_000_000 {
+                out.push(v);
+            }
+        }
+        out
+    }
+
     /// 开始一次新的会话时复位 DLL 状态位（hookPid/dllReady/dllError/hookedApi）。
     pub fn reset_hook_state(&self) {
         self.write_i32(OFF_HOOK_PID, 0);
@@ -106,6 +163,7 @@ impl Shm {
 
     pub fn write_session(&self, game_pid: u32, target_fps: i32) {
         self.write_i64(OFF_FRAME_COUNT, 0);
+        self.write_i32(OFF_FRAME_WRITE, 0);
         self.write_i32(OFF_GAME_PID, game_pid as i32);
         self.write_i32(OFF_TARGET_FPS, target_fps);
         self.touch_heartbeat();

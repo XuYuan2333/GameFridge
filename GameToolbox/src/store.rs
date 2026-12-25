@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.7.1";
+pub const APP_VERSION: &str = "0.8.0";
 /// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合
 const HOTKEY_REV: u32 = 2;
 pub const MIN_FPS: i32 = 10;
@@ -75,6 +75,8 @@ pub struct Settings {
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
+    /// 智能 CPU 控制（自动优化）开关
+    pub cpu_smart: bool,
 }
 
 impl Default for Settings {
@@ -93,6 +95,7 @@ impl Default for Settings {
             panel_pad_mask: PAD_LB | PAD_RB | PAD_START,
             hotkey_rev: HOTKEY_REV,
             animations: true,
+            cpu_smart: true,
         }
     }
 }

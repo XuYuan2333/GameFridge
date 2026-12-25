@@ -18,6 +18,7 @@ pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 // ---------------- 权限位 ----------------
 pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
 pub const PROCESS_SET_QUOTA: u32 = 0x0100;
 pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -1687,5 +1688,142 @@ pub fn assert_topmost(h: HWND) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+
+// ---------------- CPU 亲和性（无驱动限制游戏使用的物理核心） ----------------
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetProcessAffinityMask(
+        h_process: HANDLE,
+        process_mask: *mut usize,
+        system_mask: *mut usize,
+    ) -> BOOL;
+    fn SetProcessAffinityMask(h_process: HANDLE, process_mask: usize) -> BOOL;
+    fn GetLogicalProcessorInformationEx(
+        relationship_type: u32,
+        buffer: *mut c_void,
+        returned_length: *mut u32,
+    ) -> BOOL;
+}
+
+/// 查询当前系统的物理核列表（每个物理核返回其包含的 SMT 逻辑处理器掩码集合）。
+/// 不依赖 WMI / 驱动；单处理器组（Win掌机均为 group 0）内最多 64 个逻辑处理器。
+pub fn physical_core_masks() -> Vec<u64> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut masks: Vec<u64> = Vec::new();
+    unsafe {
+        let mut len: u32 = 0;
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if len >= 8 && len < 1024 * 1024 {
+            let mut buf = vec![0u8; len as usize];
+            if GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+            ) != 0
+            {
+                let mut off = 0usize;
+                while off + 8 <= buf.len() {
+                    let size = u32::from_le_bytes([
+                        buf[off + 4],
+                        buf[off + 5],
+                        buf[off + 6],
+                        buf[off + 7],
+                    ]) as usize;
+                    if size < 8 || off + size > buf.len() {
+                        break;
+                    }
+                    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX:
+                    //   Relationship(4) + Size(4) + PROCESSOR_RELATIONSHIP:
+                    //   Flags(1) + EfficiencyClass(1) + Reserved[20] + GroupCount(2)
+                    //   + GROUP_AFFINITY GroupMask[0] (Mask: usize, Group: u16, Reserved[3])
+                    if size >= 8 + 24 + 8 && off + 32 + std::mem::size_of::<usize>() <= buf.len() {
+                        let group_count = u16::from_le_bytes([buf[off + 30], buf[off + 31]]);
+                        if group_count >= 1 {
+                            let mut mask_bytes = [0u8; 8];
+                            let mb = std::mem::size_of::<usize>();
+                            mask_bytes[..mb].copy_from_slice(&buf[off + 32..off + 32 + mb]);
+                            let mask = usize::from_le_bytes(mask_bytes) as u64;
+                            let group = u16::from_le_bytes([buf[off + 32 + mb], buf[off + 32 + mb + 1]]);
+                            if mask != 0 && group == 0 {
+                                masks.push(mask);
+                            }
+                        }
+                    }
+                    off += size;
+                }
+            }
+        }
+        if masks.is_empty() {
+            // 兜底：用当前进程可见的处理器掩码把每个逻辑处理器当成独立核心（无 SMT 设备也正确）
+            let h = GetCurrentProcess();
+            let mut pm: usize = 0;
+            let mut sm: usize = 0;
+            if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 {
+                let bits = pm as u64;
+                for b in 0..64u32 {
+                    if bits & (1u64 << b) != 0 {
+                        masks.push(1u64 << b);
+                    }
+                }
+            }
+        }
+    }
+    masks
+}
+
+pub fn get_process_affinity(pid: u32) -> Option<usize> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return None;
+        }
+        let mut pm: usize = 0;
+        let mut sm: usize = 0;
+        let ok = GetProcessAffinityMask(h, &mut pm, &mut sm);
+        CloseHandle(h);
+        if ok != 0 { Some(pm) } else { None }
+    }
+}
+
+pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
+    if pid == 0 || mask == 0 {
+        return Err("无效的进程或亲和性掩码".into());
+    }
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            let e = GetLastError();
+            return Err(format!(
+                "无法打开游戏进程（Win32={}）{}",
+                e,
+                if e == 5 { "，请以管理员身份运行工具箱" } else { "" }
+            ));
+        }
+        let ok = SetProcessAffinityMask(h, mask);
+        let err = if ok == 0 { Some(GetLastError()) } else { None };
+        CloseHandle(h);
+        match err {
+            None => Ok(()),
+            Some(e) => Err(format!("设置核心亲和性失败（Win32={}）", e)),
+        }
     }
 }

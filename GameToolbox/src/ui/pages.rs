@@ -1,7 +1,8 @@
-//! ROG Command Center 风格右侧窄面板的四个页面：控制台 / 游戏冰箱 / 帧率锁定 / 设置。
+//! ROG Command Center 风格右侧窄面板页面：控制台 / 游戏冰箱 / 帧率锁定 / CPU / 磁贴 / 设置。
 use super::theme::*;
 use super::widgets::*;
 use super::*;
+use crate::cpu_tune::{CORE_OPTIONS, FREQ_OPTIONS};
 use crate::limiter::rtss;
 use crate::monitor::Monitor;
 use crate::store::{FPS_PRESETS, MAX_FPS, MIN_FPS};
@@ -60,6 +61,59 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
         mix(TEXT2, Color32::WHITE, sel_t),
     );
     focus_ring(ui, p, id, rect, 9.0, focused);
+    clicked
+}
+
+/// CPU 页的选择芯片：支持禁用态与强调色。
+fn choice_tile(
+    ui: &Ui,
+    p: &egui::Painter,
+    nav: &mut Nav,
+    id: u64,
+    rect: Rect,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    accent: Color32,
+) -> bool {
+    let resp = ui.interact(rect, Id::new(id), Sense::click());
+    let focused = nav.register(id, rect);
+    let hovered = enabled && resp.hovered();
+    let clicked = enabled && resp.clicked();
+    if clicked {
+        nav.focus(id);
+    }
+    let hover_t = anim_bool(ui.ctx(), Id::new(("choice_hover", id)), hovered, 0.10);
+    let sel_t = anim_bool(ui.ctx(), Id::new(("choice_sel", id)), selected, 0.14);
+    let base = if enabled { CARD3 } else { CARD };
+    let fill = mix(mix(base, CARD_HOVER, hover_t), accent, 0.22 * sel_t);
+    let border = alpha(
+        mix(
+            mix(
+                BORDER,
+                FOCUS_BORDER,
+                if focused && enabled { 1.0 } else { hover_t * 0.6 },
+            ),
+            accent,
+            sel_t,
+        ),
+        if enabled { 235 } else { 130 },
+    );
+    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+    text_elided(
+        p,
+        Pos2::new(rect.center().x, rect.center().y + 0.5),
+        Align2::CENTER_CENTER,
+        label,
+        if selected { bold(12.5) } else { prop(12.5) },
+        if !enabled {
+            alpha(TEXT3, 140)
+        } else {
+            mix(TEXT2, Color32::WHITE, sel_t)
+        },
+        rect.width() - 6.0,
+    );
+    focus_ring(ui, p, id, rect, 9.0, focused && enabled);
     clicked
 }
 
@@ -884,6 +938,235 @@ impl App {
                 st_card.width() - 32.0,
             );
         }
+    }
+
+    // ============================================================ CPU 智能调度
+
+    pub fn page_cpu(&mut self, ui: &mut Ui, area: Rect) {
+        let p = ui.painter().clone();
+        let body = area;
+        let cw = body.width();
+        let target = self.monitor.target().cloned();
+        let has_target = target.is_some();
+        let auto_on = self.settings.cpu_smart;
+        let mode = self.cpu_tune.mode();
+        let status = self.cpu_tune.status_text();
+        let (sel_cores, sel_mhz) = self.cpu_tune.manual_values(target.as_ref());
+        let all_cores = self.cpu_tune.all_cores();
+        let running = self.cpu_tune.is_tuning();
+
+        // ---------- 当前目标 / 状态卡片 ----------
+        let card = Rect::from_min_size(body.min, egui::vec2(cw, 106.0));
+        let accent = match mode {
+            crate::cpu_tune::CpuMode::Tuning => AMBER,
+            crate::cpu_tune::CpuMode::Unavailable => RED,
+            crate::cpu_tune::CpuMode::Manual => PURPLE,
+            _ => BLUE,
+        };
+        panel_card(&p, card, CARD2, if mode == crate::cpu_tune::CpuMode::Unavailable { alpha(RED, 150) } else { BORDER });
+        let tile_rect = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 16.0), egui::vec2(46.0, 46.0));
+        p.rect_filled(tile_rect, Rounding::same(11.0), alpha(accent, 30));
+        draw_icon(&p, "cpu", tile_rect.center(), 11.5, accent, 2.0);
+
+        let title = target
+            .as_ref()
+            .map(|t| t.display_title())
+            .unwrap_or_else(|| "未检测到游戏".to_string());
+        let sub = if has_target { status.clone() } else { String::new() };
+        let tag: Option<(&str, Color32, Color32, Color32)> = match mode {
+            crate::cpu_tune::CpuMode::Tuning | crate::cpu_tune::CpuMode::WaitFrames => {
+                Some(("计算中", AMBER_BG, AMBER, AMBER))
+            }
+            crate::cpu_tune::CpuMode::Auto => Some(("自动", BLUE_BG, BLUE, BLUE)),
+            crate::cpu_tune::CpuMode::Manual => Some(("手动", PURPLE_BG, PURPLE, PURPLE)),
+            crate::cpu_tune::CpuMode::Unavailable => Some(("不可用", RED_BG, RED, RED)),
+            crate::cpu_tune::CpuMode::Off => Some(("已关闭", CARD3, TEXT2, TEXT2)),
+            crate::cpu_tune::CpuMode::Idle => None,
+        };
+        let text_left = card.left() + 70.0;
+        let reserved = if tag.is_some() { 80.0 } else { 4.0 };
+        let title_y = if sub.is_empty() { card.top() + 53.0 } else { card.top() + 36.0 };
+        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(14.0), TEXT, cw - 70.0 - reserved);
+        if !sub.is_empty() {
+            text_elided(
+                &p,
+                Pos2::new(text_left, card.top() + 63.0),
+                Align2::LEFT_CENTER,
+                &sub,
+                prop(10.5),
+                if mode == crate::cpu_tune::CpuMode::Unavailable { RED } else { TEXT2 },
+                cw - 70.0 - 6.0,
+            );
+        }
+        if let Some((tag_txt, bg, fg, _)) = tag {
+            pill(&p, Pos2::new(card.right() - 12.0, title_y), Align2::RIGHT_CENTER, tag_txt, bg, fg, 9.8);
+        }
+
+        // ---------- 自动优化开关 ----------
+        let auto_card = Rect::from_min_size(Pos2::new(body.left(), card.bottom() + 10.0), egui::vec2(cw, 58.0));
+        panel_card(&p, auto_card, CARD2, BORDER);
+        let ai = Rect::from_min_size(Pos2::new(auto_card.left() + 10.0, auto_card.top() + 10.0), egui::vec2(34.0, 34.0));
+        p.rect_filled(ai, Rounding::same(9.0), BLUE_BG);
+        draw_icon(&p, "bolt", ai.center(), 7.6, BLUE, 1.8);
+        p.text(
+            Pos2::new(auto_card.left() + 54.0, auto_card.center().y),
+            Align2::LEFT_CENTER,
+            "自动优化",
+            bold(13.0),
+            TEXT,
+        );
+        let sw = Rect::from_min_size(Pos2::new(auto_card.right() - 10.0 - 56.0, auto_card.top() + 10.0), egui::vec2(56.0, 38.0));
+        if toggle(ui, &p, &mut self.nav, ids::CPU_AUTO_TOGGLE, sw, auto_on, true) {
+            self.pending_actions.push(ids::CPU_AUTO_TOGGLE);
+        }
+
+        // ---------- 手动：核心数量 ----------
+        let mut y = auto_card.bottom() + 18.0;
+        p.text(Pos2::new(body.left() + 2.0, y), Align2::LEFT_CENTER, "核心", bold(12.0), TEXT2);
+        y += 16.0;
+        let core_opts: Vec<u8> = CORE_OPTIONS
+            .iter()
+            .copied()
+            .filter(|c| *c <= all_cores)
+            .collect();
+        let core_opts = if core_opts.is_empty() { vec![all_cores.max(1)] } else { core_opts };
+        let cgap = 8.0;
+        let ccw = (cw - cgap * (core_opts.len() as f32 - 1.0)) / core_opts.len() as f32;
+        for (i, c) in core_opts.iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(body.left() + i as f32 * (ccw + cgap), y), egui::vec2(ccw, 46.0));
+            let cid = ids::cpu_core(*c);
+            if choice_tile(
+                ui,
+                &p,
+                &mut self.nav,
+                cid,
+                r,
+                &format!("{} 核", c),
+                sel_cores == *c,
+                has_target,
+                PURPLE,
+            ) {
+                self.pending_actions.push(cid);
+            }
+        }
+        y += 46.0 + 18.0;
+
+        // ---------- 手动：最高频率 ----------
+        p.text(Pos2::new(body.left() + 2.0, y), Align2::LEFT_CENTER, "最高频率", bold(12.0), TEXT2);
+        y += 16.0;
+        let fgap = 8.0;
+        let cols = 4.0;
+        let fcw = (cw - fgap * (cols - 1.0)) / cols;
+        let fh = 42.0;
+        for (i, (mhz, label)) in FREQ_OPTIONS.iter().enumerate() {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            let r = Rect::from_min_size(
+                Pos2::new(body.left() + col * (fcw + fgap), y + row * (fh + fgap)),
+                egui::vec2(fcw, fh),
+            );
+            let mid = ids::cpu_mhz(i);
+            let text = if *mhz == 0 {
+                "不限".to_string()
+            } else {
+                format!("{} GHz", label)
+            };
+            if choice_tile(
+                ui,
+                &p,
+                &mut self.nav,
+                mid,
+                r,
+                &text,
+                sel_mhz == *mhz,
+                has_target,
+                BLUE,
+            ) {
+                self.pending_actions.push(mid);
+            }
+        }
+        let rows = ((FREQ_OPTIONS.len() + 3) / 4) as f32;
+        y += rows * (fh + fgap) + 4.0;
+
+        // ---------- 重新优化 ----------
+        let retune_rect = Rect::from_min_size(Pos2::new(body.left(), y), egui::vec2(cw, 46.0));
+        let retune_enabled = has_target && auto_on && !running;
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::CPU_RETUNE,
+            retune_rect,
+            retune_enabled,
+            if retune_enabled { BtnKind::Primary } else { BtnKind::Soft },
+            Some(if running { "clock" } else { "refresh" }),
+            if running { "计算中…" } else { "重新优化" },
+        ) {
+            self.pending_actions.push(ids::CPU_RETUNE);
+        }
+
+        // ---------- 当前数值卡片 ----------
+        let st_top = retune_rect.bottom() + 10.0;
+        let st_card = Rect::from_min_size(Pos2::new(body.left(), st_top), egui::vec2(cw, (body.bottom() - st_top).max(116.0)));
+        panel_card(
+            &p,
+            st_card,
+            if mode == crate::cpu_tune::CpuMode::Unavailable { mix(CARD2, RED_BG, 0.55) } else { CARD2 },
+            if mode == crate::cpu_tune::CpuMode::Unavailable { alpha(RED, 140) } else { BORDER },
+        );
+        let st_color = match mode {
+            crate::cpu_tune::CpuMode::Auto => GREEN,
+            crate::cpu_tune::CpuMode::Manual => PURPLE,
+            crate::cpu_tune::CpuMode::Tuning | crate::cpu_tune::CpuMode::WaitFrames => AMBER,
+            crate::cpu_tune::CpuMode::Unavailable => RED,
+            _ => TEXT3,
+        };
+        let y0 = st_card.top() + ((st_card.height() - 100.0) / 2.0).max(8.0);
+        p.circle_filled(Pos2::new(st_card.left() + 18.0, y0 + 16.0), 4.5, st_color);
+        text_elided(
+            &p,
+            Pos2::new(st_card.left() + 31.0, y0 + 16.0),
+            Align2::LEFT_CENTER,
+            &status,
+            bold(12.0),
+            if mode == crate::cpu_tune::CpuMode::Unavailable { RED } else { TEXT },
+            st_card.width() - 46.0,
+        );
+        let mid_y = y0 + 60.0;
+        let half = st_card.width() / 2.0;
+        p.text(
+            Pos2::new(st_card.left() + 18.0, mid_y),
+            Align2::LEFT_CENTER,
+            format!("{} 核", sel_cores),
+            bold(24.0),
+            if has_target { TEXT } else { TEXT3 },
+        );
+        let freq_txt = if sel_mhz == 0 {
+            "不限".to_string()
+        } else {
+            format!("{:.1} GHz", sel_mhz as f64 / 1000.0)
+        };
+        p.text(
+            Pos2::new(st_card.left() + half + 6.0, mid_y),
+            Align2::LEFT_CENTER,
+            &freq_txt,
+            bold(24.0),
+            if has_target { TEXT } else { TEXT3 },
+        );
+        p.text(
+            Pos2::new(st_card.left() + 18.0, mid_y + 25.0),
+            Align2::LEFT_CENTER,
+            "核心",
+            prop(10.0),
+            TEXT3,
+        );
+        p.text(
+            Pos2::new(st_card.left() + half + 6.0, mid_y + 25.0),
+            Align2::LEFT_CENTER,
+            "最高频率",
+            prop(10.0),
+            TEXT3,
+        );
     }
 
     // ============================================================ 设置

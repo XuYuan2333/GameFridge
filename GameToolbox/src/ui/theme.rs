@@ -602,6 +602,18 @@ pub fn draw_icon(p: &Painter, name: &str, c: Pos2, s: f32, color: Color32, w: f3
             p.line_segment([pt(0.0, -0.45), pt(0.0, 0.02)], st);
             p.line_segment([pt(0.0, 0.02), pt(0.34, 0.22)], st);
         }
+        "cpu" => {
+            let body = Rect::from_min_max(pt(-0.55, -0.55), pt(0.55, 0.55));
+            p.rect_stroke(body, Rounding::same(0.12 * u), st);
+            let inner = Rect::from_min_max(pt(-0.26, -0.26), pt(0.26, 0.26));
+            p.rect_filled(inner, Rounding::same(0.06 * u), color);
+            for k in [-1.0f32, -0.34, 0.34, 1.0] {
+                p.line_segment([pt(k * 0.36, -0.55), pt(k * 0.36, -0.86)], st);
+                p.line_segment([pt(k * 0.36, 0.55), pt(k * 0.36, 0.86)], st);
+                p.line_segment([pt(-0.55, k * 0.36), pt(-0.86, k * 0.36)], st);
+                p.line_segment([pt(0.55, k * 0.36), pt(0.86, k * 0.36)], st);
+            }
+        }
         "bolt" => {
             p.add(Shape::convex_polygon(
                 vec![
