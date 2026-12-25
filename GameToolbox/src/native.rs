@@ -1245,6 +1245,30 @@ pub fn configure_tool_window(h: HWND) {
     }
 }
 
+/// 临时给主窗口加 / 去掉 WS_EX_NOACTIVATE（启动提示动画期间不抢焦点，正式呼出面板前恢复）。
+pub fn set_noactivate(h: HWND, on: bool) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as i32;
+        let bit = 0x0800_0000; // WS_EX_NOACTIVATE
+        let new_ex = if on { ex | bit } else { ex & !bit };
+        if new_ex != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 /// 当前前台窗口句柄（0 表示无）。
 pub fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() as isize }
@@ -1401,114 +1425,5 @@ pub fn assert_topmost(h: HWND) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-    }
-}
-
-// ---------------- 毛玻璃（DWM Acrylic） ----------------
-
-/// SetWindowCompositionAttribute 的 ACCENT_POLICY（Win10 1803+ / Win11 通用亚克力实现）。
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: i32,
-    accent_flags: i32,
-    gradient_color: u32,
-    animation_id: i32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttributeData {
-    attrib: u32,
-    pv_data: *mut c_void,
-    cb_data: usize,
-}
-
-const WCA_ACCENT_POLICY: u32 = 19;
-const ACCENT_DISABLED: i32 = 0;
-const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
-const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-const DWMWA_BORDER_COLOR: u32 = 34;
-const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-const DWMSBT_NONE: i32 = 1;
-const DWMSBT_TRANSIENTWINDOW: i32 = 3;
-
-fn dwm_set_attr() -> Option<unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> i32> {
-    static FN: OnceLock<Option<usize>> = OnceLock::new();
-    let f = FN.get_or_init(|| dynamic_fn("dwmapi.dll", "DwmSetWindowAttribute").map(|p| p as usize));
-    f.map(|p| unsafe { std::mem::transmute(p) })
-}
-
-fn set_window_composition_attribute(
-) -> Option<unsafe extern "system" fn(HWND, *mut WindowCompositionAttributeData) -> BOOL> {
-    static FN: OnceLock<Option<usize>> = OnceLock::new();
-    let f = FN.get_or_init(|| {
-        dynamic_fn("user32.dll", "SetWindowCompositionAttribute").map(|p| p as usize)
-    });
-    f.map(|p| unsafe { std::mem::transmute(p) })
-}
-
-fn apply_accent(h: HWND, state: i32, flags: i32, gradient: u32) -> bool {
-    let Some(func) = set_window_composition_attribute() else {
-        return false;
-    };
-    let mut accent = AccentPolicy {
-        accent_state: state,
-        accent_flags: flags,
-        gradient_color: gradient,
-        animation_id: 0,
-    };
-    let mut data = WindowCompositionAttributeData {
-        attrib: WCA_ACCENT_POLICY,
-        pv_data: &mut accent as *mut AccentPolicy as *mut c_void,
-        cb_data: std::mem::size_of::<AccentPolicy>(),
-    };
-    unsafe { func(h, &mut data) != 0 }
-}
-
-/// 开启 / 关闭面板毛玻璃。返回生效方式：
-/// 0 = 关闭；1 = 自选深色染色的 Acrylic（首选，透明度与界面叠加可控）；
-/// 2 = 回退 Win11 系统 Acrylic 背景（DWMSBT_TRANSIENTWINDOW）；3 = 系统不支持（调用方应保持不透明）。
-/// 只用系统 DWM 合成，不加纹理、不建线程、不引第三方依赖，进程内存几乎零增长。
-pub fn set_window_glass(h: HWND, enabled: bool) -> u8 {
-    if h.is_null() {
-        return 0;
-    }
-    let dwm = dwm_set_attr();
-    unsafe {
-        if let Some(func) = dwm {
-            // 深色模式 + 直角（面板贴右边缘全高）+ 去掉系统描边
-            let dark: i32 = 1;
-            let _ = func(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *mut c_void, 4);
-            let corner: i32 = 1; // DWMWCP_DONOTROUND
-            let _ = func(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const i32 as *mut c_void, 4);
-            let border: u32 = DWMWA_COLOR_NONE;
-            let _ = func(h, DWMWA_BORDER_COLOR, &border as *const u32 as *mut c_void, 4);
-        }
-        if !enabled {
-            let _ = apply_accent(h, ACCENT_DISABLED, 0, 0);
-            if let Some(func) = dwm {
-                let none: i32 = DWMSBT_NONE;
-                let _ = func(h, DWMWA_SYSTEMBACKDROP_TYPE, &none as *const i32 as *mut c_void, 4);
-            }
-            return 0;
-        }
-        // 首选：传统 Acrylic（深色底 + 低透明度染色，其余透明度由 egui 绘制层叠加）
-        // GradientColor = 0xAABBGGRR：alpha 0x38、RGB 0x0A0B0E
-        if apply_accent(h, ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, 0x38_0E_0B_0A) {
-            if let Some(func) = dwm {
-                let none: i32 = DWMSBT_NONE;
-                let _ = func(h, DWMWA_SYSTEMBACKDROP_TYPE, &none as *const i32 as *mut c_void, 4);
-            }
-            return 1;
-        }
-        // 回退：Win11 22H2+ 的 DWM 系统背景（Acrylic）
-        if let Some(func) = dwm {
-            let kind: i32 = DWMSBT_TRANSIENTWINDOW;
-            if func(h, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const i32 as *mut c_void, 4) == 0 {
-                return 2;
-            }
-        }
-        3
     }
 }

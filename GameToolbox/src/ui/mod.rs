@@ -1,6 +1,7 @@
 //! 应用壳层：常驻托盘 + 右侧约 32% 全高置顶面板（覆盖任务栏）+ 呼出热键 + 轻量动画 + 输入分发。
 mod macro_page;
 pub mod pages;
+mod splash_view;
 pub mod theme;
 pub mod widgets;
 
@@ -55,9 +56,6 @@ pub mod ids {
     pub const SET_EXIT: u64 = 44;
     pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
     pub const SET_ANIMATIONS: u64 = 47;
-    pub const SET_GLASS: u64 = 48;
-    pub const SET_GLASS_DEC: u64 = 0x0420;
-    pub const SET_GLASS_INC: u64 = 0x0421;
 
     // ---- 宏磁贴页 ----
     pub const MACRO_ADD: u64 = 50;
@@ -229,10 +227,10 @@ pub struct App {
     focus_guard_until: Instant,
     hwnd: isize,
     first_frame: bool,
-    /// 毛玻璃原生生效方式：0 关闭 / 1 Acrylic / 2 DWM 系统背景 / 3 不支持
-    glass_native: u8,
-    /// 整窗统一透明度 GL 后处理（着色器编译失败时为 None，自动回退不透明）
-    glass_gl: Option<Arc<crate::glglass::GlassGl>>,
+    /// 启动提示动画（v4.8：直接在主 eframe 窗口里用 egui 画，同一套 DPI 缩放）
+    splash_mode: bool,
+    splash_start: Instant,
+    splash_window_ready: bool,
 
     // 界面动画
     pub page_slide: Option<(Instant, f32)>,
@@ -290,12 +288,6 @@ impl App {
 
         let settings = Settings::load();
         theme::set_animations(settings.animations);
-        theme::set_glass(settings.glass, 1.0 - settings.glass_transparency as f32 / 100.0);
-        let glass_gl = cc
-            .gl
-            .as_ref()
-            .and_then(|gl| crate::glglass::GlassGl::new(gl.as_ref()))
-            .map(Arc::new);
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
@@ -329,9 +321,6 @@ impl App {
         let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
         macros::spawn_engine(ctx.clone(), macro_tx);
 
-        // 启动提示动画：右下角「掌机拓展工具箱 已启动」淡入淡出卡片
-        crate::splash::spawn();
-
         Self {
             settings,
             monitor,
@@ -353,8 +342,9 @@ impl App {
             focus_guard_until: Instant::now(),
             hwnd,
             first_frame: true,
-            glass_native: 0,
-            glass_gl,
+            splash_mode: true,
+            splash_start: Instant::now(),
+            splash_window_ready: false,
             page_slide: None,
             macro_view_anim: None,
             last_macro_editing: false,
@@ -427,48 +417,6 @@ impl App {
         }
     }
 
-    /// 应用 / 关闭原生毛玻璃；不支持时自动回到不透明背景（避免透明窗口无模糊看不清）。
-    fn apply_glass_native(&mut self, ctx: &Context, announce: bool) {
-        let want = self.settings.glass;
-        let gl_ok = self.glass_gl.is_some();
-        let want_effective = want && gl_ok;
-        let mode = if self.hwnd != 0 {
-            unsafe { native::set_window_glass(self.hwnd as native::HWND, want_effective) }
-        } else {
-            0
-        };
-        if want && (!gl_ok || mode == 3) {
-            self.settings.glass = false;
-            self.settings.save();
-            self.glass_native = 0;
-            theme::set_glass(false, 1.0);
-            if announce {
-                self.toast(
-                    if !gl_ok {
-                        "当前图形环境不支持整窗透明，已保持不透明背景"
-                    } else {
-                        "当前系统不支持毛玻璃，已保持不透明背景"
-                    },
-                    true,
-                );
-            }
-        } else {
-            self.glass_native = mode;
-            theme::set_glass(want, 1.0 - self.settings.glass_transparency as f32 / 100.0);
-            if announce {
-                if want {
-                    self.toast(
-                        format!("已开启毛玻璃（整个工具箱透明度 {}%）", self.settings.glass_transparency),
-                        false,
-                    );
-                } else {
-                    self.toast("已关闭毛玻璃（不透明背景）", false);
-                }
-            }
-        }
-        ctx.request_repaint();
-    }
-
     fn show_panel(&mut self, ctx: &Context) {
         if self.hwnd == 0 {
             return;
@@ -476,6 +424,9 @@ impl App {
         if self.visible && !self.closing {
             return;
         }
+        // 启动动画期间直接按呼出键 / 点托盘：立刻结束动画切到正式面板
+        self.splash_mode = false;
+        self.splash_window_ready = false;
         if !self.visible {
             self.prev_fg = native::foreground_window();
         }
@@ -493,6 +444,7 @@ impl App {
 
         unsafe {
             native::configure_tool_window(self.hwnd as native::HWND);
+            native::set_noactivate(self.hwnd as native::HWND, false);
         }
         if anim && from < 0.995 {
             self.slide_from = from;
@@ -573,6 +525,59 @@ impl App {
         } else {
             self.show_panel(ctx);
         }
+    }
+
+    /// 启动动画窗口几何：右下角、工作区内、按 egui 的 DPI 比例换算成物理像素（150% 时 540×114）。
+    fn splash_geometry(ctx: &Context) -> (i32, i32, i32, i32) {
+        let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
+        let w = (splash_view::WIDTH * ppp).round() as i32;
+        let h = (splash_view::HEIGHT * ppp).round() as i32;
+        let margin = (splash_view::MARGIN * ppp).round() as i32;
+        let wa = native::work_area();
+        let x = (wa.right - margin - w).max(wa.left);
+        let y = (wa.bottom - margin - h).max(wa.top);
+        (x, y, w.max(1), h.max(1))
+    }
+
+    /// 结束启动动画：恢复窗口扩展样式并停回屏幕外，之后只驻留托盘。
+    fn finish_splash(&mut self, ctx: &Context) {
+        self.splash_mode = false;
+        self.splash_window_ready = false;
+        if self.hwnd != 0 {
+            let (_, _, w, h) = Self::panel_geometry();
+            unsafe {
+                native::set_noactivate(self.hwnd as native::HWND, false);
+                native::hide_panel_window(self.hwnd as native::HWND, w, h);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// 启动动画帧：首帧先把窗口按卡片尺寸在屏外定好大小，第二帧再移到右下角并开始绘制，
+    /// 避免 winit 还没处理 WM_SIZE 时画出错位的首帧。
+    fn update_splash(&mut self, ctx: &Context) {
+        let t_ms = self.splash_start.elapsed().as_secs_f32() * 1000.0;
+        if t_ms >= splash_view::TOTAL_MS {
+            self.finish_splash(ctx);
+            return;
+        }
+        if !self.splash_window_ready {
+            if self.hwnd == 0 {
+                self.finish_splash(ctx);
+                return;
+            }
+            let (x, y, w, h) = Self::splash_geometry(ctx);
+            unsafe {
+                native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, false);
+            }
+            self.splash_window_ready = true;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(0x0A, 0x0B, 0x0E)))
+            .show(ctx, |ui| {
+                splash_view::draw(ui, t_ms);
+            });
+        ctx.request_repaint_after(Duration::from_millis(15));
     }
 
     /// 点击工具箱以外的位置（或 Alt+Tab 切到别的窗口）→ 直接收起工具箱。
@@ -881,6 +886,10 @@ impl App {
                 HotkeyEvent::TogglePanel => {
                     // 录制热键时忽略刚入队的呼出事件，避免面板被误收起
                     if self.recording.is_none() {
+                        if self.splash_mode {
+                            self.splash_mode = false;
+                            self.splash_window_ready = false;
+                        }
                         self.toggle_panel(ctx);
                     }
                 }
@@ -912,6 +921,10 @@ impl App {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Toggle => {
+                    if self.splash_mode {
+                        self.splash_mode = false;
+                        self.splash_window_ready = false;
+                    }
                     // 托盘点击本身会先让面板失焦触发自动收起；收起动画中再点托盘保持收起，不要又弹开
                     if self.visible {
                         self.hide_panel(ctx);
@@ -1381,23 +1394,6 @@ impl App {
                     false,
                 );
             }
-            ids::SET_GLASS => {
-                self.settings.glass = !self.settings.glass;
-                self.settings.save();
-                self.apply_glass_native(ctx, true);
-            }
-            ids::SET_GLASS_DEC | ids::SET_GLASS_INC => {
-                let delta: i16 = if id == ids::SET_GLASS_INC { 5 } else { -5 };
-                let next = (self.settings.glass_transparency as i16 + delta)
-                    .clamp(store::GLASS_TR_MIN as i16, store::GLASS_TR_MAX as i16)
-                    as u8;
-                if next != self.settings.glass_transparency {
-                    self.settings.glass_transparency = next;
-                    self.settings.save();
-                    theme::set_glass(self.settings.glass, 1.0 - next as f32 / 100.0);
-                    ctx.request_repaint();
-                }
-            }
             ids::SET_OPEN_DATA => {
                 let dir = store::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1479,22 +1475,6 @@ impl App {
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
-        }
-
-        // 整窗统一透明度：所有图层（含弹窗 / 录制遮罩 / toast）画完后，最后乘一次透明度
-        if theme::glass_enabled() {
-            let op = theme::glass_opacity();
-            if op < 0.999 {
-                if let Some(gg) = self.glass_gl.clone() {
-                    let layer = egui::LayerId::new(Order::Debug, Id::new("glass_alpha_pass"));
-                    ctx.layer_painter(layer).add(egui::PaintCallback {
-                        rect: full,
-                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                            gg.paint(painter.gl().as_ref(), op);
-                        })),
-                    });
-                }
-            }
         }
     }
 
@@ -1868,22 +1848,31 @@ fn key_to_vk(key: Key) -> Option<u32> {
 }
 
 impl eframe::App for App {
-    /// 透明清屏：让 DWM 原生 Acrylic 模糊透过半透明面板背景显示（关闭毛玻璃时背景不透明，无影响）。
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        Color32::TRANSPARENT.to_normalized_gamma_f32()
-    }
-
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // 首次帧：把无边框窗口设成工具窗口并停到屏幕外（不占任务栏 / 不抢焦点）
+        // 首次帧：把无边框窗口设成工具窗口；v4.8 起启动动画直接用主窗口渲染，
+        // 先在屏外把窗口调成卡片尺寸并等一帧让 winit 处理 WM_SIZE，避免 150% 缩放时首帧错位。
         if self.first_frame {
             self.first_frame = false;
             if self.hwnd != 0 {
-                let (_, _, w, h) = Self::panel_geometry();
                 unsafe {
                     native::configure_tool_window(self.hwnd as native::HWND);
+                }
+                if self.splash_mode {
+                    let (_, _, sw, sh) = Self::splash_geometry(ctx);
+                    unsafe {
+                        native::set_noactivate(self.hwnd as native::HWND, true);
+                        native::show_panel_window(self.hwnd as native::HWND, -32000, -32000, sw, sh, false);
+                    }
+                    self.splash_window_ready = false;
+                    ctx.request_repaint();
+                    return;
+                }
+                let (_, _, w, h) = Self::panel_geometry();
+                unsafe {
                     native::hide_panel_window(self.hwnd as native::HWND, w, h);
                 }
-                self.apply_glass_native(ctx, false);
+            } else {
+                self.splash_mode = false;
             }
         }
 
@@ -1921,6 +1910,12 @@ impl eframe::App for App {
             if changed {
                 self.drain_limiter_toasts();
             }
+        }
+
+        // 3.5) 启动提示动画：直接在主窗口里用 egui 画，到点自动收回屏外
+        if self.splash_mode {
+            self.update_splash(ctx);
+            return;
         }
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）

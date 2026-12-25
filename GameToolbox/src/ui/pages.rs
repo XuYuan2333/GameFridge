@@ -4,7 +4,7 @@ use super::widgets::*;
 use super::*;
 use crate::limiter::rtss;
 use crate::monitor::Monitor;
-use crate::store::{APP_VERSION, FPS_PRESETS, GLASS_TR_MAX, GLASS_TR_MIN, MAX_FPS, MIN_FPS};
+use crate::store::{APP_VERSION, FPS_PRESETS, MAX_FPS, MIN_FPS};
 
 fn fmt_mb(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
@@ -806,10 +806,10 @@ impl App {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_PAD);
         }
 
-        // ---------- 外观与行为：整窗毛玻璃 / 透明度 / 动画 / 自动恢复锁帧 ----------
+        // ---------- 外观与行为：动画 / 自动恢复锁帧 ----------
         let beh_card = Rect::from_min_size(
             Pos2::new(body.left(), open_card.bottom() + 8.0),
-            egui::vec2(cw, 220.0),
+            egui::vec2(cw, 116.0),
         );
         panel_card(&p, beh_card, CARD2, BORDER);
         let row = |i: usize| {
@@ -819,78 +819,8 @@ impl App {
             )
         };
 
-        // 1) 毛玻璃开关（整窗）
-        let g1 = row(0);
-        p.rect(g1, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let gi1 = Rect::from_min_size(Pos2::new(g1.left() + 10.0, g1.top() + 9.0), egui::vec2(30.0, 30.0));
-        p.rect_filled(gi1, Rounding::same(8.0), BLUE_BG);
-        draw_icon(&p, "window", gi1.center(), 7.3, BLUE, 1.8);
-        p.text(Pos2::new(g1.left() + 48.0, g1.top() + 15.0), Align2::LEFT_CENTER, "毛玻璃 · 整窗透明", bold(11.5), TEXT);
-        text_elided(
-            &p,
-            Pos2::new(g1.left() + 48.0, g1.top() + 34.0),
-            Align2::LEFT_CENTER,
-            "整个工具箱统一透明（含文字 / 卡片 / 导航），系统模糊透出游戏画面",
-            prop(8.5),
-            TEXT3,
-            cw - 48.0 - 68.0,
-        );
-        let sw1 = Rect::from_min_size(Pos2::new(g1.right() - 8.0 - 54.0, g1.top() + 6.0), egui::vec2(54.0, 36.0));
-        if toggle(ui, &p, &mut self.nav, ids::SET_GLASS, sw1, self.settings.glass, true) {
-            self.pending_actions.push(ids::SET_GLASS);
-        }
-
-        // 2) 整窗透明度（0–90%，越大越透明）
-        let g2 = row(1);
-        p.rect(g2, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let gi2 = Rect::from_min_size(Pos2::new(g2.left() + 10.0, g2.top() + 9.0), egui::vec2(30.0, 30.0));
-        p.rect_filled(gi2, Rounding::same(8.0), PURPLE_BG);
-        draw_icon(&p, "tune", gi2.center(), 7.3, PURPLE, 1.8);
-        p.text(Pos2::new(g2.left() + 48.0, g2.top() + 15.0), Align2::LEFT_CENTER, "整窗透明度", bold(11.5), TEXT);
-        text_elided(
-            &p,
-            Pos2::new(g2.left() + 48.0, g2.top() + 34.0),
-            Align2::LEFT_CENTER,
-            "0–90%，越往右越透",
-            prop(8.5),
-            TEXT3,
-            94.0,
-        );
-        let dec_r = Rect::from_min_size(Pos2::new(g2.left() + 148.0, g2.top() + 10.0), egui::vec2(28.0, 28.0));
-        let inc_r = Rect::from_min_size(Pos2::new(g2.right() - 8.0 - 28.0, g2.top() + 10.0), egui::vec2(28.0, 28.0));
-        let val_cx = inc_r.left() - 24.0;
-        let sl_r = Rect::from_min_max(
-            Pos2::new(dec_r.right() + 8.0, g2.center().y - 14.0),
-            Pos2::new(val_cx - 22.0, g2.center().y + 14.0),
-        );
-        let gl_on = self.settings.glass;
-        if button(ui, &p, &mut self.nav, ids::SET_GLASS_DEC, dec_r, gl_on, BtnKind::Ghost, Some("minus"), "") {
-            self.pending_actions.push(ids::SET_GLASS_DEC);
-        }
-        let span = (GLASS_TR_MAX - GLASS_TR_MIN) as f32;
-        let t = (self.settings.glass_transparency.saturating_sub(GLASS_TR_MIN) as f32 / span).clamp(0.0, 1.0);
-        if let Some(nt) = slider(ui, &p, sl_r, t, BLUE, gl_on) {
-            let tp = (GLASS_TR_MIN as f32 + nt * span).round() as u8;
-            if tp != self.settings.glass_transparency {
-                self.settings.glass_transparency = tp;
-                theme::set_glass(gl_on, 1.0 - tp as f32 / 100.0);
-                self.settings.save();
-                ui.ctx().request_repaint();
-            }
-        }
-        p.text(
-            Pos2::new(val_cx, g2.center().y + 0.5),
-            Align2::CENTER_CENTER,
-            format!("{}%", self.settings.glass_transparency),
-            bold(10.5),
-            if gl_on { BLUE } else { TEXT3 },
-        );
-        if button(ui, &p, &mut self.nav, ids::SET_GLASS_INC, inc_r, gl_on, BtnKind::Ghost, Some("plus"), "") {
-            self.pending_actions.push(ids::SET_GLASS_INC);
-        }
-
-        // 3) 动画效果
-        let g3 = row(2);
+        // 1) 动画效果
+        let g3 = row(0);
         p.rect(g3, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
         let gi3 = Rect::from_min_size(Pos2::new(g3.left() + 10.0, g3.top() + 9.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi3, Rounding::same(8.0), BLUE_BG);
@@ -910,8 +840,8 @@ impl App {
             self.pending_actions.push(ids::SET_ANIMATIONS);
         }
 
-        // 4) 自动恢复锁帧
-        let g4 = row(3);
+        // 2) 自动恢复锁帧
+        let g4 = row(1);
         p.rect(g4, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
         let gi4 = Rect::from_min_size(Pos2::new(g4.left() + 10.0, g4.top() + 9.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi4, Rounding::same(8.0), AMBER_BG);

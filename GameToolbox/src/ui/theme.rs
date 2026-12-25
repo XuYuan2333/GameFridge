@@ -3,7 +3,7 @@ use egui::{
     Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Pos2,
     Rect, Rounding, Shape, Stroke,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 // ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
@@ -11,8 +11,7 @@ pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0E);
 pub const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x1A, 0x21);
 pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x13);
 pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
-// v4.6：UI 内部统一使用不透明配色，透明度由整窗 GL 后处理统一乘 Alpha 实现（见 glglass.rs），
-// 这样卡片 / 文字 / 边框 / 导航栏和背景是同一个透明度，不会叠一层更不透明。
+// 全部使用不透明配色（v4.8 移除了毛玻璃 / 透明度功能，界面保持稳定清晰）。
 pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
 pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x21, 0x29);
 pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
@@ -67,31 +66,12 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(l(ar, br), l(ag, bg), l(ab, bb), l(aa, ba))
 }
 
-// ---------------- 毛玻璃（原生 DWM Acrylic） ----------------
-/// 面板背景不透明度（0..1000，1.0 = 完全不透明）；由设置页「透明度」实时调节。
-static GLASS_ENABLED: AtomicBool = AtomicBool::new(true);
-static GLASS_OPACITY: AtomicU32 = AtomicU32::new(650);
-
-pub fn set_glass(enabled: bool, opacity: f32) {
-    GLASS_ENABLED.store(enabled, Ordering::Relaxed);
-    GLASS_OPACITY.store((opacity.clamp(0.0, 1.0) * 1000.0).round() as u32, Ordering::Relaxed);
-}
-
-pub fn glass_enabled() -> bool {
-    GLASS_ENABLED.load(Ordering::Relaxed)
-}
-
-pub fn glass_opacity() -> f32 {
-    GLASS_OPACITY.load(Ordering::Relaxed) as f32 / 1000.0
-}
-
-/// 底部导航条底色：始终不透明，整窗透明度由 GL 后处理统一乘 Alpha。
+/// 底部导航条底色。
 pub fn nav_bg() -> Color32 {
     Color32::from_rgb(0x0B, 0x0D, 0x10)
 }
 
-/// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕。
-/// 始终按不透明绘制；毛玻璃开启时由 glglass.rs 在最后统一把整帧 RGB/A 乘以透明度。
+/// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕（不透明）。
 pub fn panel_background(p: &Painter, rect: Rect) {
     use egui::epaint::{Vertex, WHITE_UV};
     let top = BG_TOP;
@@ -109,13 +89,11 @@ pub fn panel_background(p: &Painter, rect: Rect) {
     p.circle_filled(c, 210.0, alpha(ROG_RED, 7));
     p.circle_filled(c, 150.0, alpha(ROG_RED, 8));
     p.circle_filled(c, 90.0, alpha(ROG_RED, 10));
-    // 左侧玻璃边缘高光细线，让面板与背后的游戏画面分界更干净
-    if glass_enabled() {
-        p.line_segment(
-            [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
-            Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 130)),
-        );
-    }
+    // 左侧细分隔线
+    p.line_segment(
+        [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
+        Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 110)),
+    );
 }
 
 /// 顶部细分隔线（ROG 控制中心卡片分隔）。
