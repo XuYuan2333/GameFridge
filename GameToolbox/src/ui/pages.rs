@@ -14,12 +14,12 @@ fn fmt_mb(bytes: u64) -> String {
     }
 }
 
-fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
+pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
     p.rect(r, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
 }
 
 /// 页面标题行，返回标题下方的内容区域。
-fn page_title(p: &egui::Painter, area: Rect, title: &str) -> Rect {
+pub(super) fn page_title(p: &egui::Painter, area: Rect, title: &str) -> Rect {
     p.rect_filled(
         Rect::from_min_size(Pos2::new(area.left() + 2.0, area.top() + 10.0), egui::vec2(3.0, 13.0)),
         Rounding::same(1.5),

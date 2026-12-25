@@ -1,4 +1,5 @@
 //! 应用壳层：常驻托盘 + 右侧 30% 置顶停靠面板 + ROG 控制中心联动 + 输入分发 + ROG Command Center 风格壳层。
+mod macro_page;
 pub mod pages;
 pub mod theme;
 pub mod widgets;
@@ -8,6 +9,7 @@ use crate::companion::{self, CompanionInfo};
 use crate::fridge::{FridgeResult, FridgeService};
 use crate::input::{self, HotkeyCfg, HotkeyEvent, PadAction, SharedHotkeyCfg, TrayEvent};
 use crate::limiter::{rtss, FrameLimiter, LimitBackend};
+use crate::macros::{self, MacroAction, MacroFire, MacroStore, Trigger};
 use crate::monitor::Monitor;
 use crate::native;
 use crate::store::{self, Settings};
@@ -28,6 +30,7 @@ pub mod ids {
     pub const NAV_LIMITER: u64 = 3;
     pub const NAV_SETTINGS: u64 = 4;
     pub const PANEL_HIDE: u64 = 5;
+    pub const NAV_MACROS: u64 = 6;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
@@ -54,6 +57,74 @@ pub mod ids {
     pub const SET_CC_LINK: u64 = 43;
     pub const SET_EXIT: u64 = 44;
 
+    // ---- 宏磁贴页 ----
+    pub const MACRO_ADD: u64 = 50;
+    pub const MACRO_EDIT_BACK: u64 = 51;
+    pub const MACRO_EXEC: u64 = 52;
+    pub const MACRO_TRIG_RECORD: u64 = 53;
+    pub const MACRO_ADD_ACTION_KEY: u64 = 54;
+    pub const MACRO_ADD_ACTION_MOUSE: u64 = 55;
+    pub const MACRO_ADD_ACTION_DELAY: u64 = 56;
+    pub const MACRO_MODAL_CANCEL: u64 = 57;
+    pub const MACRO_MODAL_CUSTOM: u64 = 58;
+    pub const MACRO_DELAY_MINUS: u64 = 59;
+    pub const MACRO_DELAY_PLUS: u64 = 60;
+    pub const MACRO_DELAY_OK: u64 = 61;
+
+    pub const MACRO_TILE_BASE: u64 = 0x3000_0000;
+    pub const MACRO_DEL_BASE: u64 = 0x3100_0000;
+    pub const MACRO_EDIT_BASE: u64 = 0x3200_0000;
+    pub const MACRO_ACTION_ROW_BASE: u64 = 0x3300_0000;
+    pub const MACRO_ACTION_DEL_BASE: u64 = 0x3400_0000;
+    pub const MACRO_TRIG_TYPE_BASE: u64 = 0x3500_0000;
+    pub const MACRO_MOUSE_BTN_BASE: u64 = 0x3600_0000;
+    pub const MACRO_MOUSE_MOD_BASE: u64 = 0x3700_0000;
+    pub const MACRO_PAD_CHIP_BASE: u64 = 0x3800_0000;
+    pub const MACRO_PRESET_BASE: u64 = 0x3900_0000;
+    pub const MACRO_MOUSE_OPT_BASE: u64 = 0x3A00_0000;
+
+    pub fn macro_tile(id: u64) -> u64 {
+        MACRO_TILE_BASE + id
+    }
+    pub fn macro_del(id: u64) -> u64 {
+        MACRO_DEL_BASE + id
+    }
+    pub fn macro_edit(id: u64) -> u64 {
+        MACRO_EDIT_BASE + id
+    }
+    pub fn macro_action_row(idx: usize) -> u64 {
+        MACRO_ACTION_ROW_BASE + idx as u64
+    }
+    pub fn macro_action_del(idx: usize) -> u64 {
+        MACRO_ACTION_DEL_BASE + idx as u64
+    }
+    pub fn macro_trig_type(idx: usize) -> u64 {
+        MACRO_TRIG_TYPE_BASE + idx as u64
+    }
+    pub fn macro_mouse_btn(idx: usize) -> u64 {
+        MACRO_MOUSE_BTN_BASE + idx as u64
+    }
+    pub fn macro_mouse_mod(idx: usize) -> u64 {
+        MACRO_MOUSE_MOD_BASE + idx as u64
+    }
+    pub fn macro_pad_chip(idx: usize) -> u64 {
+        MACRO_PAD_CHIP_BASE + idx as u64
+    }
+    pub fn macro_preset(idx: usize) -> u64 {
+        MACRO_PRESET_BASE + idx as u64
+    }
+    pub fn macro_mouse_opt(idx: usize) -> u64 {
+        MACRO_MOUSE_OPT_BASE + idx as u64
+    }
+    /// 0..0x1000 范围内视为动态磁贴 id（静态 id 都 < 100）
+    pub fn dyn_off(id: u64, base: u64) -> Option<usize> {
+        if id >= base && id < base + 0x1000 {
+            Some((id - base) as usize)
+        } else {
+            None
+        }
+    }
+
     pub fn row_id(pid: u32) -> u64 {
         0x1000_0000 + pid as u64
     }
@@ -79,6 +150,7 @@ pub enum Page {
     Home,
     Fridge,
     Limiter,
+    Macros,
     Settings,
 }
 
@@ -88,14 +160,16 @@ impl Page {
             Page::Home => 0,
             Page::Fridge => 1,
             Page::Limiter => 2,
-            Page::Settings => 3,
+            Page::Macros => 3,
+            Page::Settings => 4,
         }
     }
     pub fn from_index(i: i32) -> Page {
-        match i.rem_euclid(4) {
+        match i.rem_euclid(5) {
             0 => Page::Home,
             1 => Page::Fridge,
             2 => Page::Limiter,
+            3 => Page::Macros,
             _ => Page::Settings,
         }
     }
@@ -105,6 +179,10 @@ impl Page {
 pub enum RecordTarget {
     Freeze,
     Limit,
+    /// 录制当前编辑磁贴的键盘触发快捷键
+    MacroTrigger,
+    /// 录制当前编辑磁贴第 idx 条「键盘」动作
+    MacroKey(usize),
 }
 
 enum InputAction {
@@ -147,6 +225,17 @@ pub struct App {
     // 冰箱列表滚动
     pub scroll_fridge: f32,
 
+    // 宏磁贴
+    pub macro_store: MacroStore,
+    pub macro_editing: Option<u64>,
+    pub scroll_macro: f32,
+    /// 键盘/鼠标动作选择弹窗：正在编辑的动作下标
+    pub macro_modal: Option<usize>,
+    /// 延迟动作弹窗：(下标, 草稿毫秒)
+    pub macro_delay_modal: Option<(usize, u32)>,
+    macro_rx: mpsc::Receiver<MacroFire>,
+    pub last_pad_macro: Instant,
+
     // 热键录制
     pub recording: Option<RecordTarget>,
     hotkey_cfg: SharedHotkeyCfg,
@@ -181,6 +270,17 @@ impl App {
         let (pad_tx, pad_rx) = mpsc::channel::<PadAction>();
         input::spawn_pad_thread(ctx.clone(), pad_tx);
 
+        let macro_store = MacroStore::load();
+        macros::sync_runtime(&macro_store.macros);
+        let macro_hotkeys: Vec<(u64, u32, u32)> = macro_store
+            .macros
+            .iter()
+            .filter_map(|m| match m.trigger {
+                Trigger::Key { mods, vk } if vk != 0 => Some((m.id, mods, vk)),
+                _ => None,
+            })
+            .collect();
+
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
         let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
         let hotkey_cfg: SharedHotkeyCfg = Arc::new(Mutex::new(HotkeyCfg {
@@ -189,8 +289,12 @@ impl App {
             limit_mods: settings.limit_mods,
             limit_key: settings.limit_key,
             suspended: false,
+            macros: macro_hotkeys,
         }));
         let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx, tray_tx, hotkey_cfg.clone());
+
+        let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
+        macros::spawn_engine(ctx.clone(), macro_tx);
 
         let (cc_tx, cc_rx) = mpsc::channel::<CompanionInfo>();
         companion::spawn_watcher(ctx.clone(), cc_tx);
@@ -218,6 +322,13 @@ impl App {
             muted_pid: 0,
             muted_on: false,
             scroll_fridge: 0.0,
+            macro_store,
+            macro_editing: None,
+            scroll_macro: 0.0,
+            macro_modal: None,
+            macro_delay_modal: None,
+            macro_rx,
+            last_pad_macro: Instant::now() - Duration::from_secs(5),
             recording: None,
             hotkey_cfg,
             hotkey_hwnd,
@@ -254,6 +365,21 @@ impl App {
                 }
             }
             Page::Limiter => ids::LIMIT_TOGGLE,
+            Page::Macros => {
+                if let Some(mid) = self.macro_editing {
+                    if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
+                        ids::MACRO_MODAL_CANCEL
+                    } else {
+                        ids::MACRO_EDIT_BACK
+                    }
+                } else {
+                    self.macro_store
+                        .macros
+                        .first()
+                        .map(|m| ids::macro_tile(m.id))
+                        .unwrap_or(ids::MACRO_ADD)
+                }
+            }
             Page::Settings => ids::SET_CC_LINK,
         }
     }
@@ -316,6 +442,19 @@ impl App {
         if self.page != page {
             self.page = page;
             self.scroll_fridge = 0.0;
+            self.scroll_macro = 0.0;
+            if self.recording.is_some() {
+                self.recording = None;
+                if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+                    cfg.suspended = false;
+                }
+                input::reload_hotkeys(&self.hotkey_hwnd);
+            }
+            if page != Page::Macros {
+                self.macro_editing = None;
+                self.macro_modal = None;
+                self.macro_delay_modal = None;
+            }
             self.nav.reset_base();
             let f = self.default_focus(page);
             self.nav.focus(f);
@@ -348,6 +487,12 @@ impl App {
                 };
                 self.limiter.set_backend(next, &mut self.settings);
                 self.toast(format!("锁帧引擎已切换为「{}」", next.label()), false);
+            }
+            Page::Macros => {
+                // Y：在磁贴列表页快速新建一个磁贴并进入编辑（编辑中 / 弹窗时不响应）
+                if self.macro_editing.is_none() && self.macro_modal.is_none() && self.macro_delay_modal.is_none() && self.recording.is_none() {
+                    self.macro_add_new(ctx);
+                }
             }
             Page::Settings => {}
         }
@@ -503,6 +648,18 @@ impl App {
                         true,
                     );
                 }
+                HotkeyEvent::Macro(id) => {
+                    // 宏磁贴键盘快捷键：后台线程执行动作，不阻塞界面
+                    macros::run_by_id(&self.macro_store.macros, id);
+                }
+                HotkeyEvent::MacroRegisterFailed { id } => {
+                    let desc = self
+                        .macro_store
+                        .get(id)
+                        .map(|m| macros::trigger_line(&m.trigger))
+                        .unwrap_or_else(|| "未知磁贴".to_string());
+                    self.toast(format!("磁贴快捷键被占用或无效：{}", desc), true);
+                }
             }
         }
 
@@ -546,12 +703,28 @@ impl App {
             }
         }
 
+        // ---- 宏磁贴（手柄 / 鼠标触发） ----
+        let mut pad_macro_fired = false;
+        while let Ok(f) = self.macro_rx.try_recv() {
+            if f.from_pad {
+                pad_macro_fired = true;
+            }
+        }
+        if pad_macro_fired {
+            self.last_pad_macro = Instant::now();
+        }
+        // 手柄组合键刚触发过宏：短时间内忽略同名按键带来的面板导航（如 LB+RB 误翻页）
+        let suppress_pad = self.last_pad_macro.elapsed() < Duration::from_millis(260);
+
         // ---- 手柄事件 ----
         let mut pads = Vec::new();
         while let Ok(a) = self.pad_rx.try_recv() {
             pads.push(a);
         }
         for a in pads {
+            if suppress_pad {
+                continue;
+            }
             let ia = match a {
                 PadAction::Up => Some(InputAction::Dir(NavDir::Up)),
                 PadAction::Down => Some(InputAction::Dir(NavDir::Down)),
@@ -601,6 +774,19 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
+        if self.macro_modal.take().is_some() | self.macro_delay_modal.take().is_some() {
+            self.nav.focus(self.default_focus(self.page));
+            ctx.request_repaint();
+            return;
+        }
+        if self.page == Page::Macros && self.macro_editing.is_some() {
+            self.macro_editing = None;
+            self.nav.reset_base();
+            let f = self.default_focus(Page::Macros);
+            self.nav.focus(f);
+            ctx.request_repaint();
+            return;
+        }
         if self.page != Page::Home {
             self.goto(Page::Home);
         } else if self.visible {
@@ -638,10 +824,24 @@ impl App {
                 let Some(vk) = key_to_vk(key) else {
                     continue;
                 };
-                let m = mods_to_mask(mods);
-                if m == 0 {
-                    self.toast("热键需包含 Ctrl / Alt / Shift 至少一个修饰键", true);
-                    continue;
+                let mut m = mods_to_mask(mods);
+                if macros::win_modifier_down() {
+                    m |= store::MOD_WIN;
+                }
+                match target {
+                    RecordTarget::Freeze | RecordTarget::Limit => {
+                        if m == 0 {
+                            self.toast("热键需包含 Ctrl / Alt / Shift / Win 至少一个修饰键", true);
+                            continue;
+                        }
+                    }
+                    RecordTarget::MacroTrigger => {
+                        if !macros::key_trigger_valid(m, vk) {
+                            self.toast("磁贴快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
+                            continue;
+                        }
+                    }
+                    RecordTarget::MacroKey(_) => {}
                 }
                 self.apply_recording(target, m, vk, ctx);
                 break;
@@ -692,6 +892,9 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Limiter));
             }
             if k(Key::Num4) {
+                actions.push(InputAction::GotoPage(Page::Macros));
+            }
+            if k(Key::Num5) {
                 actions.push(InputAction::GotoPage(Page::Settings));
             }
         });
@@ -718,11 +921,20 @@ impl App {
     }
 
     fn cancel_recording(&mut self, ctx: &Context) {
+        let target = self.recording;
         self.recording = None;
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
             cfg.suspended = false;
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
+        match target {
+            Some(RecordTarget::MacroKey(idx)) => self.focus_action_row(idx),
+            Some(RecordTarget::MacroTrigger) => {
+                self.nav.reset_base();
+                self.nav.focus(ids::MACRO_TRIG_RECORD);
+            }
+            _ => {}
+        }
         self.toast("已取消录制", false);
         ctx.request_repaint();
     }
@@ -736,6 +948,39 @@ impl App {
             RecordTarget::Limit => {
                 self.settings.limit_mods = mods;
                 self.settings.limit_key = vk;
+            }
+            RecordTarget::MacroTrigger => {
+                if let Some(mid) = self.macro_editing {
+                    if let Some(m) = self.macro_store.get_mut(mid) {
+                        m.trigger = Trigger::Key { mods, vk };
+                    }
+                }
+                self.recording = None;
+                if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+                    cfg.suspended = false;
+                }
+                self.save_macros(ctx);
+                self.nav.reset_base();
+                self.nav.focus(ids::MACRO_TRIG_RECORD);
+                self.toast(format!("磁贴快捷已绑定：{}", store::format_hotkey(mods, vk)), false);
+                return;
+            }
+            RecordTarget::MacroKey(idx) => {
+                if let Some(mid) = self.macro_editing {
+                    if let Some(m) = self.macro_store.get_mut(mid) {
+                        if let Some(a) = m.actions.get_mut(idx) {
+                            *a = MacroAction::Key { mods, vk };
+                        }
+                    }
+                }
+                self.recording = None;
+                if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+                    cfg.suspended = false;
+                }
+                self.save_macros(ctx);
+                self.focus_action_row(idx);
+                self.toast(format!("键盘操作已设为：{}", store::format_hotkey(mods, vk)), false);
+                return;
             }
         }
         self.settings.save();
@@ -765,11 +1010,16 @@ impl App {
     // ------------------------------------------------------------ 动作分发
 
     pub fn handle_action(&mut self, id: u64, ctx: &Context) {
+        if self.handle_macro_action(id, ctx) {
+            ctx.request_repaint();
+            return;
+        }
         match id {
             ids::PANEL_HIDE => self.hide_panel(ctx),
             ids::NAV_HOME => self.goto(Page::Home),
             ids::NAV_FRIDGE => self.goto(Page::Fridge),
             ids::NAV_LIMITER => self.goto(Page::Limiter),
+            ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
@@ -889,6 +1139,7 @@ impl App {
             Page::Home => self.page_home(ui, content),
             Page::Fridge => self.page_fridge(ui, content),
             Page::Limiter => self.page_limiter(ui, content),
+            Page::Macros => self.page_macros(ui, ctx, content),
             Page::Settings => self.page_settings(ui, content),
         }
         self.draw_bottom_nav(ui, ctx, nav_rect);
@@ -954,13 +1205,14 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0x0B, 0x0D, 0x10));
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let items: [(u64, &str, &str, Page); 4] = [
+        let items: [(u64, &str, &str, Page); 5] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
+            (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let tw = rect.width() / 4.0;
+        let tw = rect.width() / 5.0;
         for (i, (id, icon, label, page)) in items.iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 5.0),
@@ -1056,11 +1308,48 @@ impl App {
         let card = Rect::from_center_size(full.center(), egui::vec2(cw, 224.0));
         p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ROG_RED, 200)));
 
-        let (title, combo) = match target {
-            RecordTarget::Freeze => ("录制 · 冻结 / 解冻热键", self.settings.freeze_hotkey_text()),
-            RecordTarget::Limit => ("录制 · 帧率锁定开关热键", self.settings.limit_hotkey_text()),
+        let (title, combo, hint1, hint2): (String, String, &str, &str) = match target {
+            RecordTarget::Freeze => (
+                "录制 · 冻结 / 解冻热键".to_string(),
+                self.settings.freeze_hotkey_text(),
+                "请按下新的组合键（需包含 Ctrl / Alt / Shift / Win 至少一个）",
+                "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
+            ),
+            RecordTarget::Limit => (
+                "录制 · 帧率锁定开关热键".to_string(),
+                self.settings.limit_hotkey_text(),
+                "请按下新的组合键（需包含 Ctrl / Alt / Shift / Win 至少一个）",
+                "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
+            ),
+            RecordTarget::MacroTrigger => {
+                let cur = self
+                    .macro_editing
+                    .and_then(|mid| self.macro_store.get(mid))
+                    .map(|m| macros::trigger_combo_text(&m.trigger))
+                    .unwrap_or_else(|| "未绑定".to_string());
+                (
+                    "录制 · 磁贴全局快捷键".to_string(),
+                    cur,
+                    "按下新的组合键（需含 Ctrl / Alt / Shift / Win，或 F1–F24）",
+                    "Esc 或手柄 B 取消 · 录制期间所有热键暂时停用",
+                )
+            }
+            RecordTarget::MacroKey(idx) => {
+                let cur = self
+                    .macro_editing
+                    .and_then(|mid| self.macro_store.get(mid))
+                    .and_then(|m| m.actions.get(idx))
+                    .map(macros::action_text)
+                    .unwrap_or_else(|| "未设置".to_string());
+                (
+                    "录制 · 键盘操作".to_string(),
+                    cur,
+                    "按下目标按键或组合键（如 Alt+Tab、Win+D、Enter）",
+                    "Esc 或手柄 B 取消 · 录制期间所有热键暂时停用",
+                )
+            }
         };
-        p.text(Pos2::new(card.left() + 20.0, card.top() + 30.0), Align2::LEFT_CENTER, title, bold(15.0), TEXT);
+        p.text(Pos2::new(card.left() + 20.0, card.top() + 30.0), Align2::LEFT_CENTER, &title, bold(15.0), TEXT);
         p.text(
             Pos2::new(card.left() + 20.0, card.top() + 53.0),
             Align2::LEFT_CENTER,
@@ -1071,19 +1360,19 @@ impl App {
         let chip = Rect::from_min_size(Pos2::new(card.left() + 20.0, card.top() + 66.0), egui::vec2(card.width() - 40.0, 50.0));
         p.rect_filled(chip, Rounding::same(9.0), CARD3);
         p.rect_stroke(chip, Rounding::same(9.0), Stroke::new(1.0_f32, BORDER_LIGHT));
-        p.text(chip.center(), Align2::CENTER_CENTER, &combo, bold(21.0), TEXT);
+        text_elided(&p, chip.center(), Align2::CENTER_CENTER, &combo, bold(21.0), TEXT, chip.width() - 16.0);
         p.text(
             Pos2::new(card.left() + 20.0, card.top() + 140.0),
             Align2::LEFT_CENTER,
-            "请按下新的组合键（需包含 Ctrl / Alt / Shift 至少一个）",
-            prop(11.5),
+            hint1,
+            prop(11.0),
             FOCUS_BORDER,
         );
         p.text(
             Pos2::new(card.left() + 20.0, card.top() + 164.0),
             Align2::LEFT_CENTER,
-            "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
-            prop(10.5),
+            hint2,
+            prop(10.2),
             TEXT3,
         );
         p.text(
@@ -1258,6 +1547,9 @@ impl eframe::App for App {
         let hot = self.limiter.active
             || self.limiter.busy
             || self.fridge.busy
+            || self.recording.is_some()
+            || self.macro_modal.is_some()
+            || self.macro_delay_modal.is_some()
             || self
                 .status
                 .as_ref()

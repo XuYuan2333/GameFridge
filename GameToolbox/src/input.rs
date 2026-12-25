@@ -92,6 +92,20 @@ const PAD_ACTIONS: [(PadAction, u16, bool); 12] = [
     (PadAction::Back, 0x0020, false),
 ];
 
+/// 原始 XInput 按键位 + LT/RT 触发位（0x10000 / 0x20000），供宏磁贴的手柄组合键触发使用。
+/// 不包含左摇杆映射的方向位，避免推摇杆误触发组合键。
+pub fn read_pad_raw() -> Option<u32> {
+    let pad = read_pad()?;
+    let mut bits = pad.buttons as u32;
+    if pad.left_trigger > 128 {
+        bits |= 0x0001_0000;
+    }
+    if pad.right_trigger > 128 {
+        bits |= 0x0002_0000;
+    }
+    Some(bits)
+}
+
 fn pad_bits(pad: &XInputGamepad) -> u16 {
     let mut bits = pad.buttons;
     const STICK_DEAD: i16 = 20000;
@@ -141,13 +155,15 @@ pub fn spawn_pad_thread(ctx: egui::Context, tx: mpsc::Sender<PadAction>) {
 
 // ============================================================ 全局热键 + 托盘图标
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct HotkeyCfg {
     pub freeze_mods: u32,
     pub freeze_key: u32,
     pub limit_mods: u32,
     pub limit_key: u32,
     pub suspended: bool,
+    /// 宏磁贴的全局键盘快捷键： (macro_id, mods, vk)
+    pub macros: Vec<(u64, u32, u32)>,
 }
 
 pub type SharedHotkeyCfg = Arc<Mutex<HotkeyCfg>>;
@@ -157,6 +173,10 @@ pub enum HotkeyEvent {
     Freeze,
     Limit,
     RegisterFailed { freeze: bool },
+    /// 宏磁贴的键盘快捷键被触发
+    Macro(u64),
+    /// 宏磁贴的快捷键注册失败（被占用或重复）
+    MacroRegisterFailed { id: u64 },
 }
 
 /// 托盘图标事件：左键切换右侧面板，右键菜单显示/退出。
@@ -213,12 +233,16 @@ static HOTKEY_GLOBALS: OnceLock<HotkeyGlobals> = OnceLock::new();
 
 const HOTKEY_ID_FREEZE: i32 = 1;
 const HOTKEY_ID_LIMIT: i32 = 2;
+const HOTKEY_ID_MACRO_BASE: i32 = 100;
 
 unsafe fn apply_hotkeys(hwnd: native::HWND) {
     let Some(g) = HOTKEY_GLOBALS.get() else { return };
     native::UnregisterHotKey(hwnd, HOTKEY_ID_FREEZE);
     native::UnregisterHotKey(hwnd, HOTKEY_ID_LIMIT);
-    let cfg = *g.cfg.lock().unwrap();
+    for slot in 0..64 {
+        native::UnregisterHotKey(hwnd, HOTKEY_ID_MACRO_BASE + slot);
+    }
+    let cfg = g.cfg.lock().unwrap().clone();
     if cfg.suspended {
         return;
     }
@@ -242,6 +266,21 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
         let _ = g.tx.send(HotkeyEvent::RegisterFailed { freeze: false });
         let _ = g.ctx.request_repaint();
     }
+    for (slot, (mid, mods, vk)) in cfg.macros.iter().take(64).enumerate() {
+        if *vk == 0 {
+            continue;
+        }
+        let ok = native::RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_MACRO_BASE + slot as i32,
+            *mods | native::MOD_NOREPEAT,
+            *vk,
+        ) != 0;
+        if !ok {
+            let _ = g.tx.send(HotkeyEvent::MacroRegisterFailed { id: *mid });
+            let _ = g.ctx.request_repaint();
+        }
+    }
 }
 
 unsafe extern "system" fn hotkey_wnd_proc(
@@ -253,9 +292,19 @@ unsafe extern "system" fn hotkey_wnd_proc(
     match msg {
         native::WM_HOTKEY => {
             if let Some(g) = HOTKEY_GLOBALS.get() {
-                let ev = match wp as i32 {
+                let wid = wp as i32;
+                let ev = match wid {
                     HOTKEY_ID_FREEZE => Some(HotkeyEvent::Freeze),
                     HOTKEY_ID_LIMIT => Some(HotkeyEvent::Limit),
+                    _ if (HOTKEY_ID_MACRO_BASE..HOTKEY_ID_MACRO_BASE + 64).contains(&wid) => {
+                        let idx = (wid - HOTKEY_ID_MACRO_BASE) as usize;
+                        let mid = g
+                            .cfg
+                            .lock()
+                            .ok()
+                            .and_then(|c| c.macros.get(idx).map(|m| m.0));
+                        mid.map(HotkeyEvent::Macro)
+                    }
                     _ => None,
                 };
                 if let Some(ev) = ev {

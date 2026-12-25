@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.1.0";
+pub const APP_VERSION: &str = "4.2.0";
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];

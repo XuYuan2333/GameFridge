@@ -6,6 +6,7 @@ mod companion;
 mod fridge;
 mod input;
 mod limiter;
+mod macros;
 mod monitor;
 mod native;
 mod splash;
