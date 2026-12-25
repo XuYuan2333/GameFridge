@@ -309,6 +309,12 @@ extern "system" {
         cb: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
         lparam: LPARAM,
     ) -> BOOL;
+    pub fn EnumChildWindows(
+        parent: HWND,
+        cb: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lparam: LPARAM,
+    ) -> BOOL;
+    pub fn GetClassNameW(h: HWND, buf: *mut u16, max: i32) -> i32;
     pub fn GetWindowTextW(h: HWND, buf: *mut u16, max: i32) -> i32;
     pub fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
     pub fn GetWindow(h: HWND, cmd: u32) -> HWND;
@@ -363,6 +369,24 @@ extern "system" {
         data: *mut c_void,
         size: *mut u32,
     ) -> i32;
+    fn RegOpenKeyExW(
+        hkey: HANDLE,
+        subkey: *const u16,
+        options: u32,
+        sam_desired: u32,
+        result: *mut HANDLE,
+    ) -> i32;
+    fn RegEnumKeyExW(
+        hkey: HANDLE,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        last_write_time: *mut c_void,
+    ) -> i32;
+    fn RegCloseKey(hkey: HANDLE) -> i32;
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -653,6 +677,11 @@ pub struct WindowEntry {
     pub ws: u64,
     pub fullscreen: bool,
     pub is_foreground: bool,
+    /// 窗口是否已最小化（游戏库命中的游戏 / 仍然“像游戏”的进程会保留在列表里）
+    pub minimized: bool,
+    /// Monitor 根据已安装游戏库（Steam / Epic / GOG / Xbox）标注
+    pub known_game: bool,
+    pub platform: String,
     pub area: i64,
 }
 
@@ -670,6 +699,18 @@ fn window_title(h: HWND) -> String {
     unsafe {
         let mut buf = [0u16; 512];
         let len = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            String::new()
+        } else {
+            from_wide(&buf[..len as usize])
+        }
+    }
+}
+
+fn window_class(h: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
         if len <= 0 {
             String::new()
         } else {
@@ -712,6 +753,53 @@ pub fn is_fullscreen(h: HWND, r: &RECT) -> bool {
     }
 }
 
+/// UWP 窗口的顶层窗口属于 ApplicationFrameHost，真正运行游戏的是子窗口
+/// `Windows.UI.Core.CoreWindow` 所属的进程。参考 Handheld Companion 的
+/// FindHostedProcess 与 HaloDeck 的 IsForegroundXboxOrGamingShell 做法。
+fn hosted_uwp_pid(h: HWND, frame_pid: u32, self_pid: u32) -> Option<u32> {
+    struct Ctx {
+        frame_pid: u32,
+        self_pid: u32,
+        core_pid: u32,
+        any_pid: u32,
+    }
+    unsafe extern "system" fn cb(child: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp as *mut Ctx);
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(child, &mut pid);
+            if pid == 0 || pid == ctx.frame_pid || pid == ctx.self_pid {
+                return 1;
+            }
+            if ctx.any_pid == 0 {
+                ctx.any_pid = pid;
+            }
+            if ctx.core_pid == 0
+                && window_class(child).eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+            {
+                ctx.core_pid = pid;
+            }
+            1
+        }
+    }
+    let mut ctx = Ctx {
+        frame_pid,
+        self_pid,
+        core_pid: 0,
+        any_pid: 0,
+    };
+    unsafe {
+        EnumChildWindows(h, Some(cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    if ctx.core_pid != 0 {
+        Some(ctx.core_pid)
+    } else if ctx.any_pid != 0 {
+        Some(ctx.any_pid)
+    } else {
+        None
+    }
+}
+
 pub fn is_protected_name(name: &str) -> bool {
     const PROTECTED: &[&str] = &[
         "system", "idle", "registry", "smss", "csrss", "wininit", "winlogon", "services",
@@ -730,13 +818,21 @@ pub fn hidden_window_names() -> HashSet<String> {
         "textinputhost", "applicationframehost", "lockapp", "widgets", "widgetservice",
         "systemsettings", "gamefridge", "gametoolbox", "backgroundtaskhost", "taskmgr",
         "cmd", "powershell", "pwsh", "windowsterminal", "openconsole",
+        // Xbox / Game Bar 外壳（Win11 Xbox 全屏体验、ROG Xbox Ally 默认前端等）
+        "xbox", "xboxapp", "xboxpcapp", "xboxpcappft", "xboxgamebar", "xboxgamebarwidgets",
+        "gamebar", "gamebarftserver", "gamebarpresencewriter", "xboxgameoverlay",
+        "gamingservices", "gamingservicesui", "shellhost",
     ];
     HIDDEN.iter().map(|s| s.to_string()).collect()
 }
 
-/// 扫描"可冻结的窗口进程"：可见、非工具窗、非隐藏、非最小化、有标题、非系统目录、不在排除名单。
+/// 扫描“可冻结 / 可识别的窗口进程”：可见、非工具窗、有标题、非系统目录、不在隐藏名单。
+/// 非最小化窗口照旧过滤；最小化窗口也会记录（标记 minimized，不判断全屏/面积），
+/// 由 Monitor 结合游戏库与“像游戏”规则决定是否保留（游戏最小化后仍可当目标）。
+/// UWP 窗口会解析成真正的应用进程（不再因为 ApplicationFrameHost 被整体丢弃）。
 pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
     struct EnumCtx {
+        fg_hwnd: HWND,
         fg_pid: u32,
         self_pid: u32,
         hidden: *const HashSet<String>,
@@ -747,7 +843,7 @@ pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
         let ctx = &mut *(lp as *mut EnumCtx);
         let hidden = &*ctx.hidden;
         unsafe {
-            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+            if IsWindowVisible(h) == 0 {
                 return 1;
             }
             if !GetWindow(h, GW_OWNER).is_null() {
@@ -759,35 +855,53 @@ pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
             if is_cloaked(h) {
                 return 1;
             }
+            let minimized = IsIconic(h) != 0;
             let mut r = RECT::default();
-            if GetWindowRect(h, &mut r) == 0 {
-                return 1;
-            }
-            let w = r.right - r.left;
-            let hh = r.bottom - r.top;
-            if w < 160 || hh < 90 {
-                return 1;
+            let mut fullscreen = false;
+            let mut area: i64 = 0;
+            if !minimized {
+                if GetWindowRect(h, &mut r) == 0 {
+                    return 1;
+                }
+                let w = r.right - r.left;
+                let hh = r.bottom - r.top;
+                if w < 160 || hh < 90 {
+                    return 1;
+                }
+                area = (w as i64) * (hh as i64);
+                fullscreen = is_fullscreen(h, &r);
             }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(h, &mut pid);
             if pid == 0 || pid == ctx.self_pid {
                 return 1;
             }
-            let area = (w as i64) * (hh as i64);
-            let is_fg = pid == ctx.fg_pid;
-            if let Some(existing) = ctx.out.iter_mut().find(|e| e.pid == pid) {
-                if area > existing.area {
-                    existing.area = area;
-                    existing.title = window_title(h);
-                    existing.fullscreen = is_fullscreen(h, &r);
+            // UWP：把 ApplicationFrameHost 宿主窗口还原成真正应用的进程
+            if window_class(h).eq_ignore_ascii_case("ApplicationFrameWindow") {
+                match hosted_uwp_pid(h, pid, ctx.self_pid) {
+                    Some(real) => pid = real,
+                    None => return 1,
                 }
-                if is_fg {
-                    existing.is_foreground = true;
+                if pid == ctx.self_pid {
+                    return 1;
                 }
-                return 1;
             }
             let title = window_title(h);
             if title.trim().is_empty() {
+                return 1;
+            }
+            let is_fg = h == ctx.fg_hwnd || pid == ctx.fg_pid;
+            if let Some(existing) = ctx.out.iter_mut().find(|e| e.pid == pid) {
+                // 只在“非最小化且（原来最小化 或 面积更大）”时替换主窗口信息
+                if !minimized && (existing.minimized || area > existing.area) {
+                    existing.area = area;
+                    existing.title = title;
+                    existing.fullscreen = fullscreen;
+                    existing.minimized = false;
+                }
+                if is_fg && !minimized {
+                    existing.is_foreground = true;
+                }
                 return 1;
             }
             let Some(name) = process_name(pid) else { return 1 };
@@ -806,25 +920,29 @@ pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
                 title,
                 exe_path: path,
                 ws,
-                fullscreen: is_fullscreen(h, &r),
-                is_foreground: is_fg,
+                fullscreen,
+                is_foreground: is_fg && !minimized,
+                minimized,
+                known_game: false,
+                platform: String::new(),
                 area,
             });
             1
         }
     }
 
+    let fg_hwnd = unsafe { GetForegroundWindow() };
     let fg_pid = unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
+        if fg_hwnd.is_null() {
             0
         } else {
             let mut p: u32 = 0;
-            GetWindowThreadProcessId(fg, &mut p);
+            GetWindowThreadProcessId(fg_hwnd, &mut p);
             p
         }
     };
     let mut ctx = EnumCtx {
+        fg_hwnd,
         fg_pid,
         self_pid: unsafe { GetCurrentProcessId() },
         hidden: hidden as *const _,
@@ -838,6 +956,7 @@ pub fn scan_game_windows(hidden: &HashSet<String>) -> Vec<WindowEntry> {
         b.is_foreground
             .cmp(&a.is_foreground)
             .then(b.fullscreen.cmp(&a.fullscreen))
+            .then(a.minimized.cmp(&b.minimized))
             .then(b.ws.cmp(&a.ws))
     });
     out
@@ -953,15 +1072,19 @@ pub fn set_dll_directory(dir: &str) -> bool {
 
 // ------------------------------------------------------------ 注册表
 
-pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
+const HKEY_CURRENT_USER: usize = 0x8000_0001;
+const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+
+fn reg_read(root: usize, subkey: &str, value_name: &str) -> Option<String> {
     unsafe {
-        let mut buf = [0u16; 1024];
+        let mut buf = [0u16; 2048];
         let mut size = (buf.len() * 2) as u32;
+        // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ：自动展开 %ProgramData% 一类的环境变量
         let rc = RegGetValueW(
-            0x8000_0002usize as HANDLE, // HKEY_LOCAL_MACHINE
+            root as HANDLE,
             wide(subkey).as_ptr(),
             wide(value_name).as_ptr(),
-            0x0000_0002, // RRF_RT_REG_SZ
+            0x0000_0002 | 0x0000_0004,
             std::ptr::null_mut(),
             buf.as_mut_ptr() as *mut c_void,
             &mut size,
@@ -970,8 +1093,67 @@ pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
             return None;
         }
         let s = from_wide(&buf);
-        if s.is_empty() { None } else { Some(s) }
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
+}
+
+pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
+    reg_read(HKEY_LOCAL_MACHINE, subkey, value_name)
+}
+
+pub fn reg_read_hkcu(subkey: &str, value_name: &str) -> Option<String> {
+    reg_read(HKEY_CURRENT_USER, subkey, value_name)
+}
+
+/// 枚举 HKLM 某个键下的直接子键名（用于 GOG 游戏列表）。
+pub fn reg_enum_subkeys_hklm(subkey: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut hkey: HANDLE = std::ptr::null_mut();
+        // KEY_READ = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY | READ_CONTROL
+        let rc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE as HANDLE,
+            wide(subkey).as_ptr(),
+            0,
+            0x20019,
+            &mut hkey,
+        );
+        if rc != 0 || hkey.is_null() {
+            return out;
+        }
+        let mut index: u32 = 0;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                hkey,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            let name = from_wide(&buf[..(len as usize).min(buf.len())]);
+            if !name.is_empty() {
+                out.push(name);
+            }
+            index = index.wrapping_add(1);
+            if index > 4096 {
+                break;
+            }
+        }
+        RegCloseKey(hkey);
+    }
+    out
 }
 
 /// 最小化启动外部程序（ShellExecuteW + SW_SHOWMINNOACTIVE=7）。

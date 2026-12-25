@@ -422,7 +422,16 @@ impl App {
             let (title, sub) = if fridge_busy {
                 ("正在冻结…".to_string(), busy_text.clone())
             } else if let Some(t) = &target {
-                (t.display_title(), format!("{} · PID {} · {}", t.name, t.pid, fmt_mb(t.ws)))
+                let mut sub = String::new();
+                if t.known_game && !t.platform.is_empty() {
+                    sub.push_str(&t.platform);
+                    sub.push_str(" · ");
+                }
+                if t.minimized {
+                    sub.push_str("已最小化 · ");
+                }
+                sub.push_str(&format!("{} · PID {} · {}", t.name, t.pid, fmt_mb(t.ws)));
+                (t.display_title(), sub)
             } else {
                 ("未检测到游戏".to_string(), "请先启动游戏，再点右上角刷新".to_string())
             };
@@ -613,11 +622,20 @@ impl App {
                 }
                 let text_w = (rr.width() - 58.0 - badge_w - 6.0).max(60.0);
                 text_elided(&clipped, Pos2::new(rr.left() + 55.0, rr.top() + 24.0), Align2::LEFT_CENTER, &e.title, bold(12.0), TEXT, text_w);
+                let mut meta = String::new();
+                if e.known_game && !e.platform.is_empty() {
+                    meta.push_str(&e.platform);
+                    meta.push_str(" · ");
+                }
+                if e.minimized {
+                    meta.push_str("已最小化 · ");
+                }
+                meta.push_str(&format!("{} · PID {} · {}", e.name, e.pid, fmt_mb(e.ws)));
                 text_elided(
                     &clipped,
                     Pos2::new(rr.left() + 55.0, rr.top() + 47.0),
                     Align2::LEFT_CENTER,
-                    &format!("{} · PID {} · {}", e.name, e.pid, fmt_mb(e.ws)),
+                    &meta,
                     prop(9.5),
                     TEXT2,
                     rr.width() - 64.0,

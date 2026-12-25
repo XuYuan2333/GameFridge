@@ -3,6 +3,7 @@
 mod appicon;
 mod audio;
 mod fridge;
+mod gamelib;
 mod input;
 mod limiter;
 mod macros;

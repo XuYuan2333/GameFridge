@@ -506,6 +506,8 @@ impl App {
         self.splash_window_ready = false;
         if !self.visible {
             self.prev_fg = native::foreground_window();
+            // 在面板抢走焦点之前先抓一次前景：小巧的窗口化游戏不靠“全屏 / 大内存”也能被记成当前目标
+            self.monitor.refresh(&self.settings, false);
         }
         // 面板可见期间：游戏拿到的 XInput 输入被清零（只让手柄操作工具箱）
         crate::padblock::set_active(true);
@@ -809,9 +811,11 @@ impl App {
     }
 
     pub fn do_refresh(&mut self) {
+        // 重新识别：后台重扫游戏库（Steam / Epic / GOG / Xbox），并强制刷新窗口列表
+        self.monitor.rescan_library();
         self.monitor.refresh(&self.settings, true);
         self.rtss_installed = rtss::installed();
-        self.toast("已刷新窗口列表", false);
+        self.toast("已刷新窗口列表并重新识别游戏", false);
     }
 
     fn cycle_page(&mut self, delta: i32) {
