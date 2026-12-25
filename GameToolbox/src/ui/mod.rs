@@ -1967,20 +1967,11 @@ impl App {
         let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 14.0), egui::vec2(4.0, 24.0));
         p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
         p.text(
-            Pos2::new(rect.left() + 27.0, rect.top() + 21.0),
+            Pos2::new(rect.left() + 27.0, rect.center().y),
             Align2::LEFT_CENTER,
             "掌机拓展工具箱",
             bold(16.0),
             TEXT,
-        );
-        text_elided(
-            &p,
-            Pos2::new(rect.left() + 27.0, rect.top() + 40.0),
-            Align2::LEFT_CENTER,
-            "GAME TOOLBOX · HANDHELD EXTENSION",
-            prop(8.6),
-            TEXT3,
-            rect.width() - 27.0 - 56.0,
         );
 
         // 右上关闭（收起面板到托盘）
@@ -2143,7 +2134,7 @@ impl App {
         p.rect_filled(full, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, 210));
 
         let cw = (full.width() - 28.0).max(280.0);
-        let card = Rect::from_center_size(full.center(), egui::vec2(cw, 264.0));
+        let card = Rect::from_center_size(full.center(), egui::vec2(cw, 228.0));
         p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ROG_RED, 200)));
 
         let (title, combo, hint1, hint2): (String, String, &str, &str) = match target {
@@ -2228,16 +2219,9 @@ impl App {
             Pos2::new(card.left() + 20.0, card.top() + 188.0),
             Align2::LEFT_CENTER,
             hint2,
-            prop(10.2),
+            prop(10.5),
             TEXT3,
             card.width() - 40.0,
-        );
-        p.text(
-            Pos2::new(card.center().x, card.bottom() - 24.0),
-            Align2::CENTER_CENTER,
-            "GAME TOOLBOX · 热键录制中",
-            prop(9.0),
-            TEXT3,
         );
     }
 }

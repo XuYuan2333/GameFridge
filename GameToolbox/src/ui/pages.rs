@@ -4,7 +4,7 @@ use super::widgets::*;
 use super::*;
 use crate::limiter::rtss;
 use crate::monitor::Monitor;
-use crate::store::{APP_VERSION, FPS_PRESETS, MAX_FPS, MIN_FPS};
+use crate::store::{FPS_PRESETS, MAX_FPS, MIN_FPS};
 
 fn fmt_mb(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
@@ -12,6 +12,20 @@ fn fmt_mb(bytes: u64) -> String {
     } else {
         format!("{:.0} MB", bytes as f64 / 1024.0 / 1024.0)
     }
+}
+
+/// 目标/列表共用的精简元信息：平台 · 最小化 · 内存（不显示 PID / exe 名）
+fn target_meta(e: &crate::native::WindowEntry) -> String {
+    let mut s = String::new();
+    if e.known_game && !e.platform.is_empty() {
+        s.push_str(&e.platform);
+        s.push_str(" · ");
+    }
+    if e.minimized {
+        s.push_str("已最小化 · ");
+    }
+    s.push_str(&fmt_mb(e.ws));
+    s
 }
 
 pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
@@ -96,7 +110,6 @@ fn hotkey_row(
     icon_color: Color32,
     icon_bg: Color32,
     title: &str,
-    desc: &str,
     combo: &str,
     btn_id: u64,
     enabled: bool,
@@ -115,8 +128,7 @@ fn hotkey_row(
     );
     let text_left = r.left() + 48.0;
     let text_w = (chip_rect.left() - text_left - 4.0).max(36.0);
-    text_elided(p, Pos2::new(text_left, r.top() + 16.0), Align2::LEFT_CENTER, title, bold(11.5), TEXT, text_w);
-    text_elided(p, Pos2::new(text_left, r.top() + 34.0), Align2::LEFT_CENTER, desc, prop(8.8), TEXT3, text_w);
+    text_elided(p, Pos2::new(text_left, r.center().y), Align2::LEFT_CENTER, title, bold(12.5), TEXT, text_w);
 
     p.rect_filled(chip_rect, Rounding::same(7.0), CARD3);
     p.rect_stroke(chip_rect, Rounding::same(7.0), Stroke::new(1.0_f32, BORDER));
@@ -150,7 +162,6 @@ impl App {
         let limiter_busy_text = self.limiter.busy_text.clone();
         let limiter_pid = self.limiter.active_pid;
         let fps = self.limiter.target_fps;
-        let backend_label = self.limiter.backend.label();
         let target_pid = target.as_ref().map(|t| t.pid).unwrap_or(0);
         let muted = self.muted_on && self.muted_pid == target_pid && target_pid != 0;
 
@@ -178,7 +189,7 @@ impl App {
         let (title, sub, state_tag): (String, String, Option<(&str, Color32, Color32)>) = if let Some(f) = &frozen {
             (
                 format!("「{}」", f.title()),
-                format!("{} · PID {} · 已释放 {} MB", f.process_name, f.pid, f.released_ram_mb),
+                format!("已释放 {} MB", f.released_ram_mb),
                 Some(("已冻结", AMBER_BG, AMBER)),
             )
         } else if let Some(t) = &target {
@@ -186,40 +197,30 @@ impl App {
                 Some(("锁帧中", ROG_RED_BG, RED))
             } else if muted {
                 Some(("已静音", BLUE_BG, BLUE))
-            } else if t.fullscreen {
-                Some(("全屏", PURPLE_BG, PURPLE))
-            } else if t.is_foreground {
-                Some(("前台", BLUE_BG, BLUE))
             } else {
                 None
             };
-            (
-                t.display_title(),
-                format!("{} · PID {} · {}", t.name, t.pid, fmt_mb(t.ws)),
-                tag,
-            )
+            (t.display_title(), target_meta(t), tag)
         } else {
-            (
-                "未检测到游戏".to_string(),
-                "先启动游戏，面板会自动识别前台窗口".to_string(),
-                None,
-            )
+            ("未检测到游戏".to_string(), String::new(), None)
         };
         let text_left = card.left() + 70.0;
         let reserved = if state_tag.is_some() { 74.0 } else { 4.0 };
-        text_elided(&p, Pos2::new(text_left, card.top() + 36.0), Align2::LEFT_CENTER, &title, bold(14.0), TEXT, cw - 70.0 - reserved);
-        text_elided(&p, Pos2::new(text_left, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.2), TEXT2, cw - 70.0 - 6.0);
+        let title_y = if sub.is_empty() { card.top() + 53.0 } else { card.top() + 36.0 };
+        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(14.0), TEXT, cw - 70.0 - reserved);
+        if !sub.is_empty() {
+            text_elided(&p, Pos2::new(text_left, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.5), TEXT2, cw - 70.0 - 6.0);
+        }
         if let Some((tag, bg, fg)) = state_tag {
-            pill(&p, Pos2::new(card.right() - 12.0, card.top() + 36.0), Align2::RIGHT_CENTER, tag, bg, fg, 9.8);
+            pill(&p, Pos2::new(card.right() - 12.0, title_y), Align2::RIGHT_CENTER, tag, bg, fg, 9.8);
         }
 
         // ---------- 快捷操作 2×2 磁贴 ----------
         let sec_y = card.bottom() + 18.0;
         p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT2);
-        p.text(Pos2::new(body.right() - 2.0, sec_y), Align2::RIGHT_CENTER, "点按立即执行", prop(9.2), TEXT3);
 
         let tiles_top = sec_y + 20.0;
-        let bottom_need = 8.0 + 42.0 + 10.0 + 46.0;
+        let bottom_need = 60.0;
         let th = (((body.bottom() - tiles_top - bottom_need) - 10.0) / 2.0).clamp(102.0, 128.0);
         let tw = (cw - 10.0) / 2.0;
 
@@ -234,18 +235,16 @@ impl App {
         self.freeze_rect = Some((ids::HOME_FREEZE, r1, can_long_home));
         let hold_p = self.freeze_hold_progress(ids::HOME_FREEZE);
         let hold_pending = self.freeze_hold_pending_sleep(ids::HOME_FREEZE);
-        let freeze_sub = if hold_pending {
-            "正在冻结，即将休眠…".to_string()
+        let freeze_sub: Option<String> = if hold_pending {
+            Some("正在冻结，即将休眠…".to_string())
         } else if fridge_busy {
-            fridge_busy_text.clone()
+            Some(fridge_busy_text.clone())
         } else if is_frozen {
-            "已冻结 · 点按解冻".to_string()
+            Some("已冻结".to_string())
         } else if let Some(p) = hold_p {
-            format!("继续按住 {:.1}s 后休眠", ((1.0 - p) * 3.0).max(0.0))
-        } else if target.is_some() {
-            "点按冻结 · 长按 3s 休眠".to_string()
+            Some(format!("{:.1}s 后休眠", ((1.0 - p) * 3.0).max(0.0)))
         } else {
-            "冻结并释放内存".to_string()
+            None
         };
         if tile(
             ui,
@@ -256,7 +255,7 @@ impl App {
             !fridge_busy && (is_frozen || target.is_some()),
             "snow",
             "游戏冰箱",
-            Some(&freeze_sub),
+            freeze_sub.as_deref(),
             AMBER,
             is_frozen || fridge_busy || hold_p.is_some() || hold_pending,
         ) {
@@ -274,12 +273,12 @@ impl App {
         }
 
         // 2) 帧率锁定
-        let limit_sub = if limiter_busy {
-            limiter_busy_text.clone()
+        let limit_sub: Option<String> = if limiter_busy {
+            Some(limiter_busy_text.clone())
         } else if limiter_active {
-            format!("锁帧中 · {} FPS", fps)
+            Some(format!("锁帧中 · {} FPS", fps))
         } else {
-            format!("开启 · {} FPS", fps)
+            None
         };
         if tile(
             ui,
@@ -290,7 +289,7 @@ impl App {
             !limiter_busy && (limiter_active || target.is_some()),
             "gauge",
             "帧率锁定",
-            Some(&limit_sub),
+            limit_sub.as_deref(),
             ROG_RED,
             limiter_active || limiter_busy,
         ) {
@@ -298,7 +297,7 @@ impl App {
         }
 
         // 3) 帧率设置（跳转锁帧页）
-        let fps_sub = format!("{} FPS · {}", fps, backend_label);
+        let fps_sub = format!("{} FPS", fps);
         if tile(
             ui,
             &p,
@@ -316,15 +315,7 @@ impl App {
         }
 
         // 4) 游戏静音（按进程 WASAPI 会话）
-        let mute_sub = if is_frozen {
-            "冰箱中不可用".to_string()
-        } else if target.is_none() {
-            "无游戏目标".to_string()
-        } else if muted {
-            "已静音 · 点按恢复".to_string()
-        } else {
-            "仅静音这个游戏".to_string()
-        };
+        let mute_sub = if muted { Some("已静音") } else { None };
         if tile(
             ui,
             &p,
@@ -334,7 +325,7 @@ impl App {
             target.is_some() && !is_frozen && !fridge_busy,
             "speaker",
             "游戏静音",
-            Some(&mute_sub),
+            mute_sub,
             BLUE,
             muted,
         ) {
@@ -353,33 +344,6 @@ impl App {
             self.pending_actions.push(ids::HOME_GOTO_SETTINGS);
         }
 
-        // ---------- 底部说明：呼出键提示 ----------
-        let tip_y = body.bottom() - 40.0;
-        let tip1 = format!(
-            "呼出：{} / 手柄 {}（也可点托盘）",
-            self.settings.panel_hotkey_text(),
-            self.settings.panel_pad_text()
-        );
-        draw_icon(&p, "bolt", Pos2::new(body.left() + 9.0, tip_y), 6.5, ROG_RED, 1.8);
-        text_elided(
-            &p,
-            Pos2::new(body.left() + 24.0, tip_y),
-            Align2::LEFT_CENTER,
-            &tip1,
-            prop(9.5),
-            TEXT2,
-            cw - 24.0,
-        );
-        let tip2 = "冰箱 / 锁帧 / 静音 / 磁贴 · 长按冰箱 3s 休眠 · 设置可改键与动画";
-        text_elided(
-            &p,
-            Pos2::new(body.left() + 24.0, tip_y + 19.0),
-            Align2::LEFT_CENTER,
-            tip2,
-            prop(9.2),
-            TEXT3,
-            cw - 24.0,
-        );
     }
 
     // ============================================================ 游戏冰箱
@@ -405,7 +369,7 @@ impl App {
             draw_icon(&p, "snow", it.center(), 11.5, AMBER, 2.0);
             let btn = Rect::from_min_size(Pos2::new(card.right() - 12.0 - 92.0, card.top() + 32.0), egui::vec2(92.0, 42.0));
             let title = format!("「{}」", f.title());
-            let mut meta = format!("{} · PID {} · 释放 {} MB", f.process_name, f.pid, f.released_ram_mb);
+            let mut meta = format!("已释放 {} MB", f.released_ram_mb);
             if f.muted_by_fridge && !f.was_muted_before {
                 meta.push_str(" · 已静音");
             }
@@ -422,22 +386,16 @@ impl App {
             let (title, sub) = if fridge_busy {
                 ("正在冻结…".to_string(), busy_text.clone())
             } else if let Some(t) = &target {
-                let mut sub = String::new();
-                if t.known_game && !t.platform.is_empty() {
-                    sub.push_str(&t.platform);
-                    sub.push_str(" · ");
-                }
-                if t.minimized {
-                    sub.push_str("已最小化 · ");
-                }
-                sub.push_str(&format!("{} · PID {} · {}", t.name, t.pid, fmt_mb(t.ws)));
-                (t.display_title(), sub)
+                (t.display_title(), target_meta(t))
             } else {
-                ("未检测到游戏".to_string(), "请先启动游戏，再点右上角刷新".to_string())
+                ("未检测到游戏".to_string(), String::new())
             };
             let btn = Rect::from_min_size(Pos2::new(card.right() - 12.0 - 96.0, card.top() + 31.0), egui::vec2(96.0, 42.0));
-            text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 36.0), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, cw - 70.0 - 110.0);
-            text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.0), TEXT2, cw - 70.0 - 110.0);
+            let title_y = if sub.is_empty() { card.top() + 53.0 } else { card.top() + 36.0 };
+            text_elided(&p, Pos2::new(card.left() + 70.0, title_y), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, cw - 70.0 - 110.0);
+            if !sub.is_empty() {
+                text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.2), TEXT2, cw - 70.0 - 110.0);
+            }
             let limiter_conflict = self.limiter.active
                 && target.as_ref().map(|t| t.pid == self.limiter.active_pid).unwrap_or(false);
             let can_long_fridge = !fridge_busy && target.is_some() && !limiter_conflict;
@@ -484,29 +442,11 @@ impl App {
             if button(ui, &p, &mut self.nav, ids::FRIDGE_AUTO, auto_btn, true, BtnKind::Ghost, None, "恢复自动") {
                 self.pending_actions.push(ids::FRIDGE_AUTO);
             }
-            text_elided(
-                &p,
-                Pos2::new(auto_btn.left() - 10.0, sec_y),
-                Align2::RIGHT_CENTER,
-                "X 切换自动 · Y 结束任务",
-                prop(9.2),
-                TEXT3,
-                (auto_btn.left() - 10.0 - body.left() - 2.0).max(40.0),
-            );
         } else {
             let rf = Rect::from_min_size(Pos2::new(body.right() - 78.0, sec_y - 16.0), egui::vec2(78.0, 30.0));
             if button(ui, &p, &mut self.nav, ids::FRIDGE_REFRESH, rf, true, BtnKind::Ghost, None, "刷新") {
                 self.pending_actions.push(ids::FRIDGE_REFRESH);
             }
-            text_elided(
-                &p,
-                Pos2::new(rf.left() - 10.0, sec_y),
-                Align2::RIGHT_CENTER,
-                "A 选目标 · X 自动 · Y 结束任务",
-                prop(9.2),
-                TEXT3,
-                (rf.left() - 10.0 - body.left() - 2.0).max(40.0),
-            );
         }
 
         // 列表
@@ -549,18 +489,11 @@ impl App {
 
         if entries.is_empty() {
             p.text(
-                Pos2::new(list_rect.center().x, list_rect.center().y - 18.0),
+                Pos2::new(list_rect.center().x, list_rect.center().y),
                 Align2::CENTER_CENTER,
                 "没有可冻结的窗口",
                 bold(13.0),
                 TEXT2,
-            );
-            p.text(
-                Pos2::new(list_rect.center().x, list_rect.center().y + 14.0),
-                Align2::CENTER_CENTER,
-                "启动游戏后点右上角「刷新」",
-                prop(10.5),
-                TEXT3,
             );
         } else {
             let clipped = p.with_clip_rect(list_rect.shrink(2.0));
@@ -622,21 +555,13 @@ impl App {
                 }
                 let text_w = (rr.width() - 58.0 - badge_w - 6.0).max(60.0);
                 text_elided(&clipped, Pos2::new(rr.left() + 55.0, rr.top() + 24.0), Align2::LEFT_CENTER, &e.title, bold(12.0), TEXT, text_w);
-                let mut meta = String::new();
-                if e.known_game && !e.platform.is_empty() {
-                    meta.push_str(&e.platform);
-                    meta.push_str(" · ");
-                }
-                if e.minimized {
-                    meta.push_str("已最小化 · ");
-                }
-                meta.push_str(&format!("{} · PID {} · {}", e.name, e.pid, fmt_mb(e.ws)));
+                let meta = target_meta(e);
                 text_elided(
                     &clipped,
                     Pos2::new(rr.left() + 55.0, rr.top() + 47.0),
                     Align2::LEFT_CENTER,
                     &meta,
-                    prop(9.5),
+                    prop(10.0),
                     TEXT2,
                     rr.width() - 64.0,
                 );
@@ -664,7 +589,7 @@ impl App {
         };
         let ctx = ui.ctx().clone();
         let cw = (area.width() - 24.0).max(300.0);
-        let card_h = 268.0;
+        let card_h = 232.0;
         let t = if animations_enabled() && self.modal_kind == 3 {
             ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
         } else {
@@ -708,48 +633,43 @@ impl App {
                 let it = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 18.0), egui::vec2(44.0, 44.0));
                 p.rect_filled(it, Rounding::same(10.0), RED_BG);
                 draw_icon(&p, "exit", it.center(), 10.5, RED, 2.0);
-                p.text(Pos2::new(card.left() + 74.0, card.top() + 32.0), Align2::LEFT_CENTER, "结束任务？", bold(16.0), TEXT);
-                p.text(Pos2::new(card.right() - 18.0, card.top() + 32.0), Align2::RIGHT_CENTER, "A 确认 · B 取消", prop(9.2), TEXT3);
-                p.text(Pos2::new(card.left() + 74.0, card.top() + 52.0), Align2::LEFT_CENTER, "将强制结束该应用的进程", prop(9.4), TEXT3);
+                p.text(Pos2::new(card.left() + 74.0, card.top() + 40.0), Align2::LEFT_CENTER, "结束任务？", bold(16.0), TEXT);
 
-                let info = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 80.0), egui::vec2(cw - 36.0, 66.0));
+                let info = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 64.0), egui::vec2(cw - 36.0, 60.0));
                 p.rect(info, Rounding::same(9.0), CARD2, Stroke::new(1.0_f32, BORDER));
                 text_elided(
                     &p,
-                    Pos2::new(info.left() + 12.0, info.top() + 23.0),
+                    Pos2::new(info.left() + 12.0, info.top() + 21.0),
                     Align2::LEFT_CENTER,
                     &title,
-                    bold(12.8),
+                    bold(13.0),
                     TEXT,
                     info.width() - 24.0,
                 );
                 text_elided(
                     &p,
-                    Pos2::new(info.left() + 12.0, info.top() + 46.0),
+                    Pos2::new(info.left() + 12.0, info.top() + 42.0),
                     Align2::LEFT_CENTER,
-                    &format!("{} · PID {}", name, target.pid),
-                    prop(9.6),
+                    &name,
+                    prop(10.2),
                     TEXT2,
                     info.width() - 24.0,
                 );
 
-                let warning = if frozen {
-                    "该应用当前在冰箱中冻结，结束任务会直接终止它且无法恢复。"
-                } else {
-                    "未保存的内容会丢失，操作不可撤销。"
-                };
-                text_elided(
-                    &p,
-                    Pos2::new(card.left() + 18.0, card.top() + 169.0),
-                    Align2::LEFT_CENTER,
-                    warning,
-                    prop(9.6),
-                    AMBER,
-                    cw - 36.0,
-                );
+                if frozen {
+                    text_elided(
+                        &p,
+                        Pos2::new(card.left() + 18.0, card.top() + 143.0),
+                        Align2::LEFT_CENTER,
+                        "已冻结，结束后无法恢复",
+                        prop(10.0),
+                        AMBER,
+                        cw - 36.0,
+                    );
+                }
 
                 let bw = (cw - 36.0 - 8.0) / 2.0;
-                let btn_y = card.top() + 204.0;
+                let btn_y = card.top() + 172.0;
                 let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, btn_y), egui::vec2(bw, 44.0));
                 let ok = Rect::from_min_size(Pos2::new(cancel.right() + 8.0, btn_y), egui::vec2(bw, 44.0));
                 if modal_confirm_button(ui, &p, cancel, ids::FRIDGE_CLOSE_CANCEL, "B  取消", false) {
@@ -783,15 +703,6 @@ impl App {
         let rtss_running = rtss::running().is_some();
 
         let body = area;
-        // 状态标签放在目标帧率卡片右上角
-        let (st_text, st_color) = if busy {
-            ("准备中…", BLUE)
-        } else if active {
-            ("● 锁帧中", GREEN)
-        } else {
-            ("○ 未锁帧", TEXT3)
-        };
-        p.text(Pos2::new(body.right() - 16.0, body.top() + 23.0), Align2::RIGHT_CENTER, st_text, bold(10.5), st_color);
         let cw = body.width();
 
         // ---------- 目标帧率卡片 ----------
@@ -845,7 +756,7 @@ impl App {
             true,
             "bolt",
             "内置引擎",
-            Some("免安装 · DX9 / DX11"),
+            Some("DX9 / DX11"),
             BLUE,
             backend == LimitBackend::BuiltIn,
         ) {
@@ -853,12 +764,12 @@ impl App {
         }
         let rtss_sub = if rtss_installed {
             if rtss_running {
-                "VK / GL · 运行中"
+                "运行中"
             } else {
-                "VK / GL · 未运行"
+                "未运行"
             }
         } else {
-            "未检测到 RTSS"
+            "未安装"
         };
         if tile(
             ui,
@@ -953,40 +864,23 @@ impl App {
         let caption = if active_notice {
             notice.clone()
         } else if active {
-            format!("「{}」 · PID {} · 目标 {} FPS", active_title, active_pid, fps)
+            format!("「{}」 · 目标 {} FPS", active_title, fps)
         } else if err_mode {
             last_error.clone()
         } else if notice_mode {
             notice.clone()
         } else {
-            format!("当前引擎：{} · 目标 {} FPS", backend.label(), fps)
+            String::new()
         };
-        let cap_color = if err_mode { RED } else if warn_card { AMBER } else { TEXT2 };
-        text_elided(
-            &p,
-            Pos2::new(st_card.left() + 16.0, st_card.top() + 116.0),
-            Align2::LEFT_CENTER,
-            &caption,
-            prop(10.2),
-            cap_color,
-            st_card.width() - 32.0,
-        );
-
-        let hint = if st_card.height() > 150.0 {
-            Some("Y 切换引擎 · 使用 RTSS 时会请求一次管理员授权并自动启动 RTSS")
-        } else {
-            None
-        };
-        if let Some(h) = hint {
-            let hy = st_card.bottom() - 19.0;
-            hairline(&p, st_card.left() + 14.0, st_card.right() - 14.0, hy - 13.0);
+        if !caption.is_empty() {
+            let cap_color = if err_mode { RED } else if warn_card { AMBER } else { TEXT2 };
             text_elided(
                 &p,
-                Pos2::new(st_card.left() + 16.0, hy),
+                Pos2::new(st_card.left() + 16.0, st_card.top() + 116.0),
                 Align2::LEFT_CENTER,
-                h,
-                prop(9.0),
-                TEXT3,
+                &caption,
+                prop(10.5),
+                cap_color,
                 st_card.width() - 32.0,
             );
         }
@@ -1015,7 +909,6 @@ impl App {
             BLUE,
             BLUE_BG,
             "呼出面板 · 键盘",
-            "全局快捷键，游戏中也能呼出",
             &self.settings.panel_hotkey_text(),
             ids::SET_HOTKEY_PANEL_KEY,
             rec_ok,
@@ -1031,7 +924,6 @@ impl App {
             ROG_RED,
             ROG_RED_BG,
             "呼出面板 · 手柄",
-            "默认 LB+RB+菜单，可自行录制",
             &self.settings.panel_pad_text(),
             ids::SET_HOTKEY_PANEL_PAD,
             rec_ok,
@@ -1058,16 +950,7 @@ impl App {
         let gi3 = Rect::from_min_size(Pos2::new(g3.left() + 10.0, g3.top() + 9.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi3, Rounding::same(8.0), BLUE_BG);
         draw_icon(&p, "bolt", gi3.center(), 7.3, BLUE, 1.8);
-        p.text(Pos2::new(g3.left() + 48.0, g3.top() + 15.0), Align2::LEFT_CENTER, "动画效果", bold(11.5), TEXT);
-        text_elided(
-            &p,
-            Pos2::new(g3.left() + 48.0, g3.top() + 34.0),
-            Align2::LEFT_CENTER,
-            "页面滑动 / 按钮反馈 / 显隐过渡；关闭后瞬时切换更省资源",
-            prop(8.5),
-            TEXT3,
-            cw - 48.0 - 68.0,
-        );
+        p.text(Pos2::new(g3.left() + 48.0, g3.center().y), Align2::LEFT_CENTER, "动画效果", bold(12.5), TEXT);
         let sw3 = Rect::from_min_size(Pos2::new(g3.right() - 8.0 - 54.0, g3.top() + 6.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::SET_ANIMATIONS, sw3, self.settings.animations, true) {
             self.pending_actions.push(ids::SET_ANIMATIONS);
@@ -1079,16 +962,7 @@ impl App {
         let gi4 = Rect::from_min_size(Pos2::new(g4.left() + 10.0, g4.top() + 9.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi4, Rounding::same(8.0), AMBER_BG);
         draw_icon(&p, "clock", gi4.center(), 7.3, AMBER, 1.8);
-        p.text(Pos2::new(g4.left() + 48.0, g4.top() + 15.0), Align2::LEFT_CENTER, "自动恢复锁帧", bold(11.5), TEXT);
-        text_elided(
-            &p,
-            Pos2::new(g4.left() + 48.0, g4.top() + 34.0),
-            Align2::LEFT_CENTER,
-            "记住游戏与帧率，下次启动自动开启（不占用快捷键）",
-            prop(8.5),
-            TEXT3,
-            cw - 48.0 - 68.0,
-        );
+        p.text(Pos2::new(g4.left() + 48.0, g4.center().y), Align2::LEFT_CENTER, "自动恢复锁帧", bold(12.5), TEXT);
         let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 6.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw4, self.settings.limit_remember, true) {
             self.pending_actions.push(ids::LIMIT_REMEMBER);
@@ -1096,36 +970,6 @@ impl App {
 
         // ---------- 底部按钮 ----------
         let btn_y = body.bottom() - 42.0;
-
-        // ---------- 掌机操作提示（填充剩余空间） ----------
-        let tips_top = beh_card.bottom() + 8.0;
-        let tips_card = Rect::from_min_max(
-            Pos2::new(body.left(), tips_top),
-            Pos2::new(body.right(), (btn_y - 10.0).max(tips_top + 86.0)),
-        );
-        panel_card(&p, tips_card, CARD2, BORDER);
-        p.text(Pos2::new(tips_card.left() + 14.0, tips_card.top() + 20.0), Align2::LEFT_CENTER, "掌机操作提示", bold(10.8), TEXT3);
-        let tips = [
-            "十字键 移动焦点 · A 确认 · B 返回上一级（最外层才关闭）".to_string(),
-            "冰箱：X 切换自动 · Y 结束任务 · 磁贴：Y 编辑 / B 退出".to_string(),
-            format!(
-                "呼出：{} / 手柄 {}（也可点托盘）",
-                self.settings.panel_hotkey_text(),
-                self.settings.panel_pad_text()
-            ),
-            format!("v{} · Rust + egui · 单 exe 无驱动", APP_VERSION),
-        ];
-        for (i, line) in tips.iter().enumerate() {
-            text_elided(
-                &p,
-                Pos2::new(tips_card.left() + 14.0, tips_card.top() + 46.0 + i as f32 * 23.0),
-                Align2::LEFT_CENTER,
-                line,
-                if i == 3 { prop(8.8) } else { prop(9.4) },
-                if i == 3 { TEXT3 } else { TEXT2 },
-                cw - 28.0,
-            );
-        }
 
         let bw = (cw - 8.0) / 2.0;
         let open_b = Rect::from_min_size(Pos2::new(body.left(), btn_y), egui::vec2(bw, 42.0));

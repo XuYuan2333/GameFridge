@@ -36,7 +36,6 @@ pub fn draw(ui: &mut Ui, t_ms: f32) {
 
     let red = Color32::from_rgb(0xFF, 0x2D, 0x3A);
     let white = Color32::from_rgb(0xF2, 0xF5, 0xF8);
-    let grey = Color32::from_rgb(0x9A, 0xA1, 0xAB);
 
     // 圆角卡片底 + 细描边（v4.8 不透明窗口：淡入淡出用底色 → 卡片色的过渡表现）
     let card_bg = Color32::from_rgb(0x14, 0x16, 0x1B);
@@ -73,18 +72,11 @@ pub fn draw(ui: &mut Ui, t_ms: f32) {
     // 文案（固定字号，不乘主界面的 1.2× 全局字体缩放）
     let tx = ix + ic + 12.0;
     p.text(
-        Pos2::new(tx, full.top() + 27.0),
+        Pos2::new(tx, full.center().y - 3.0),
         Align2::LEFT_CENTER,
         "掌机拓展工具箱 已启动",
         theme::bold(17.5),
         fade(white, alpha),
-    );
-    p.text(
-        Pos2::new(tx, full.top() + 51.0),
-        Align2::LEFT_CENTER,
-        "已驻留系统托盘 · 点击图标展开右侧面板",
-        theme::prop(9.5),
-        fade(grey, alpha),
     );
 
     // 底部红色进度条（内缩 16，避免方角盖住卡片圆角）

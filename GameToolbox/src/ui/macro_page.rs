@@ -642,10 +642,9 @@ impl App {
             self.pending_actions.push(ids::MACRO_ADD_FILE);
         }
 
-        // 说明行 + 右侧「编辑 / 完成」入口（触摸/鼠标也能进入编辑模式；手柄 Y 同效）
-        let hint_y = body.top() + 54.0;
+        // 右侧「编辑 / 完成」入口（触摸/鼠标也能进入编辑模式；手柄 Y 同效）
         let edit_mode = self.macro_edit_mode;
-        let mode_rect = Rect::from_min_size(Pos2::new(body.right() - 88.0, hint_y - 15.0), egui::vec2(88.0, 30.0));
+        let mode_rect = Rect::from_min_size(Pos2::new(body.right() - 88.0, body.top() + 48.0), egui::vec2(88.0, 30.0));
         if button(
             ui,
             &p,
@@ -659,21 +658,8 @@ impl App {
         ) {
             self.pending_actions.push(ids::MACRO_EDIT_MODE);
         }
-        text_elided(
-            &p,
-            Pos2::new(body.left() + 2.0, hint_y),
-            Align2::LEFT_CENTER,
-            if edit_mode {
-                "编辑模式：上方编辑 · 下方删除 · B 退出"
-            } else {
-                "点磁贴立即执行 · Y 或右上「编辑」进入编辑"
-            },
-            prop(9.0),
-            if edit_mode { AMBER } else { TEXT3 },
-            (cw - 98.0).max(60.0),
-        );
 
-        let tiles_top = body.top() + 74.0;
+        let tiles_top = body.top() + 88.0;
         let view_bottom = area.bottom();
         let view_h = (view_bottom - tiles_top).max(10.0);
         let gap = 10.0;
@@ -716,19 +702,10 @@ impl App {
         self.scroll_macro = self.scroll_macro.clamp(0.0, max_scroll);
 
         if n == 0 {
-            let empty = Rect::from_min_size(Pos2::new(body.left(), tiles_top), egui::vec2(content_w, 176.0));
+            let empty = Rect::from_min_size(Pos2::new(body.left(), tiles_top), egui::vec2(content_w, 132.0));
             panel_card(&p, empty, CARD, BORDER);
-            draw_icon(&p, "bolt", Pos2::new(empty.center().x, empty.top() + 54.0), 14.0, TEXT3, 1.9);
-            p.text(Pos2::new(empty.center().x, empty.top() + 94.0), Align2::CENTER_CENTER, "还没有磁贴", bold(13.5), TEXT2);
-            text_elided(
-                &p,
-                Pos2::new(empty.center().x, empty.top() + 124.0),
-                Align2::CENTER_CENTER,
-                "点上方「添加快捷键」或「添加文件」新建磁贴",
-                prop(10.0),
-                TEXT3,
-                content_w - 20.0,
-            );
+            draw_icon(&p, "bolt", Pos2::new(empty.center().x, empty.top() + 42.0), 14.0, TEXT3, 1.9);
+            p.text(Pos2::new(empty.center().x, empty.top() + 88.0), Align2::CENTER_CENTER, "还没有磁贴", bold(13.5), TEXT2);
         } else {
             let clip_rect = Rect::from_min_max(Pos2::new(area.left() - 2.0, tiles_top - 4.0), Pos2::new(area.right() + 2.0, view_bottom + 4.0));
             let clipped = p.with_clip_rect(clip_rect);
@@ -858,44 +835,25 @@ impl App {
                     rr.width() - 54.0 - 12.0,
                 );
 
-                // 触发方式描述
-                let (trig, trig_color) = if is_file {
-                    ("文件 · 点击打开（相当于双击）".to_string(), TEXT2)
-                } else {
-                    let color = match &m.trigger {
+                // 触发方式（文件磁贴不占副行，标题已显示文件名）
+                if !is_file {
+                    let trig_color = match &m.trigger {
                         Trigger::Key { vk, .. } if *vk == 0 => AMBER,
                         Trigger::Gamepad { mask } if !macros::pad_combo_valid(*mask) => AMBER,
                         _ => TEXT2,
                     };
-                    (macros::trigger_line(&m.trigger), color)
-                };
-                text_elided(
-                    &clipped,
-                    Pos2::new(rr.left() + 13.0, rr.top() + 67.0),
-                    Align2::LEFT_CENTER,
-                    &trig,
-                    prop(10.0),
-                    trig_color,
-                    rr.width() - 26.0,
-                );
-                // 底部动作数量提示（文件磁贴不显示动作数）
-                let act_line = if is_file {
-                    String::new()
-                } else if m.actions.len() > 1 {
-                    format!("{}+ 条操作", m.actions.len())
-                } else if m.actions.is_empty() {
-                    "未配置操作".to_string()
-                } else {
-                    "".to_string()
-                };
-                if !act_line.is_empty() {
-                    clipped.text(
-                        Pos2::new(rr.left() + 13.0, rr.top() + 95.0),
-                        Align2::LEFT_CENTER,
-                        &act_line,
-                        prop(9.0),
-                        TEXT3,
-                    );
+                    let trig = macros::trigger_line(&m.trigger);
+                    if !trig.is_empty() {
+                        text_elided(
+                            &clipped,
+                            Pos2::new(rr.left() + 13.0, rr.top() + 78.0),
+                            Align2::LEFT_CENTER,
+                            &trig,
+                            prop(11.0),
+                            trig_color,
+                            rr.width() - 26.0,
+                        );
+                    }
                 }
 
                 focus_ring(ui, &clipped, main_id, rr, 11.0, focused);
@@ -928,12 +886,11 @@ impl App {
             self.pending_actions.push(ids::MACRO_EDIT_BACK);
         }
         p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑磁贴", bold(15.0), TEXT);
-        p.text(Pos2::new(area.right() - 2.0, area.top() + 18.5), Align2::RIGHT_CENTER, "修改即时生效", prop(9.0), TEXT3);
 
         // ---- 触发方式卡片 ----
-        let trig_card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 180.0));
+        let trig_card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 156.0));
         panel_card(&p, trig_card, CARD2, BORDER);
-        p.text(Pos2::new(trig_card.left() + 14.0, trig_card.top() + 19.0), Align2::LEFT_CENTER, "触发方式（全局生效）", bold(10.5), TEXT3);
+        p.text(Pos2::new(trig_card.left() + 14.0, trig_card.top() + 19.0), Align2::LEFT_CENTER, "触发方式", bold(12.0), TEXT3);
 
         let tabs_y = trig_card.top() + 33.0;
         let tab_w = (cw - 28.0 - 8.0) / 3.0;
@@ -965,24 +922,6 @@ impl App {
                 if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_RECORD, rec_rect, true, kind, Some("bolt"), if *vk == 0 { "录制" } else { "重录" }) {
                     self.pending_actions.push(ids::MACRO_TRIG_RECORD);
                 }
-                text_elided(
-                    &p,
-                    Pos2::new(trig_card.left() + 14.0, y0 + 60.0),
-                    Align2::LEFT_CENTER,
-                    "全局快捷键，游戏里也能触发；F1–F24 可单独使用，其余需搭配修饰键",
-                    prop(9.0),
-                    TEXT3,
-                    cw - 28.0,
-                );
-                text_elided(
-                    &p,
-                    Pos2::new(trig_card.left() + 14.0, y0 + 80.0),
-                    Align2::LEFT_CENTER,
-                    "Alt+Tab、Win 等系统组合可能被拦截：动作请优先用上方预设",
-                    prop(9.0),
-                    TEXT3,
-                    cw - 28.0,
-                );
             }
             Trigger::Mouse { button: cur_btn, mods } => {
                 let n = MouseButton::ALL.len() as f32;
@@ -1008,15 +947,6 @@ impl App {
                         self.pending_actions.push(ids::macro_mouse_mod(i));
                     }
                 }
-                text_elided(
-                    &p,
-                    Pos2::new(trig_card.left() + 14.0, y0 + 88.0),
-                    Align2::LEFT_CENTER,
-                    "全局生效：左/右键会与日常点击同时触发，推荐侧键4/5或中键",
-                    prop(9.0),
-                    TEXT3,
-                    cw - 28.0,
-                );
             }
             Trigger::Gamepad { mask } => {
                 let n = 6.0;
@@ -1034,49 +964,27 @@ impl App {
                         self.pending_actions.push(ids::macro_pad_chip(i));
                     }
                 }
-                let valid = macros::pad_combo_valid(*mask);
-                let hint = if valid {
-                    format!("当前：{}（至少 2 键；L3 / R3 可单键）", macros::pad_combo_text(*mask))
-                } else {
-                    format!("需选至少 2 个键（L3 / R3 可单键）· 当前：{}", macros::pad_combo_text(*mask))
-                };
-                text_elided(
-                    &p,
-                    Pos2::new(trig_card.left() + 14.0, y0 + 88.0),
-                    Align2::LEFT_CENTER,
-                    &hint,
-                    prop(9.0),
-                    if valid { TEXT3 } else { AMBER },
-                    cw - 28.0,
-                );
+                if !macros::pad_combo_valid(*mask) {
+                    text_elided(
+                        &p,
+                        Pos2::new(trig_card.right() - 14.0, trig_card.top() + 19.0),
+                        Align2::RIGHT_CENTER,
+                        "至少 2 键（L3/R3 可单键）",
+                        prop(10.0),
+                        AMBER,
+                        cw - 90.0,
+                    );
+                }
             }
         }
 
         // ---- 执行操作 ----
         let ah_y = trig_card.bottom() + 16.0;
         p.text(Pos2::new(area.left() + 2.0, ah_y), Align2::LEFT_CENTER, "执行操作", bold(12.0), TEXT2);
-        p.text(
-            Pos2::new(area.right() - 2.0, ah_y),
-            Align2::RIGHT_CENTER,
-            format!("按顺序执行 · {}/{}", m.actions.len(), MAX_ACTIONS),
-            prop(9.0),
-            TEXT3,
-        );
 
         let rows_top = ah_y + 16.0;
         let row_h = 40.0;
         let stride = 44.0;
-        if m.actions.is_empty() {
-            let rr = Rect::from_min_size(Pos2::new(area.left(), rows_top), egui::vec2(cw, 54.0));
-            panel_card(&p, rr, CARD, BORDER);
-            p.text(
-                rr.center(),
-                Align2::CENTER_CENTER,
-                "还没有操作：点下方「＋ 键盘 / ＋ 鼠标 / ＋ 延迟」添加",
-                prop(10.5),
-                TEXT3,
-            );
-        }
         for (i, a) in m.actions.iter().enumerate().take(MAX_ACTIONS) {
             let rr = Rect::from_min_size(Pos2::new(area.left(), rows_top + i as f32 * stride), egui::vec2(cw, row_h));
             let row_id = ids::macro_action_row(i);
@@ -1182,10 +1090,9 @@ impl App {
             self.pending_actions.push(ids::MACRO_EDIT_BACK);
         }
         p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑文件磁贴", bold(15.0), TEXT);
-        p.text(Pos2::new(area.right() - 2.0, area.top() + 18.5), Align2::RIGHT_CENTER, "点击 = 双击打开", prop(9.0), TEXT3);
 
         // ---- 文件卡片 ----
-        let card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 238.0));
+        let card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 216.0));
         panel_card(&p, card, CARD2, alpha(PURPLE, 150));
         let it = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 16.0), egui::vec2(52.0, 52.0));
         p.rect_filled(it, Rounding::same(12.0), PURPLE_BG);
@@ -1201,51 +1108,15 @@ impl App {
             TEXT,
             cw - 80.0 - 16.0,
         );
-        text_elided(
-            &p,
-            Pos2::new(card.left() + 80.0, card.top() + 56.0),
-            Align2::LEFT_CENTER,
-            "系统默认程序打开 · 相当于资源管理器里双击",
-            prop(9.0),
-            TEXT3,
-            cw - 80.0 - 16.0,
-        );
-
-        p.text(Pos2::new(card.left() + 14.0, card.top() + 88.0), Align2::LEFT_CENTER, "文件路径", prop(9.2), TEXT3);
-        let path_box = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 100.0), egui::vec2(cw - 28.0, 58.0));
+        let path_box = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 80.0), egui::vec2(cw - 28.0, 62.0));
         p.rect(path_box, Rounding::same(8.0), CARD, Stroke::new(1.0_f32, BORDER));
-        let path_painter = p.with_clip_rect(path_box.shrink(5.0));
-        let galley = path_painter.layout(m.file_path.clone(), prop(10.0), TEXT2, path_box.width() - 16.0);
-        path_painter.galley(path_box.left_top() + egui::vec2(8.0, 7.0), galley, TEXT2);
+        let path_painter = p.with_clip_rect(path_box.shrink(6.0));
+        let galley = path_painter.layout(m.file_path.clone(), prop(10.5), TEXT2, path_box.width() - 16.0);
+        path_painter.galley(path_box.left_top() + egui::vec2(8.0, 8.0), galley, TEXT2);
 
         let rep_rect = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.bottom() - 54.0), egui::vec2(cw - 28.0, 42.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_FILE_REPLACE, rep_rect, true, BtnKind::Soft, Some("folder"), "重新选择文件") {
             self.pending_actions.push(ids::MACRO_FILE_REPLACE);
-        }
-
-        // ---- 使用说明 ----
-        let tip = Rect::from_min_max(
-            Pos2::new(area.left(), card.bottom() + 10.0),
-            Pos2::new(area.right(), (area.bottom() - 54.0).max(card.bottom() + 98.0)),
-        );
-        panel_card(&p, tip, CARD, BORDER);
-        p.text(Pos2::new(tip.left() + 14.0, tip.top() + 22.0), Align2::LEFT_CENTER, "使用说明", bold(10.5), TEXT3);
-        let lines = [
-            "在列表里点击这个磁贴，会像双击文件一样用默认程序打开",
-            "支持 exe / 快捷方式 / 文档 / 视频等任意文件",
-            "工作目录会自动设为文件所在目录，启动游戏 / 程序更稳",
-            "删除磁贴请回到列表点右上角 −；不需要绑定快捷键",
-        ];
-        for (i, line) in lines.iter().enumerate() {
-            text_elided(
-                &p,
-                Pos2::new(tip.left() + 14.0, tip.top() + 48.0 + i as f32 * 24.0),
-                Align2::LEFT_CENTER,
-                line,
-                if i == 0 { prop(9.6) } else { prop(9.3) },
-                if i == 0 { TEXT2 } else { TEXT3 },
-                cw - 28.0,
-            );
         }
 
         // ---- 立即打开 ----
@@ -1266,7 +1137,7 @@ impl App {
         };
         let is_key = matches!(action, MacroAction::Key { .. });
         let cw = (area.width() - 24.0).max(260.0);
-        let card_h = if is_key { 424.0 } else { 312.0 };
+        let card_h = if is_key { 398.0 } else { 312.0 };
         let t = if animations_enabled() && self.modal_kind == 1 {
             ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
         } else {
@@ -1295,7 +1166,6 @@ impl App {
 
                 if is_key {
                     p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "键盘操作", bold(15.0), TEXT);
-                    p.text(Pos2::new(card.right() - 18.0, card.top() + 30.0), Align2::RIGHT_CENTER, "选预设或自定义录制", prop(9.2), TEXT3);
                     let cols = 2.0;
                     let gap = 8.0;
                     let bw = (cw - 36.0 - gap) / cols;
@@ -1315,22 +1185,12 @@ impl App {
                     if button(ui, &p, nav, ids::MACRO_MODAL_CUSTOM, custom, true, BtnKind::Soft, Some("bolt"), "自定义录制组合键") {
                         clicks.push(ids::MACRO_MODAL_CUSTOM);
                     }
-                    text_elided(
-                        &p,
-                        Pos2::new(card.left() + 18.0, card.top() + 357.0),
-                        Align2::LEFT_CENTER,
-                        "Alt+Tab / Win+D 等组合可能被系统拦截，建议直接用上方预设",
-                        prop(9.0),
-                        TEXT3,
-                        cw - 36.0,
-                    );
-                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 372.0), egui::vec2(cw - 36.0, 38.0));
+                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 344.0), egui::vec2(cw - 36.0, 38.0));
                     if button(ui, &p, nav, ids::MACRO_MODAL_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
                         clicks.push(ids::MACRO_MODAL_CANCEL);
                     }
                 } else {
                     p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "鼠标操作", bold(15.0), TEXT);
-                    p.text(Pos2::new(card.right() - 18.0, card.top() + 30.0), Align2::RIGHT_CENTER, "选择要模拟的鼠标动作", prop(9.2), TEXT3);
                     let opts = ["鼠标左键", "鼠标右键", "鼠标中键", "滚轮向上", "滚轮向下", "侧键4（后退）", "侧键5（前进）"];
                     let cols = 2.0;
                     let gap = 8.0;
@@ -1390,7 +1250,6 @@ impl App {
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(AMBER, 180)));
 
                 p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "延迟", bold(15.0), TEXT);
-                p.text(Pos2::new(card.left() + 18.0, card.top() + 54.0), Align2::LEFT_CENTER, "执行到这一步时等待的时间", prop(9.4), TEXT3);
 
                 let val = format!("{} ms", ms);
                 p.text(Pos2::new(card.center().x, card.top() + 104.0), Align2::CENTER_CENTER, &val, bold(30.0), TEXT);
