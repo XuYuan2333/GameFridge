@@ -125,7 +125,7 @@ fn pad_bits(pad: &XInputGamepad) -> u16 {
 }
 
 /// 后台手柄轮询线程：按下立即发事件；方向键 / LB / RB 长按 380ms 后每 120ms 连发。
-/// 同时检测全局呼出组合键（LB+RB / 查看+菜单，或用户自定义），命中时发送 TogglePanel 并吞掉该轮面板导航。
+/// 同时检测全局呼出组合键（默认 LB+RB+菜单，或用户自定义），命中时发送 TogglePanel 并吞掉该轮面板导航。
 pub fn spawn_pad_thread(
     ctx: egui::Context,
     tx: mpsc::Sender<PadAction>,
@@ -144,19 +144,14 @@ pub fn spawn_pad_thread(
             let now = Instant::now();
 
             // ---- 呼出组合键（全局生效，不受面板焦点影响） ----
-            let hot = hotkey_cfg
+            let (suspended, m1) = hotkey_cfg
                 .lock()
                 .ok()
-                .map(|c| (c.suspended, c.panel_pad_mask, c.panel_pad_alt_mask))
-                .unwrap_or((true, 0, 0));
-            let (suspended, m1, m2) = hot;
+                .map(|c| (c.suspended, c.panel_pad_mask))
+                .unwrap_or((true, 0));
             let mut combo_hit = false;
-            if !suspended {
-                for mask in [m1, m2] {
-                    if mask != 0 && (raw_bits & mask) == mask && (prev_raw & mask) != mask {
-                        combo_hit = true;
-                    }
-                }
+            if !suspended && m1 != 0 && (raw_bits & m1) == m1 && (prev_raw & m1) != m1 {
+                combo_hit = true;
             }
             if combo_hit {
                 let _ = hk_tx.send(HotkeyEvent::TogglePanel);
@@ -189,7 +184,7 @@ pub fn spawn_pad_thread(
                 }
             }
             prev_bits = raw;
-            let idle_ms = if !suspended && (m1 != 0 || m2 != 0) { 60 } else { 100 };
+            let idle_ms = if !suspended && m1 != 0 { 60 } else { 100 };
             thread::sleep(Duration::from_millis(if any_pressed { 30 } else { idle_ms }));
         }
     });
@@ -199,16 +194,11 @@ pub fn spawn_pad_thread(
 
 #[derive(Clone, Debug)]
 pub struct HotkeyCfg {
-    pub freeze_mods: u32,
-    pub freeze_key: u32,
-    pub limit_mods: u32,
-    pub limit_key: u32,
     /// 呼出 / 收起面板的全局键盘快捷键
     pub panel_mods: u32,
     pub panel_key: u32,
-    /// 呼出 / 收起面板的手柄组合键（主 / 备用）
+    /// 呼出 / 收起面板的手柄组合键（只保留这一套）
     pub panel_pad_mask: u32,
-    pub panel_pad_alt_mask: u32,
     pub suspended: bool,
     /// 宏磁贴的全局键盘快捷键： (macro_id, mods, vk)
     pub macros: Vec<(u64, u32, u32)>,
@@ -216,8 +206,6 @@ pub struct HotkeyCfg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyKind {
-    Freeze,
-    Limit,
     Panel,
 }
 
@@ -225,8 +213,6 @@ pub type SharedHotkeyCfg = Arc<Mutex<HotkeyCfg>>;
 
 #[derive(Clone, Debug)]
 pub enum HotkeyEvent {
-    Freeze,
-    Limit,
     /// 全局呼出 / 收起面板（键盘全局热键或手柄组合键）
     TogglePanel,
     RegisterFailed(HotkeyKind),
@@ -288,15 +274,11 @@ unsafe fn show_tray_menu(hwnd: native::HWND) {
 
 static HOTKEY_GLOBALS: OnceLock<HotkeyGlobals> = OnceLock::new();
 
-const HOTKEY_ID_FREEZE: i32 = 1;
-const HOTKEY_ID_LIMIT: i32 = 2;
 const HOTKEY_ID_PANEL: i32 = 3;
 const HOTKEY_ID_MACRO_BASE: i32 = 100;
 
 unsafe fn apply_hotkeys(hwnd: native::HWND) {
     let Some(g) = HOTKEY_GLOBALS.get() else { return };
-    native::UnregisterHotKey(hwnd, HOTKEY_ID_FREEZE);
-    native::UnregisterHotKey(hwnd, HOTKEY_ID_LIMIT);
     native::UnregisterHotKey(hwnd, HOTKEY_ID_PANEL);
     for slot in 0..64 {
         native::UnregisterHotKey(hwnd, HOTKEY_ID_MACRO_BASE + slot);
@@ -304,26 +286,6 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
     let cfg = g.cfg.lock().unwrap().clone();
     if cfg.suspended {
         return;
-    }
-    let ok_f = native::RegisterHotKey(
-        hwnd,
-        HOTKEY_ID_FREEZE,
-        cfg.freeze_mods | native::MOD_NOREPEAT,
-        cfg.freeze_key,
-    ) != 0;
-    if !ok_f {
-        let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Freeze));
-        let _ = g.ctx.request_repaint();
-    }
-    let ok_l = native::RegisterHotKey(
-        hwnd,
-        HOTKEY_ID_LIMIT,
-        cfg.limit_mods | native::MOD_NOREPEAT,
-        cfg.limit_key,
-    ) != 0;
-    if !ok_l {
-        let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Limit));
-        let _ = g.ctx.request_repaint();
     }
     if cfg.panel_key != 0 {
         let ok_p = native::RegisterHotKey(
@@ -365,8 +327,6 @@ unsafe extern "system" fn hotkey_wnd_proc(
             if let Some(g) = HOTKEY_GLOBALS.get() {
                 let wid = wp as i32;
                 let ev = match wid {
-                    HOTKEY_ID_FREEZE => Some(HotkeyEvent::Freeze),
-                    HOTKEY_ID_LIMIT => Some(HotkeyEvent::Limit),
                     HOTKEY_ID_PANEL => Some(HotkeyEvent::TogglePanel),
                     _ if (HOTKEY_ID_MACRO_BASE..HOTKEY_ID_MACRO_BASE + 64).contains(&wid) => {
                         let idx = (wid - HOTKEY_ID_MACRO_BASE) as usize;

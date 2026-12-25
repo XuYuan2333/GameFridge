@@ -1,5 +1,6 @@
-//! 「磁贴」页：自定义宏磁贴列表 + 编辑（触发方式：键盘 / 鼠标 / 手柄组合键；执行操作：键盘 / 鼠标 / 延迟）。
-use super::pages::{page_title, panel_card};
+//! 「磁贴」页：自定义宏磁贴列表 + 编辑（触发方式：键盘 / 鼠标 / 手柄组合键；执行操作：键盘 / 鼠标 / 延迟），
+//! 以及文件磁贴（点击即用系统默认程序打开，相当于双击文件）。
+use super::pages::panel_card;
 use super::theme::*;
 use super::widgets::*;
 use super::*;
@@ -117,6 +118,54 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 弹出系统文件选择框，新建一个「文件磁贴」：点击磁贴即用默认程序打开（等价于双击）。
+    pub fn macro_add_file(&mut self, ctx: &Context) {
+        let Some(path) = native::pick_file_dialog(self.hwnd as native::HWND) else {
+            return;
+        };
+        if self.hwnd != 0 {
+            native::force_foreground(self.hwnd as native::HWND);
+        }
+        let id = self.macro_store.add_file_macro(path);
+        self.macro_editing = None;
+        self.macro_modal = None;
+        self.macro_delay_modal = None;
+        self.save_macros(ctx);
+        self.nav.reset_base();
+        self.nav.focus(ids::macro_tile(id));
+        let title = self
+            .macro_store
+            .get(id)
+            .map(macros::macro_title)
+            .unwrap_or_default();
+        self.toast(format!("已添加文件磁贴：{}（点击即打开）", title), false);
+        ctx.request_repaint();
+    }
+
+    /// 点击磁贴 / 编辑器「立即打开」：文件磁贴直接 ShellExecute 打开，快捷键磁贴执行动作。
+    pub fn execute_macro_now(&mut self, mid: u64) {
+        let Some(m) = self.macro_store.get(mid).cloned() else {
+            return;
+        };
+        let title = macros::macro_title(&m);
+        if macros::is_file_macro(&m) {
+            let ok = macros::open_file(&m.file_path);
+            self.toast(
+                if ok {
+                    format!("已打开：{}", title)
+                } else {
+                    format!("打开失败：{}（文件不存在或没有关联程序）", title)
+                },
+                !ok,
+            );
+        } else if m.actions.is_empty() {
+            self.toast("这个磁贴还没有配置操作", true);
+        } else {
+            macros::run_by_id(&self.macro_store.macros, mid);
+            self.toast(format!("已执行：{}", title), false);
+        }
+    }
+
     pub(super) fn focus_action_row(&mut self, idx: usize) {
         self.nav.reset_base();
         self.nav.focus(ids::macro_action_row(idx));
@@ -229,6 +278,38 @@ impl App {
             self.macro_add_new(ctx);
             return true;
         }
+        if id == ids::MACRO_ADD_FILE {
+            self.macro_add_file(ctx);
+            return true;
+        }
+        if id == ids::MACRO_FILE_REPLACE {
+            if let Some(mid) = self.macro_editing {
+                if self
+                    .macro_store
+                    .get(mid)
+                    .map(macros::is_file_macro)
+                    .unwrap_or(false)
+                {
+                    if let Some(path) = native::pick_file_dialog(self.hwnd as native::HWND) {
+                        if self.hwnd != 0 {
+                            native::force_foreground(self.hwnd as native::HWND);
+                        }
+                        if let Some(m) = self.macro_store.get_mut(mid) {
+                            m.file_path = path;
+                        }
+                        self.save_macros(ctx);
+                        self.nav.focus(ids::MACRO_FILE_REPLACE);
+                        let title = self
+                            .macro_store
+                            .get(mid)
+                            .map(macros::macro_title)
+                            .unwrap_or_default();
+                        self.toast(format!("已更换文件：{}", title), false);
+                    }
+                }
+            }
+            return true;
+        }
         if id == ids::MACRO_EDIT_BACK {
             self.macro_editing = None;
             self.macro_modal = None;
@@ -241,13 +322,7 @@ impl App {
         }
         if id == ids::MACRO_EXEC {
             if let Some(mid) = self.macro_editing {
-                let title = self.macro_store.get(mid).map(macros::macro_title).unwrap_or_default();
-                if self.macro_store.get(mid).map(|m| m.actions.is_empty()).unwrap_or(true) {
-                    self.toast("先添加至少一个操作", true);
-                } else {
-                    macros::run_by_id(&self.macro_store.macros, mid);
-                    self.toast(format!("已执行：{}", title), false);
-                }
+                self.execute_macro_now(mid);
             }
             return true;
         }
@@ -296,16 +371,7 @@ impl App {
 
         // ---- 磁贴列表动态控件 ----
         if let Some(mid) = ids::dyn_off(id, ids::MACRO_TILE_BASE) {
-            let mid = mid as u64;
-            if let Some(m) = self.macro_store.get(mid) {
-                if m.actions.is_empty() {
-                    self.toast("这个磁贴还没有配置操作", true);
-                } else {
-                    let title = macros::macro_title(m);
-                    macros::run_by_id(&self.macro_store.macros, mid);
-                    self.toast(format!("已执行：{}", title), false);
-                }
-            }
+            self.execute_macro_now(mid as u64);
             return true;
         }
         if let Some(mid) = ids::dyn_off(id, ids::MACRO_DEL_BASE) {
@@ -492,26 +558,34 @@ impl App {
 
     fn draw_macro_list(&mut self, ui: &mut Ui, ctx: &Context, area: Rect) {
         let p = ui.painter().clone();
-        let body = page_title(&p, area, "快捷磁贴");
+        // 不画顶部标题行：直接就是主体内容
+        let body = area;
         let cw = body.width();
 
-        // 右上「添加」按钮
-        let add_rect = Rect::from_min_size(Pos2::new(area.right() - 96.0, area.top() + 1.0), egui::vec2(96.0, 34.0));
-        if button(ui, &p, &mut self.nav, ids::MACRO_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加") {
+        // 顶部两个入口：添加快捷键磁贴 / 添加文件磁贴
+        let bw = (cw - 8.0) / 2.0;
+        let add_rect = Rect::from_min_size(Pos2::new(body.left(), body.top()), egui::vec2(bw, 40.0));
+        let add_file_rect = Rect::from_min_size(Pos2::new(add_rect.right() + 8.0, body.top()), egui::vec2(bw, 40.0));
+        if button(ui, &p, &mut self.nav, ids::MACRO_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加快捷键") {
             self.pending_actions.push(ids::MACRO_ADD);
+        }
+        if button(ui, &p, &mut self.nav, ids::MACRO_ADD_FILE, add_file_rect, true, BtnKind::Purple, Some("folder"), "添加文件") {
+            self.pending_actions.push(ids::MACRO_ADD_FILE);
         }
 
         // 说明行
-        let hint_y = body.top() + 8.0;
-        p.text(
+        let hint_y = body.top() + 54.0;
+        text_elided(
+            &p,
             Pos2::new(body.left() + 2.0, hint_y),
             Align2::LEFT_CENTER,
-            "点磁贴立即执行 · 右下角编辑 · 右上角 − 删除",
-            prop(9.2),
+            "点磁贴立即执行 · 文件磁贴点击 = 双击打开 · 右下角编辑",
+            prop(9.0),
             TEXT3,
+            cw - 4.0,
         );
 
-        let tiles_top = body.top() + 28.0;
+        let tiles_top = body.top() + 74.0;
         let view_bottom = area.bottom();
         let view_h = (view_bottom - tiles_top).max(10.0);
         let gap = 10.0;
@@ -562,7 +636,7 @@ impl App {
                 &p,
                 Pos2::new(empty.center().x, empty.top() + 124.0),
                 Align2::CENTER_CENTER,
-                "点右上角「添加」或按 Y 新建：绑定键盘 / 鼠标 / 手柄组合键",
+                "点上方「添加快捷键」或「添加文件」新建磁贴",
                 prop(10.0),
                 TEXT3,
                 content_w - 20.0,
@@ -616,10 +690,18 @@ impl App {
                 };
                 clipped.rect(rr, Rounding::same(11.0), fill, Stroke::new(1.0_f32, border));
 
-                // 左上图标块 + 标题（首条动作）
+                // 左上图标块 + 标题（文件磁贴显示文件名）
+                let is_file = macros::is_file_macro(m);
                 let it = Rect::from_min_size(Pos2::new(rr.left() + 12.0, rr.top() + 12.0), egui::vec2(34.0, 34.0));
-                clipped.rect_filled(it, Rounding::same(9.0), BLUE_BG);
-                draw_icon(&clipped, "bolt", it.center(), 8.6, BLUE, 1.8);
+                clipped.rect_filled(it, Rounding::same(9.0), if is_file { PURPLE_BG } else { BLUE_BG });
+                draw_icon(
+                    &clipped,
+                    if is_file { "folder" } else { "bolt" },
+                    it.center(),
+                    8.6,
+                    if is_file { PURPLE } else { BLUE },
+                    1.8,
+                );
                 let title = macros::macro_title(m);
                 text_elided(
                     &clipped,
@@ -632,11 +714,15 @@ impl App {
                 );
 
                 // 触发方式描述
-                let trig = macros::trigger_line(&m.trigger);
-                let trig_color = match &m.trigger {
-                    Trigger::Key { vk, .. } if *vk == 0 => AMBER,
-                    Trigger::Gamepad { mask } if !macros::pad_combo_valid(*mask) => AMBER,
-                    _ => TEXT2,
+                let (trig, trig_color) = if is_file {
+                    ("文件 · 点击打开（相当于双击）".to_string(), TEXT2)
+                } else {
+                    let color = match &m.trigger {
+                        Trigger::Key { vk, .. } if *vk == 0 => AMBER,
+                        Trigger::Gamepad { mask } if !macros::pad_combo_valid(*mask) => AMBER,
+                        _ => TEXT2,
+                    };
+                    (macros::trigger_line(&m.trigger), color)
                 };
                 text_elided(
                     &clipped,
@@ -647,8 +733,10 @@ impl App {
                     trig_color,
                     rr.width() - 26.0,
                 );
-                // 底部动作数量提示
-                let act_line = if m.actions.len() > 1 {
+                // 底部动作数量提示（文件磁贴不显示动作数）
+                let act_line = if is_file {
+                    String::new()
+                } else if m.actions.len() > 1 {
                     format!("{}+ 条操作", m.actions.len())
                 } else if m.actions.is_empty() {
                     "未配置操作".to_string()
@@ -721,6 +809,10 @@ impl App {
         let p = ui.painter().clone();
         let cw = area.width();
         let Some(m) = self.macro_store.get(mid).cloned() else { return };
+        if macros::is_file_macro(&m) {
+            self.draw_file_editor(ui, ctx, area, &m);
+            return;
+        }
 
         // ---- 顶部返回条 ----
         let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 34.0));
@@ -968,6 +1060,91 @@ impl App {
             self.pending_actions.push(ids::MACRO_EXEC);
         }
         let _ = ctx;
+    }
+
+    /// 文件磁贴编辑页：显示文件名 / 路径，可重新选择文件；点击「立即打开文件」等价于双击。
+    fn draw_file_editor(&mut self, ui: &mut Ui, ctx: &Context, area: Rect, m: &crate::macros::Macro) {
+        let p = ui.painter().clone();
+        let cw = area.width();
+        let _ = ctx;
+
+        // ---- 顶部返回条 ----
+        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 34.0));
+        if button(ui, &p, &mut self.nav, ids::MACRO_EDIT_BACK, back_rect, true, BtnKind::Ghost, Some("chevron_left"), "返回") {
+            self.pending_actions.push(ids::MACRO_EDIT_BACK);
+        }
+        p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑文件磁贴", bold(15.0), TEXT);
+        p.text(Pos2::new(area.right() - 2.0, area.top() + 18.5), Align2::RIGHT_CENTER, "点击 = 双击打开", prop(9.0), TEXT3);
+
+        // ---- 文件卡片 ----
+        let card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 238.0));
+        panel_card(&p, card, CARD2, alpha(PURPLE, 150));
+        let it = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 16.0), egui::vec2(52.0, 52.0));
+        p.rect_filled(it, Rounding::same(12.0), PURPLE_BG);
+        draw_icon(&p, "folder", it.center(), 13.0, PURPLE, 2.0);
+
+        let title = macros::macro_title(m);
+        text_elided(
+            &p,
+            Pos2::new(card.left() + 80.0, card.top() + 31.0),
+            Align2::LEFT_CENTER,
+            &title,
+            bold(13.5),
+            TEXT,
+            cw - 80.0 - 16.0,
+        );
+        text_elided(
+            &p,
+            Pos2::new(card.left() + 80.0, card.top() + 56.0),
+            Align2::LEFT_CENTER,
+            "系统默认程序打开 · 相当于资源管理器里双击",
+            prop(9.0),
+            TEXT3,
+            cw - 80.0 - 16.0,
+        );
+
+        p.text(Pos2::new(card.left() + 14.0, card.top() + 88.0), Align2::LEFT_CENTER, "文件路径", prop(9.2), TEXT3);
+        let path_box = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 100.0), egui::vec2(cw - 28.0, 58.0));
+        p.rect(path_box, Rounding::same(8.0), CARD, Stroke::new(1.0_f32, BORDER));
+        let path_painter = p.with_clip_rect(path_box.shrink(5.0));
+        let galley = path_painter.layout(m.file_path.clone(), prop(10.0), TEXT2, path_box.width() - 16.0);
+        path_painter.galley(path_box.left_top() + egui::vec2(8.0, 7.0), galley, TEXT2);
+
+        let rep_rect = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.bottom() - 54.0), egui::vec2(cw - 28.0, 42.0));
+        if button(ui, &p, &mut self.nav, ids::MACRO_FILE_REPLACE, rep_rect, true, BtnKind::Soft, Some("folder"), "重新选择文件") {
+            self.pending_actions.push(ids::MACRO_FILE_REPLACE);
+        }
+
+        // ---- 使用说明 ----
+        let tip = Rect::from_min_max(
+            Pos2::new(area.left(), card.bottom() + 10.0),
+            Pos2::new(area.right(), (area.bottom() - 54.0).max(card.bottom() + 98.0)),
+        );
+        panel_card(&p, tip, CARD, BORDER);
+        p.text(Pos2::new(tip.left() + 14.0, tip.top() + 22.0), Align2::LEFT_CENTER, "使用说明", bold(10.5), TEXT3);
+        let lines = [
+            "在列表里点击这个磁贴，会像双击文件一样用默认程序打开",
+            "支持 exe / 快捷方式 / 文档 / 视频等任意文件",
+            "工作目录会自动设为文件所在目录，启动游戏 / 程序更稳",
+            "删除磁贴请回到列表点右上角 −；不需要绑定快捷键",
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            text_elided(
+                &p,
+                Pos2::new(tip.left() + 14.0, tip.top() + 48.0 + i as f32 * 24.0),
+                Align2::LEFT_CENTER,
+                line,
+                if i == 0 { prop(9.6) } else { prop(9.3) },
+                if i == 0 { TEXT2 } else { TEXT3 },
+                cw - 28.0,
+            );
+        }
+
+        // ---- 立即打开 ----
+        let exec_rect = Rect::from_min_size(Pos2::new(area.left(), area.bottom() - 44.0), egui::vec2(cw, 44.0));
+        if button(ui, &p, &mut self.nav, ids::MACRO_EXEC, exec_rect, true, BtnKind::Primary, Some("play"), "立即打开文件") {
+            self.pending_actions.push(ids::MACRO_EXEC);
+        }
     }
 
     // ============================================================ 动作选择弹窗（键盘 / 鼠标）

@@ -134,6 +134,12 @@ pub struct Macro {
     pub id: u64,
     pub trigger: Trigger,
     pub actions: Vec<MacroAction>,
+    /// 文件磁贴：非空时点击 / 触发即用系统默认程序打开（等价于双击），忽略 actions
+    pub file_path: String,
+}
+
+pub fn is_file_macro(m: &Macro) -> bool {
+    !m.file_path.is_empty()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -170,16 +176,19 @@ impl MacroStore {
                     id: 1,
                     trigger: Trigger::Gamepad { mask: PAD_L3 | PAD_R3 },
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
+                    file_path: String::new(),
                 },
                 Macro {
                     id: 2,
                     trigger: Trigger::Gamepad { mask: PAD_LT | PAD_RT },
                     actions: vec![MacroAction::Key { mods: MOD_WIN, vk: 0x44 }],
+                    file_path: String::new(),
                 },
                 Macro {
                     id: 3,
                     trigger: Trigger::Mouse { button: MouseButton::X1, mods: 0 },
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x25 }],
+                    file_path: String::new(),
                 },
             ],
         }
@@ -203,6 +212,23 @@ impl MacroStore {
             id,
             trigger: Trigger::Key { mods: 0, vk: 0 },
             actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
+            file_path: String::new(),
+        });
+        id
+    }
+
+    /// 新建文件磁贴：点击即可用默认程序打开该文件（相当于双击）。
+    pub fn add_file_macro(&mut self, path: String) -> u64 {
+        if self.next_id == 0 {
+            self.next_id = self.macros.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.macros.push(Macro {
+            id,
+            trigger: Trigger::Key { mods: 0, vk: 0 },
+            actions: Vec::new(),
+            file_path: path,
         });
         id
     }
@@ -357,8 +383,11 @@ pub fn action_kind_label(a: &MacroAction) -> &'static str {
     }
 }
 
-/// 磁贴大标题：第一条非延迟动作的组合文本。
+/// 磁贴大标题：文件磁贴显示文件名，普通磁贴显示第一条非延迟动作的组合文本。
 pub fn macro_title(m: &Macro) -> String {
+    if !m.file_path.is_empty() {
+        return crate::native::file_name_of(&m.file_path);
+    }
     let pick = m
         .actions
         .iter()
@@ -405,16 +434,28 @@ pub struct MacroFire {
     pub from_pad: bool,
 }
 
+pub fn open_file(path: &str) -> bool {
+    crate::native::shell_open_file(path)
+}
+
+fn execute_macro(m: &Macro) {
+    if !m.file_path.is_empty() {
+        let _ = open_file(&m.file_path);
+    } else {
+        execute(&m.actions);
+    }
+}
+
 pub fn run_by_id(macros: &[Macro], id: u64) {
     if let Some(m) = macros.iter().find(|m| m.id == id) {
-        let actions = m.actions.clone();
-        thread::spawn(move || execute(&actions));
+        let m = m.clone();
+        thread::spawn(move || execute_macro(&m));
     }
 }
 
 fn fire(ctx: &egui::Context, tx: &mpsc::Sender<MacroFire>, m: &Macro, from_pad: bool) {
-    let actions = m.actions.clone();
-    thread::spawn(move || execute(&actions));
+    let m2 = m.clone();
+    thread::spawn(move || execute_macro(&m2));
     let _ = tx.send(MacroFire { id: m.id, from_pad });
     ctx.request_repaint();
 }

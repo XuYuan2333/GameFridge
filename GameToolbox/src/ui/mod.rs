@@ -50,13 +50,10 @@ pub mod ids {
     pub const LIMIT_BACKEND_RTSS: u64 = 34;
     pub const LIMIT_REMEMBER: u64 = 35;
 
-    pub const SET_HOTKEY_FREEZE: u64 = 40;
-    pub const SET_HOTKEY_LIMIT: u64 = 41;
     pub const SET_OPEN_DATA: u64 = 42;
     pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
     pub const SET_EXIT: u64 = 44;
     pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
-    pub const SET_HOTKEY_PANEL_PAD2: u64 = 46;
     pub const SET_ANIMATIONS: u64 = 47;
     pub const SET_GLASS: u64 = 48;
     pub const SET_GLASS_DEC: u64 = 0x0420;
@@ -75,6 +72,8 @@ pub mod ids {
     pub const MACRO_DELAY_MINUS: u64 = 59;
     pub const MACRO_DELAY_PLUS: u64 = 60;
     pub const MACRO_DELAY_OK: u64 = 61;
+    pub const MACRO_ADD_FILE: u64 = 62;
+    pub const MACRO_FILE_REPLACE: u64 = 63;
 
     pub const MACRO_TILE_BASE: u64 = 0x3000_0000;
     pub const MACRO_DEL_BASE: u64 = 0x3100_0000;
@@ -182,12 +181,10 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecordTarget {
-    Freeze,
-    Limit,
     /// 呼出 / 收起面板的键盘快捷键
     PanelKey,
-    /// 呼出 / 收起面板的手柄组合键（0 = 主组合 LB+RB，1 = 备用组合 查看+菜单）
-    PanelPad(usize),
+    /// 呼出 / 收起面板的手柄组合键（默认 LB+RB+菜单）
+    PanelPad,
     /// 录制当前编辑磁贴的键盘触发快捷键
     MacroTrigger,
     /// 录制当前编辑磁贴第 idx 条「键盘」动作
@@ -230,6 +227,8 @@ pub struct App {
     first_frame: bool,
     /// 毛玻璃原生生效方式：0 关闭 / 1 Acrylic / 2 DWM 系统背景 / 3 不支持
     glass_native: u8,
+    /// 整窗统一透明度 GL 后处理（着色器编译失败时为 None，自动回退不透明）
+    glass_gl: Option<Arc<crate::glglass::GlassGl>>,
 
     // 界面动画
     pub page_slide: Option<(Instant, f32)>,
@@ -288,6 +287,11 @@ impl App {
         let settings = Settings::load();
         theme::set_animations(settings.animations);
         theme::set_glass(settings.glass, 1.0 - settings.glass_transparency as f32 / 100.0);
+        let glass_gl = cc
+            .gl
+            .as_ref()
+            .and_then(|gl| crate::glglass::GlassGl::new(gl.as_ref()))
+            .map(Arc::new);
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
@@ -308,19 +312,14 @@ impl App {
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
         let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
         let hotkey_cfg: SharedHotkeyCfg = Arc::new(Mutex::new(HotkeyCfg {
-            freeze_mods: settings.freeze_mods,
-            freeze_key: settings.freeze_key,
-            limit_mods: settings.limit_mods,
-            limit_key: settings.limit_key,
             panel_mods: settings.panel_mods,
             panel_key: settings.panel_key,
             panel_pad_mask: settings.panel_pad_mask,
-            panel_pad_alt_mask: settings.panel_pad_alt_mask,
             suspended: false,
             macros: macro_hotkeys,
         }));
         let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx.clone(), tray_tx, hotkey_cfg.clone());
-        // 手柄线程同时负责全局呼出组合键（LB+RB / 查看+菜单）
+        // 手柄线程同时负责全局呼出组合键（默认 LB+RB+菜单）
         input::spawn_pad_thread(ctx.clone(), pad_tx, hk_tx, hotkey_cfg.clone());
 
         let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
@@ -349,6 +348,7 @@ impl App {
             hwnd,
             first_frame: true,
             glass_native: 0,
+            glass_gl,
             page_slide: None,
             macro_view_anim: None,
             last_macro_editing: false,
@@ -424,18 +424,27 @@ impl App {
     /// 应用 / 关闭原生毛玻璃；不支持时自动回到不透明背景（避免透明窗口无模糊看不清）。
     fn apply_glass_native(&mut self, ctx: &Context, announce: bool) {
         let want = self.settings.glass;
+        let gl_ok = self.glass_gl.is_some();
+        let want_effective = want && gl_ok;
         let mode = if self.hwnd != 0 {
-            unsafe { native::set_window_glass(self.hwnd as native::HWND, want) }
+            unsafe { native::set_window_glass(self.hwnd as native::HWND, want_effective) }
         } else {
             0
         };
-        if want && mode == 3 {
+        if want && (!gl_ok || mode == 3) {
             self.settings.glass = false;
             self.settings.save();
             self.glass_native = 0;
             theme::set_glass(false, 1.0);
             if announce {
-                self.toast("当前系统不支持毛玻璃，已保持不透明背景", true);
+                self.toast(
+                    if !gl_ok {
+                        "当前图形环境不支持整窗透明，已保持不透明背景"
+                    } else {
+                        "当前系统不支持毛玻璃，已保持不透明背景"
+                    },
+                    true,
+                );
             }
         } else {
             self.glass_native = mode;
@@ -443,7 +452,7 @@ impl App {
             if announce {
                 if want {
                     self.toast(
-                        format!("已开启毛玻璃（透明度 {}%）", self.settings.glass_transparency),
+                        format!("已开启毛玻璃（整个工具箱透明度 {}%）", self.settings.glass_transparency),
                         false,
                     );
                 } else {
@@ -602,14 +611,9 @@ impl App {
 
     fn sync_hotkey_cfg(&self) {
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
-            cfg.freeze_mods = self.settings.freeze_mods;
-            cfg.freeze_key = self.settings.freeze_key;
-            cfg.limit_mods = self.settings.limit_mods;
-            cfg.limit_key = self.settings.limit_key;
             cfg.panel_mods = self.settings.panel_mods;
             cfg.panel_key = self.settings.panel_key;
             cfg.panel_pad_mask = self.settings.panel_pad_mask;
-            cfg.panel_pad_alt_mask = self.settings.panel_pad_alt_mask;
         }
     }
 
@@ -824,12 +828,6 @@ impl App {
         // ---- 全局热键 ----
         while let Ok(ev) = self.hk_rx.try_recv() {
             match ev {
-                HotkeyEvent::Freeze => {
-                    self.action_freeze(ctx);
-                }
-                HotkeyEvent::Limit => {
-                    self.action_limit(ctx);
-                }
                 HotkeyEvent::TogglePanel => {
                     // 录制热键时忽略刚入队的呼出事件，避免面板被误收起
                     if self.recording.is_none() {
@@ -838,8 +836,6 @@ impl App {
                 }
                 HotkeyEvent::RegisterFailed(kind) => {
                     let name = match kind {
-                        HotkeyKind::Freeze => "冻结",
-                        HotkeyKind::Limit => "锁帧",
                         HotkeyKind::Panel => "呼出面板",
                     };
                     self.toast(
@@ -892,7 +888,7 @@ impl App {
         while let Ok(a) = self.pad_rx.try_recv() {
             pads.push(a);
         }
-        let pad_recording = matches!(self.recording, Some(RecordTarget::PanelPad(_)));
+        let pad_recording = matches!(self.recording, Some(RecordTarget::PanelPad));
         for a in pads {
             if !self.visible || self.closing || pad_recording {
                 continue;
@@ -1009,7 +1005,7 @@ impl App {
                     self.cancel_recording(ctx);
                     break;
                 }
-                if matches!(target, RecordTarget::PanelPad(_)) {
+                if matches!(target, RecordTarget::PanelPad) {
                     continue; // 手柄录制时忽略其它键盘按键
                 }
                 let Some(vk) = key_to_vk(key) else {
@@ -1020,12 +1016,6 @@ impl App {
                     m |= store::MOD_WIN;
                 }
                 match target {
-                    RecordTarget::Freeze | RecordTarget::Limit => {
-                        if m == 0 {
-                            self.toast("热键需包含 Ctrl / Alt / Shift / Win 至少一个修饰键", true);
-                            continue;
-                        }
-                    }
                     RecordTarget::PanelKey => {
                         if !macros::key_trigger_valid(m, vk) {
                             self.toast("呼出快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
@@ -1038,7 +1028,7 @@ impl App {
                             continue;
                         }
                     }
-                    RecordTarget::MacroKey(_) | RecordTarget::PanelPad(_) => {}
+                    RecordTarget::MacroKey(_) | RecordTarget::PanelPad => {}
                 }
                 self.apply_recording(target, m, vk, ctx);
                 break;
@@ -1114,7 +1104,7 @@ impl App {
             }
         }
         let tip = match target {
-            RecordTarget::PanelPad(_) => "同时按下新的手柄组合键（2 个键以上），松开自动保存，Esc 取消",
+            RecordTarget::PanelPad => "同时按下新的手柄组合键（2 个键以上），松开自动保存，Esc 取消",
             RecordTarget::PanelKey => "按下新的键盘呼出快捷键，Esc 取消",
             _ => "按下新的组合键（需含 Ctrl / Alt / Shift），Esc 取消",
         };
@@ -1137,20 +1127,11 @@ impl App {
                 self.nav.reset_base();
                 self.nav.focus(ids::MACRO_TRIG_RECORD);
             }
-            Some(RecordTarget::Freeze) => {
-                self.nav.focus(ids::SET_HOTKEY_FREEZE);
-            }
-            Some(RecordTarget::Limit) => {
-                self.nav.focus(ids::SET_HOTKEY_LIMIT);
-            }
             Some(RecordTarget::PanelKey) => {
                 self.nav.focus(ids::SET_HOTKEY_PANEL_KEY);
             }
-            Some(RecordTarget::PanelPad(0)) => {
+            Some(RecordTarget::PanelPad) => {
                 self.nav.focus(ids::SET_HOTKEY_PANEL_PAD);
-            }
-            Some(RecordTarget::PanelPad(_)) => {
-                self.nav.focus(ids::SET_HOTKEY_PANEL_PAD2);
             }
             None => {}
         }
@@ -1160,9 +1141,9 @@ impl App {
 
     /// 手柄组合键录制：轮询 XInput 原始按键位，累计本次按下的所有键，全部松开后校验并保存。
     fn poll_pad_recording(&mut self, ctx: &Context) {
-        let Some(RecordTarget::PanelPad(slot)) = self.recording else {
+        if !matches!(self.recording, Some(RecordTarget::PanelPad)) {
             return;
-        };
+        }
         let raw = input::read_pad_raw().unwrap_or(0);
         if raw != 0 {
             self.pad_capture_seen |= raw;
@@ -1176,7 +1157,7 @@ impl App {
                 // 掌机没有键盘时可单独按 B 取消录制
                 self.cancel_recording(ctx);
             } else if store::pad_hotkey_valid(mask) {
-                self.apply_pad_recording(slot, mask, ctx);
+                self.apply_pad_recording(mask, ctx);
             } else {
                 self.toast("手柄快捷键需同时按 2 个按键（或单独 L3 / R3），请重新按下", true);
             }
@@ -1184,12 +1165,8 @@ impl App {
         }
     }
 
-    fn apply_pad_recording(&mut self, slot: usize, mask: u32, ctx: &Context) {
-        if slot == 0 {
-            self.settings.panel_pad_mask = mask;
-        } else {
-            self.settings.panel_pad_alt_mask = mask;
-        }
+    fn apply_pad_recording(&mut self, mask: u32, ctx: &Context) {
+        self.settings.panel_pad_mask = mask;
         self.settings.save();
         self.recording = None;
         self.pad_capture_seen = 0;
@@ -1199,11 +1176,7 @@ impl App {
             cfg.suspended = false;
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
-        self.nav.focus(if slot == 0 {
-            ids::SET_HOTKEY_PANEL_PAD
-        } else {
-            ids::SET_HOTKEY_PANEL_PAD2
-        });
+        self.nav.focus(ids::SET_HOTKEY_PANEL_PAD);
         self.toast(
             format!("手柄呼出快捷键已保存：{}", store::format_pad_hotkey(mask)),
             false,
@@ -1213,19 +1186,11 @@ impl App {
 
     fn apply_recording(&mut self, target: RecordTarget, mods: u32, vk: u32, ctx: &Context) {
         match target {
-            RecordTarget::Freeze => {
-                self.settings.freeze_mods = mods;
-                self.settings.freeze_key = vk;
-            }
-            RecordTarget::Limit => {
-                self.settings.limit_mods = mods;
-                self.settings.limit_key = vk;
-            }
             RecordTarget::PanelKey => {
                 self.settings.panel_mods = mods;
                 self.settings.panel_key = vk;
             }
-            RecordTarget::PanelPad(_) => return,
+            RecordTarget::PanelPad => return,
             RecordTarget::MacroTrigger => {
                 if let Some(mid) = self.macro_editing {
                     if let Some(m) = self.macro_store.get_mut(mid) {
@@ -1276,14 +1241,6 @@ impl App {
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
         let msg = match target {
-            RecordTarget::Freeze => {
-                self.nav.focus(ids::SET_HOTKEY_FREEZE);
-                format!("热键已保存：{}", self.settings.freeze_hotkey_text())
-            }
-            RecordTarget::Limit => {
-                self.nav.focus(ids::SET_HOTKEY_LIMIT);
-                format!("热键已保存：{}", self.settings.limit_hotkey_text())
-            }
             RecordTarget::PanelKey => {
                 self.nav.focus(ids::SET_HOTKEY_PANEL_KEY);
                 format!("呼出快捷键已保存：{}", self.settings.panel_hotkey_text())
@@ -1355,11 +1312,8 @@ impl App {
                 );
             }
 
-            ids::SET_HOTKEY_FREEZE => self.start_recording(RecordTarget::Freeze, ctx),
-            ids::SET_HOTKEY_LIMIT => self.start_recording(RecordTarget::Limit, ctx),
             ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
-            ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad(0), ctx),
-            ids::SET_HOTKEY_PANEL_PAD2 => self.start_recording(RecordTarget::PanelPad(1), ctx),
+            ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad, ctx),
             ids::SET_ANIMATIONS => {
                 self.settings.animations = !self.settings.animations;
                 self.settings.save();
@@ -1484,6 +1438,22 @@ impl App {
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
+        }
+
+        // 整窗统一透明度：所有图层（含弹窗 / 录制遮罩 / toast）画完后，最后乘一次透明度
+        if theme::glass_enabled() {
+            let op = theme::glass_opacity();
+            if op < 0.999 {
+                if let Some(gg) = self.glass_gl.clone() {
+                    let layer = egui::LayerId::new(Order::Debug, Id::new("glass_alpha_pass"));
+                    ctx.layer_painter(layer).add(egui::PaintCallback {
+                        rect: full,
+                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                            gg.paint(painter.gl().as_ref(), op);
+                        })),
+                    });
+                }
+            }
         }
     }
 
@@ -1673,36 +1643,22 @@ impl App {
         p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ROG_RED, 200)));
 
         let (title, combo, hint1, hint2): (String, String, &str, &str) = match target {
-            RecordTarget::Freeze => (
-                "录制 · 冻结 / 解冻热键".to_string(),
-                self.settings.freeze_hotkey_text(),
-                "请按下新的组合键（需包含 Ctrl / Alt / Shift / Win 至少一个）",
-                "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
-            ),
-            RecordTarget::Limit => (
-                "录制 · 帧率锁定开关热键".to_string(),
-                self.settings.limit_hotkey_text(),
-                "请按下新的组合键（需包含 Ctrl / Alt / Shift / Win 至少一个）",
-                "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
-            ),
             RecordTarget::PanelKey => (
                 "录制 · 键盘呼出快捷键".to_string(),
                 self.settings.panel_hotkey_text(),
                 "按下新的键盘呼出组合键（Ctrl / Alt / Shift / Win 修饰，或 F1–F24）",
                 "Esc 或手柄 B 取消 · 录制期间原快捷键暂时停用",
             ),
-            RecordTarget::PanelPad(slot) => {
+            RecordTarget::PanelPad => {
                 let cur = if self.pad_capture_seen != 0 {
                     store::format_pad_hotkey(self.pad_capture_seen)
-                } else if slot == 0 {
-                    self.settings.panel_pad_text()
                 } else {
-                    self.settings.panel_pad_alt_text()
+                    self.settings.panel_pad_text()
                 };
                 (
                     "录制 · 手柄呼出组合键".to_string(),
                     cur,
-                    "同时按下 2 个或以上手柄按键（如 LB+RB、查看+菜单），全部松开自动保存",
+                    "同时按下 2 个或以上手柄按键（如 LB+RB+菜单），全部松开自动保存",
                     "Esc 或单独按 B 取消 · 录制期间原呼出键暂时停用",
                 )
             }

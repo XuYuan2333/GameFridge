@@ -4,9 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.5.0";
-pub const GLASS_TR_MIN: u8 = 5;
-pub const GLASS_TR_MAX: u8 = 50;
+pub const APP_VERSION: &str = "4.6.0";
+pub const GLASS_TR_MIN: u8 = 0;
+pub const GLASS_TR_MAX: u8 = 90;
+/// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合
+const HOTKEY_REV: u32 = 2;
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
@@ -58,10 +60,6 @@ pub fn find_data_file(name: &str) -> PathBuf {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Settings {
-    pub freeze_mods: u32,
-    pub freeze_key: u32,
-    pub limit_mods: u32,
-    pub limit_key: u32,
     pub last_target_name: String,
     pub last_target_path: String,
     pub limit_fps: i32,
@@ -73,24 +71,21 @@ pub struct Settings {
     /// 呼出 / 收起面板的全局键盘快捷键
     pub panel_mods: u32,
     pub panel_key: u32,
-    /// 呼出 / 收起面板的手柄组合键（默认为 LB+RB，备用为 查看+菜单）
+    /// 呼出 / 收起面板的手柄组合键（默认 LB+RB+菜单，只保留这一套）
     pub panel_pad_mask: u32,
-    pub panel_pad_alt_mask: u32,
+    /// 热键默认值迁移版本
+    pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
     /// 毛玻璃背景模糊开关（原生 DWM Acrylic，不增加内存占用）
     pub glass: bool,
-    /// 毛玻璃透明度百分比（5..=50，越大越透明、越能透出背后游戏画面）
+    /// 整个工具箱的透明度百分比（0..=90，越大越透明、越能透出背后游戏画面）
     pub glass_transparency: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            freeze_mods: MOD_ALT | MOD_CONTROL,
-            freeze_key: 0x77, // F8
-            limit_mods: MOD_ALT | MOD_CONTROL,
-            limit_key: 0x78, // F9
             last_target_name: String::new(),
             last_target_path: String::new(),
             limit_fps: 60,
@@ -101,8 +96,8 @@ impl Default for Settings {
             limit_process_name: String::new(),
             panel_mods: MOD_CONTROL | MOD_ALT,
             panel_key: 0x54, // T
-            panel_pad_mask: PAD_LB | PAD_RB,
-            panel_pad_alt_mask: PAD_BACK | PAD_START,
+            panel_pad_mask: PAD_LB | PAD_RB | PAD_START,
+            hotkey_rev: HOTKEY_REV,
             animations: true,
             glass: true,
             glass_transparency: 35,
@@ -122,6 +117,15 @@ impl Settings {
                     s.limit_fps = 60;
                 }
                 s.glass_transparency = s.glass_transparency.clamp(GLASS_TR_MIN, GLASS_TR_MAX);
+                // v4.5 -> v4.6 迁移：旧的默认 LB+RB 改为 LB+RB+菜单；用户自定义过的组合保留
+                if s.hotkey_rev < HOTKEY_REV {
+                    let old_default = s.panel_pad_mask == 0 || s.panel_pad_mask == (PAD_LB | PAD_RB);
+                    if old_default {
+                        s.panel_pad_mask = PAD_LB | PAD_RB | PAD_START;
+                    }
+                    s.hotkey_rev = HOTKEY_REV;
+                    s.save();
+                }
                 s
             }
             Err(_) => Self::default(),
@@ -136,24 +140,12 @@ impl Settings {
         }
     }
 
-    pub fn freeze_hotkey_text(&self) -> String {
-        format_hotkey(self.freeze_mods, self.freeze_key)
-    }
-
-    pub fn limit_hotkey_text(&self) -> String {
-        format_hotkey(self.limit_mods, self.limit_key)
-    }
-
     pub fn panel_hotkey_text(&self) -> String {
         format_hotkey(self.panel_mods, self.panel_key)
     }
 
     pub fn panel_pad_text(&self) -> String {
         format_pad_hotkey(self.panel_pad_mask)
-    }
-
-    pub fn panel_pad_alt_text(&self) -> String {
-        format_pad_hotkey(self.panel_pad_alt_mask)
     }
 }
 

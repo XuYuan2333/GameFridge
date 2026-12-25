@@ -11,13 +11,14 @@ pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0E);
 pub const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x1A, 0x21);
 pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x13);
 pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
-// 卡片 / 边框 / 状态底色带半透明（预乘 sRGBA）：在毛玻璃背景上透出系统模糊，关闭毛玻璃时叠在纯色底上几乎无差别。
-pub const CARD: Color32 = Color32::from_rgba_premultiplied(0x0D, 0x10, 0x14, 150);
-pub const CARD_HOVER: Color32 = Color32::from_rgba_premultiplied(0x16, 0x19, 0x20, 166);
-pub const CARD2: Color32 = Color32::from_rgba_premultiplied(0x12, 0x15, 0x1B, 152);
-pub const CARD3: Color32 = Color32::from_rgba_premultiplied(0x1D, 0x22, 0x2A, 172);
-pub const BORDER: Color32 = Color32::from_rgba_premultiplied(0x21, 0x26, 0x2F, 205);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgba_premultiplied(0x33, 0x3A, 0x47, 230);
+// v4.6：UI 内部统一使用不透明配色，透明度由整窗 GL 后处理统一乘 Alpha 实现（见 glglass.rs），
+// 这样卡片 / 文字 / 边框 / 导航栏和背景是同一个透明度，不会叠一层更不透明。
+pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x21, 0x29);
+pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
+pub const CARD3: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
+pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2B, 0x35);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x36, 0x3D, 0x4B);
 pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
 
 pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xF9);
@@ -25,18 +26,18 @@ pub const TEXT2: Color32 = Color32::from_rgb(0xA3, 0xAA, 0xB6);
 pub const TEXT3: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
 
 pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
-pub const BLUE_SOFT: Color32 = Color32::from_rgba_premultiplied(0x13, 0x38, 0x4C, 220);
-pub const BLUE_BG: Color32 = Color32::from_rgba_premultiplied(0x0D, 0x26, 0x34, 205);
+pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
+pub const BLUE_BG: Color32 = Color32::from_rgb(0x10, 0x2B, 0x3A);
 pub const GREEN: Color32 = Color32::from_rgb(0x35, 0xD0, 0x7F);
-pub const GREEN_BG: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x2D, 0x20, 205);
+pub const GREEN_BG: Color32 = Color32::from_rgb(0x0F, 0x33, 0x24);
 pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-pub const PURPLE_BG: Color32 = Color32::from_rgba_premultiplied(0x21, 0x18, 0x3E, 205);
+pub const PURPLE_BG: Color32 = Color32::from_rgb(0x25, 0x1C, 0x45);
 pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
-pub const AMBER_BG: Color32 = Color32::from_rgba_premultiplied(0x32, 0x25, 0x0D, 205);
+pub const AMBER_BG: Color32 = Color32::from_rgb(0x38, 0x2A, 0x10);
 pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
-pub const RED_BG: Color32 = Color32::from_rgba_premultiplied(0x35, 0x10, 0x17, 205);
+pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x13, 0x1A);
 pub const ROG_RED: Color32 = Color32::from_rgb(0xE6, 0x24, 0x3C);
-pub const ROG_RED_BG: Color32 = Color32::from_rgba_premultiplied(0x34, 0x0D, 0x15, 205);
+pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x10, 0x18);
 
 /// 调整透明度（保持原色）。Color32 内部是预乘 sRGBA，半透明色需先反预乘再重新预乘。
 pub fn alpha(c: Color32, a: u8) -> Color32 {
@@ -84,28 +85,17 @@ pub fn glass_opacity() -> f32 {
     GLASS_OPACITY.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
-/// 底部导航条底色：毛玻璃开启时略带透明，关闭时纯色。
+/// 底部导航条底色：始终不透明，整窗透明度由 GL 后处理统一乘 Alpha。
 pub fn nav_bg() -> Color32 {
-    let base = Color32::from_rgb(0x0B, 0x0D, 0x10);
-    if glass_enabled() {
-        let a = (150.0 + 80.0 * glass_opacity()).round().clamp(0.0, 255.0) as u8;
-        alpha(base, a)
-    } else {
-        base
-    }
+    Color32::from_rgb(0x0B, 0x0D, 0x10)
 }
 
 /// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕。
-/// 毛玻璃开启时整块背景带透明度（透出 DWM 原生 Acrylic 模糊）；关闭时完全不透明。
+/// 始终按不透明绘制；毛玻璃开启时由 glglass.rs 在最后统一把整帧 RGB/A 乘以透明度。
 pub fn panel_background(p: &Painter, rect: Rect) {
     use egui::epaint::{Vertex, WHITE_UV};
-    let a = if glass_enabled() {
-        (glass_opacity() * 255.0).round().clamp(0.0, 255.0) as u8
-    } else {
-        255
-    };
-    let top = alpha(BG_TOP, a);
-    let bottom = alpha(BG, a);
+    let top = BG_TOP;
+    let bottom = BG;
     let mut mesh = egui::Mesh::default();
     let i0 = mesh.vertices.len() as u32;
     mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: top });

@@ -945,6 +945,104 @@ pub fn shell_execute_minimized(exe: &str, dir: &str) -> bool {
         (h as usize) > 32
     }
 }
+/// 用系统默认关联程序打开文件（等价于资源管理器里双击该文件）。
+pub fn shell_open_file(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| dynamic_fn("shell32.dll", "ShellExecuteW").map(|p| p as usize));
+    let Some(p) = *f else { return false };
+    let verb = wide("open");
+    let file = wide(path);
+    let dir = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| wide(&p.to_string_lossy()));
+    let dir_ptr = dir.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+    unsafe {
+        let func: unsafe extern "system" fn(
+            HWND,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            i32,
+        ) -> HANDLE = std::mem::transmute(p);
+        let h = func(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            dir_ptr,
+            1, // SW_SHOWNORMAL
+        );
+        (h as usize) > 32
+    }
+}
+
+#[repr(C)]
+struct OPENFILENAMEW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: HANDLE,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: LPARAM,
+    lpfn_hook: *const c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+/// 系统「打开文件」对话框；取消返回 None。
+pub fn pick_file_dialog(owner: HWND) -> Option<String> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let f = FN.get_or_init(|| dynamic_fn("comdlg32.dll", "GetOpenFileNameW").map(|p| p as usize));
+    let Some(p) = *f else { return None };
+    let filter: Vec<u16> =
+        "程序 / 快捷方式 / 脚本\0*.exe;*.lnk;*.bat;*.cmd;*.ps1\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title = wide("选择要添加到磁贴的文件");
+    let mut file_buf = vec![0u16; 32768];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.l_struct_size = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwnd_owner = owner;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.n_filter_index = 1;
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_title = title.as_ptr();
+    // OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER
+    ofn.flags = 0x0000_0008 | 0x0000_0800 | 0x0000_1000 | 0x0008_0000;
+    let func: unsafe extern "system" fn(*mut OPENFILENAMEW) -> BOOL =
+        unsafe { std::mem::transmute(p) };
+    let ok = unsafe { func(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let path = from_wide(&file_buf);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 // ============================================================ 托盘图标 / 窗口样式（v4.1 掌机扩展模式）
 
 pub const SW_SHOWNOACTIVATE: i32 = 4;
