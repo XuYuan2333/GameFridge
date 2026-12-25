@@ -159,6 +159,8 @@ pub fn spawn_pad_thread(
         let mut next_repeat = [Instant::now(); 12];
         let mut suppress_until = Instant::now();
         loop {
+            // 面板打开期间为手柄独占 DLL 续心跳（60–100ms 一次，远小于 900ms 超时）
+            crate::padblock::heartbeat_if_active();
             let pad_opt = read_pad();
             let raw = pad_opt.as_ref().map(pad_bits).unwrap_or(0);
             let raw_bits = pad_opt.as_ref().map(raw_bits_from_pad).unwrap_or(0);

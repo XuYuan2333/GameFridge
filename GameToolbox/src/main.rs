@@ -8,6 +8,7 @@ mod limiter;
 mod macros;
 mod monitor;
 mod native;
+mod padblock;
 mod render;
 mod shell;
 mod sleep;

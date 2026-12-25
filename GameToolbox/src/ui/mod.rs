@@ -301,6 +301,8 @@ impl App {
     pub fn new(ctx: &Context, hwnd: isize) -> Self {
         let ctx = ctx.clone();
         theme::setup(&ctx);
+        // 手柄独占共享内存：必须在任何面板显示 / 注入之前创建。
+        crate::padblock::init();
 
         let settings = Settings::load();
         theme::set_animations(settings.animations);
@@ -442,6 +444,46 @@ impl App {
         }
     }
 
+    /// 面板显示时把当前游戏进程纳入手柄独占：优先「呼出前的前台窗口」，同时覆盖托盘呼出时的当前目标 / 锁帧游戏。
+    fn request_padblock(&self, ctx: &Context) {
+        let own_pid = unsafe { native::GetCurrentProcessId() };
+        let fg_pid = crate::padblock::pid_of_window(self.prev_fg);
+        let mut pids: Vec<u32> = Vec::new();
+        let mut push = |pid: u32| {
+            if pid != 0 && pid != own_pid && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        };
+        push(fg_pid);
+        push(self.monitor.target_pid);
+        push(self.limiter.active_pid);
+        // 桌面托盘呼出时前台是任务栏/资源管理器：把仍在运行的所有“像游戏”的窗口也纳入，
+        // 避免目标游戏在后台时漏掉（通常只有 1 个；反作弊进程由后台线程跳过）。
+        for e in &self.monitor.entries {
+            if Monitor::is_likely_game(e) {
+                push(e.pid);
+            }
+        }
+        for pid in pids {
+            // 从游戏呼出：命中窗口列表的“游戏”判定；托盘呼出：命中当前目标 / 锁帧游戏；
+            // 另外允许呼出前的前台进程（排除系统外壳/启动器后，可覆盖体积较小的窗口化游戏）。
+            let likely_game = self
+                .monitor
+                .entries
+                .iter()
+                .any(|e| e.pid == pid && Monitor::is_likely_game(e))
+                || (pid == self.limiter.active_pid && pid != 0)
+                || (pid == fg_pid
+                    && native::process_working_set(pid) >= 64 * 1024 * 1024
+                    && native::process_name(pid)
+                        .map(|n| !crate::padblock::skip_process_name(&n))
+                        .unwrap_or(false));
+            if likely_game {
+                crate::padblock::request_inject(pid, ctx.clone());
+            }
+        }
+    }
+
     fn show_panel(&mut self, ctx: &Context) {
         if self.hwnd == 0 || self.sleep_active || self.sleep_after_freeze {
             return;
@@ -455,6 +497,9 @@ impl App {
         if !self.visible {
             self.prev_fg = native::foreground_window();
         }
+        // 面板可见期间：游戏拿到的 XInput 输入被清零（只让手柄操作工具箱）
+        crate::padblock::set_active(true);
+        self.request_padblock(ctx);
         let (x, y, w, h) = Self::panel_geometry();
         let anim = theme::animations_enabled();
         let from = if self.visible && self.closing { self.slide_t } else { 0.0 };
@@ -527,6 +572,8 @@ impl App {
     }
 
     fn finish_hide(&mut self, ctx: &Context) {
+        // 面板收起：立即放行游戏的手柄输入
+        crate::padblock::set_active(false);
         if self.hwnd != 0 {
             let (_, _, w, h) = Self::panel_geometry();
             unsafe {
@@ -1052,6 +1099,12 @@ impl App {
     fn poll_async(&mut self, ctx: &Context) {
         // ---- 休眠遮罩结果（取消 / 唤醒 / 失败） ----
         self.poll_sleep(ctx);
+
+        // ---- 手柄独占后台注入提示 ----
+        for msg in crate::padblock::take_notices() {
+            self.toast(msg, true);
+            ctx.request_repaint();
+        }
 
         // ---- 冰箱结果 ----
         if let Some(res) = self.fridge.poll() {
@@ -2273,7 +2326,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 退出工具箱：先停止锁帧，再把冰箱里的游戏全部解冻（与原 WPF 版行为一致）
+        // 退出工具箱：放行手柄、停止锁帧、把冰箱里的游戏全部解冻（与原 WPF 版行为一致）
+        crate::padblock::set_active(false);
         self.limiter.shutdown();
         crate::fridge::thaw_all();
     }

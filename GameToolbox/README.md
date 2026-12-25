@@ -1,6 +1,6 @@
-# GameToolbox 掌机拓展工具箱（v5.0 · Rust + egui + 自研 CPU 光栅）
+# GameToolbox 掌机拓展工具箱（v5.1 · Rust + egui + 自研 CPU 光栅）
 
-面向 ROG Ally 等 Windows 掌机的**右侧全高置顶拓展面板**：常驻托盘、不占桌面，通过**键盘全局快捷键或手柄组合键**（默认键盘 `Ctrl+Alt+T`、手柄 `LB+RB+菜单`，也可分别在设置里录制）或点击托盘图标，从屏幕右侧滑入展开（约 32% 宽、100% 高、覆盖底部任务栏、置顶），视觉风格参照 **ROG Command Center（奥创控制中心）**——深蓝灰底、大号方形磁贴、ROG 红高亮。内置 **游戏冰箱**（挂起 / 静音 / 回收内存）、**帧率锁定**（内置引擎 / RTSS）、**按进程静音**、**自定义宏磁贴**（全局快捷键 / 鼠标 / 手柄组合键触发，顺序执行键盘 / 鼠标 / 延迟动作）。v4.3 起全局字体放大 **1.2×** 并重排全部页面；**v4.4 移除与 ROG 控制中心的联动**（避免点击别处导致控制中心关闭、面板跟着收起），改为独立的键盘 / 手柄呼出热键，并加入可开关的轻量动画与覆盖任务栏的全屏置顶。v4.6 把默认手柄呼出键改为 `LB+RB+菜单`（只保留一套）、移除冻结 / 锁帧全局快捷键、去掉各页顶部标题行，并让磁贴支持**添加文件**（点击 = 双击打开）；v4.7 交互简化：点击工具箱以外的位置、按 Esc 或手柄 B 键均直接收起工具箱（不再先返回首页；录制热键时仍只取消录制）；托盘点击与外部点击自动收起不冲突。v4.8 移除毛玻璃与透明度功能（纯色不透明界面），并把启动提示动画改为主窗口内 egui 绘制，修复 1080P 150% 缩放下动画全屏且不消失；**v4.9 新增长按冻结 3 秒 → 冻结完成后自动进入 3 秒全屏透明遮罩倒计时 → 自动系统睡眠（任意触屏 / 鼠标 / 键盘 / 手柄键取消，游戏保持冻结）**。**v5.0 内存专项优化**：移除 eframe/glow(OpenGL)，改用 winit 0.30 + egui-winit + 自研 CPU 光栅渲染（u8 字模图集 + 32bpp DIB `BitBlt`）；字体 mmap 只读单份映射；字号收敛为 14 档；图集宽 2048；收起/启动动画结束后收缩工作集。界面与功能保持不变。
+面向 ROG Ally 等 Windows 掌机的**右侧全高置顶拓展面板**：常驻托盘、不占桌面，通过**键盘全局快捷键或手柄组合键**（默认键盘 `Ctrl+Alt+T`、手柄 `LB+RB+菜单`，也可分别在设置里录制）或点击托盘图标，从屏幕右侧滑入展开（约 32% 宽、100% 高、覆盖底部任务栏、置顶），视觉风格参照 **ROG Command Center（奥创控制中心）**——深蓝灰底、大号方形磁贴、ROG 红高亮。内置 **游戏冰箱**（挂起 / 静音 / 回收内存）、**帧率锁定**（内置引擎 / RTSS）、**按进程静音**、**自定义宏磁贴**（全局快捷键 / 鼠标 / 手柄组合键触发，顺序执行键盘 / 鼠标 / 延迟动作）。v4.3 起全局字体放大 **1.2×** 并重排全部页面；**v4.4 移除与 ROG 控制中心的联动**（避免点击别处导致控制中心关闭、面板跟着收起），改为独立的键盘 / 手柄呼出热键，并加入可开关的轻量动画与覆盖任务栏的全屏置顶。v4.6 把默认手柄呼出键改为 `LB+RB+菜单`（只保留一套）、移除冻结 / 锁帧全局快捷键、去掉各页顶部标题行，并让磁贴支持**添加文件**（点击 = 双击打开）；v4.7 交互简化：点击工具箱以外的位置、按 Esc 或手柄 B 键均直接收起工具箱（不再先返回首页；录制热键时仍只取消录制）；托盘点击与外部点击自动收起不冲突。v4.8 移除毛玻璃与透明度功能（纯色不透明界面），并把启动提示动画改为主窗口内 egui 绘制，修复 1080P 150% 缩放下动画全屏且不消失；**v4.9 新增长按冻结 3 秒 → 冻结完成后自动进入 3 秒全屏透明遮罩倒计时 → 自动系统睡眠（任意触屏 / 鼠标 / 键盘 / 手柄键取消，游戏保持冻结）**。**v5.0 内存专项优化**：移除 eframe/glow(OpenGL)，改用 winit 0.30 + egui-winit + 自研 CPU 光栅渲染（u8 字模图集 + 32bpp DIB `BitBlt`）；字体 mmap 只读单份映射；字号收敛为 14 档；图集宽 2048；收起/启动动画结束后收缩工作集。界面与功能保持不变。**v5.1 面板打开时手柄独占**：面板展开期间把目标游戏进程读到的 XInput 按键 / 摇杆 / 扳机清零，手柄只能操作工具箱，不再同时作用于游戏（面板收起立即恢复；免驱动、不改游戏文件）。
 
 > 冻结逻辑来自 [HaloDeck](https://github.com/Lokilankaaa/HaloDeck)，帧率锁定思路参考 Handheld Companion / RTSS，按 **GPL-3.0** 发布。
 
@@ -26,6 +26,13 @@ v4.0 是一个整窗应用；v4.1 改为**「托盘 + 右侧停靠面板」**的
 | **帧率锁定** | 大号目标帧率（−/+ 步进 5 FPS、6 个预设 30/40/45/60/90/120）+ 两张引擎磁贴（内置引擎 / RTSS）+ 主操作按钮（开启锁帧 / 停止锁帧 / 改锁到当前目标）+ 状态卡（实时 FPS / 目标 FPS、当前锁定游戏、提示或错误信息） |
 | **磁贴（v4.6）** | 2 列磁贴网格，可滚动：点磁贴立即执行；右上角 `−` 删除；右下角「编辑」进入编辑页；顶部两个入口：「**添加快捷键**」（或手柄 Y）新建快捷键 / 宏磁贴、「**添加文件**」弹出系统文件框新建文件磁贴（点击 = 双击该文件，用默认程序打开）。快捷键磁贴编辑页：顶部「返回」；**触发方式**三 Tab——键盘（录制全局快捷键，或直接点磁贴测试）、鼠标（左 / 右 / 中 / 侧键4 / 侧键5 + Ctrl / Alt / Shift / Win 修饰键）、手柄（LB / RB / LT / RT / L3 / R3 / Back / Start / A / B / X / Y 共 12 键，至少 2 键或单独 L3 / R3）；**执行操作**最多 5 条——键盘（10 个预设：Alt+Tab、Alt+F4、Win+D、Win+G、Win+E、Win+Tab、Ctrl+Shift+Esc、Enter、Space、Esc，或自定义录制）、鼠标（左 / 右 / 中键、滚轮上 / 下、侧键4 / 侧键5）、延迟（−/+ 20ms、预设 100/200/300/500ms，范围 0–2000ms）；底部「立即执行此磁贴」。文件磁贴编辑页显示文件名 / 完整路径，可「重新选择文件」或「立即打开文件」 |
 | **设置** | 不显示顶部「设置」标题行，直接是主体内容；「呼出面板」两行录制：**键盘快捷键**（默认 `Ctrl+Alt+T`）、**手柄组合键**（默认 `LB+RB+菜单`，只保留一套）；「外观与行为」两行（v4.8 删除了毛玻璃与透明度两行）：**动画效果**开关、**自动恢复锁帧**开关；下方掌机操作提示与版本号；底部打开数据目录 / 退出工具箱。冻结 / 锁帧不再绑定全局快捷键（v4.6 移除）。录制遮罩：键盘热键按 Esc 或手柄 B 取消；手柄组合键同时按 2 键以上、全部松开自动保存，或单独按 B / Esc 取消。v4.7 起：非录制状态下，Esc / 手柄 B / 点击面板外任意位置均直接收起面板（各页不再退回首页） |
+
+## 面板打开时手柄独占（v5.1）
+
+- **效果**：工具箱面板打开（含滑入动画）期间，物理手柄在目标游戏进程内的 XInput 状态被清零（按键 / 摇杆 / 扳机全部为 0，`XInputGetKeystroke` 队列被排空），但 `XInputGetCapabilities` 保持原样，游戏不会误判手柄断连；因此方向键 / 摇杆 / A / B 等只操作工具箱，不会同时移动角色、转镜头或触发游戏菜单，B 关闭面板也不会漏成游戏里的返回键。面板收起（`active=0` 或主进程 900ms 无心跳）立即恢复透传；即使工具箱崩溃，游戏也会在 900ms 内自动恢复。
+- **实现**：主进程 `src/padblock.rs` 创建命名共享内存 `Local\GameToolboxPadBlock`（16 字节：magic / active / ownerPid / heartbeat，输入线程每 60–100ms 续心跳）；打开面板时在后台线程异步注入内嵌的 `gtpadblock_x64/x86.dll`（`CreateRemoteThread + LoadLibraryW`，复用限帧引擎的注入器，按目标 32/64 位自动选 DLL），**不装驱动、不改游戏文件、游戏退出前不卸载**。DLL 用 MinHook（BSD-2-Clause，源码在 `native/minhook/`）钩住 `xinput1_4 / 1_3 / 1_2 / 1_1 / 9_1_0` 的 `XInputGetState`、隐藏序号 100 的 `XInputGetStateEx` 与 `XInputGetKeystroke`；延迟加载的 xinput 由 DLL 内轮询补挂（约 100 秒后线程自行退出）。
+- **触发范围**：呼出前的前台游戏窗口、当前目标游戏、锁帧中的游戏，以及窗口列表中判定为游戏的后台进程，去重后逐个注入（通常只有 1 个）；在桌面点击托盘展开时仍能拦住后台运行的游戏。注入线程自动跳过系统外壳 / 浏览器 / 聊天工具 / 启动器 / 奥创（Armoury Crate），并复用 `fridge::detect_anti_cheat` 扫描游戏目录反作弊文件——**检测到反作弊特征直接跳过注入**（与锁帧引擎同一安全策略，避免封号）。若游戏以管理员运行而工具箱是普通权限，首次打开面板会 toast 提示“请同样以管理员身份运行工具箱”。
+- **已知边界**：只拦截 XInput。少数使用 DirectInput / Raw Input / 新版 GameInput 的游戏，以及厂商桌面“手柄映射鼠标键盘”或系统级按键不受影响；极少数导出过短或被 MinHook 判定无法挂接的 XInput 函数会被跳过（不影响游戏本身）。注入后 DLL 常驻游戏约 22KB，空闲时不轮询、不绘制；真实游戏兼容性需在 ROG Ally 上实测（见下方验证清单）。
 
 ## 内存占用优化（v5.0，界面不变）
 
@@ -137,20 +144,23 @@ v4.0 是一个整窗应用；v4.1 改为**「托盘 + 右侧停靠面板」**的
 
 ```
 GameToolbox/
-├─ Cargo.toml                  crate 配置（egui/eframe 0.29、serde、windows 0.58；release: opt-level=s + LTO + panic=abort + strip）
+├─ Cargo.toml                  crate 配置（egui 0.29、egui-winit 0.29、winit 0.30、serde、windows 0.58；release: opt-level=2 + LTO + panic=abort + strip）
 ├─ build-win.sh                Linux 下交叉编译 Windows x64 单 exe（自动处理 llvm-mingw 与 libgcc shim）
 ├─ native/
 │  ├─ gtlimiter.c              内置锁帧引擎（注入游戏进程的 Present 钩子）
-│  └─ build.sh                 重新交叉编译 gtlimiter DLL（产出到 resources/）
-├─ resources/                  gtlimiter_x64.dll / gtlimiter_x86.dll（include_bytes! 内嵌进 exe，运行时释放到数据目录 bin）
+│  ├─ gtpadblock.c             v5.1 手柄独占模块（注入游戏进程，MinHook 钩 XInput）
+│  ├─ minhook/                 MinHook 1.3.3 源码与 LICENSE（BSD-2-Clause）
+│  └─ build.sh                 重新交叉编译 gtlimiter + gtpadblock 的 x64/x86 DLL（产出到 resources/）
+├─ resources/                  gtlimiter_*.dll + gtpadblock_*.dll（include_bytes! 内嵌进 exe，运行时释放到数据目录 bin）
 └─ src/
-   ├─ main.rs                  入口：单实例互斥 + eframe 启动（无边框面板窗口 / 初始停屏外）
+   ├─ main.rs                  入口：单实例互斥 + winit 壳层启动（无边框面板窗口 / 初始停屏外）
    ├─ native.rs                Win32 FFI：进程 / 线程 / 窗口 / 内存 / 注册表 / 共享内存 / ShellExecute
    ├─ store.rs                 Settings 与 FrozenRecord（PascalCase，兼容旧 JSON；只写一次 / 原子写入由数据目录保证）
    ├─ audio.rs                 WASAPI 会话静音（windows crate COM 接口）
    ├─ fridge.rs                冰箱核心：保护名单 / 反作弊扫描 / 冻结 / 解冻 / 异步 FridgeService
    ├─ monitor.rs               窗口扫描、目标选择、过滤
    ├─ input.rs                 XInput 后台线程（面板导航 + 呼出组合键 LB+RB+菜单 + 四槽位原始按键读取）+ 全局键盘热键（呼出 / 最多 64 个磁贴快捷键）+ 系统托盘隐藏窗口线程（启动气泡、右键菜单）
+   ├─ padblock.rs              v5.1 手柄独占：共享内存 / 心跳 / 后台注入 gtpadblock（跳过反作弊与外壳进程）
    ├─ sleep.rs                 v4.9 休眠倒计时：全屏透明分层窗口 + 圆形倒计时 / 取消按钮软件光栅 + 任意键 / 鼠标 / 触屏 / 手柄取消 + SetSuspendState 系统睡眠
    ├─ macros.rs                宏磁贴：模型与存储（macros.json，含文件磁贴 file_path）/ 手柄与鼠标触发引擎线程 / SendInput 与 ShellExecute 执行
    ├─ appicon.rs               程序化生成 64×64 图标
@@ -161,14 +171,14 @@ GameToolbox/
    │  └─ rtss.rs               RTSS 检测与全局帧率上限读写
    └─ ui/
       ├─ mod.rs                壳层 App：右侧全高面板显隐滑入滑出 / 呼出热键与手柄录制 / 页面切换动画 / 顶部标题 / 底部导航 / Toast / 热键录制遮罩 / 手柄键盘输入 / 重绘调度
-      ├─ splash_view.rs        v4.8 启动提示动画（在主 eframe 窗口里用 egui 绘制，DPI 自动适配）
+      ├─ splash_view.rs        v4.8 启动提示动画（在主窗口里用 egui 绘制，DPI 自动适配）
       ├─ theme.rs              配色、字体（微软雅黑）、手绘矢量图标、动画开关与缓动、几何焦点导航引擎 Nav
       ├─ widgets.rs            主题化控件：按钮、磁贴 tile、胶囊、开关、预设、滚动条
       ├─ pages.rs              控制台 / 游戏冰箱 / 帧率锁定 / 设置（大字体窄版布局，v4.6 无顶部标题行）
       └─ macro_page.rs         磁贴页：磁贴网格 / 快捷键编辑页 / 文件磁贴编辑页 / 动作选择弹窗 / 延迟弹窗
 ```
 
-数据目录：`%LOCALAPPDATA%\GameToolbox`（`settings.json`、`frozen.json`、`macros.json`、`bin\gtlimiter_*.dll`）；首次启动会自动读取旧版 `%LOCALAPPDATA%\GameFridge` 下的数据。
+数据目录：`%LOCALAPPDATA%\GameToolbox`（`settings.json`、`frozen.json`、`macros.json`、`bin\gtlimiter_*.dll`、`bin\gtpadblock_*.dll`）；首次启动会自动读取旧版 `%LOCALAPPDATA%\GameFridge` 下的数据。
 
 ## 为后续功能扩展
 
@@ -185,8 +195,8 @@ cd GameToolbox
 ./build-win.sh
 # 产物：target/x86_64-pc-windows-gnu/release/GameToolbox.exe
 
-# 仅在改动 native/gtlimiter.c 后需要：重新交叉编译原生 DLL
-cd native && ./build.sh     # 产出 ../resources/gtlimiter_x64.dll 与 gtlimiter_x86.dll
+# 仅在改动 native/gtlimiter.c 或 native/gtpadblock.c（或 native/minhook/）后需要：重新交叉编译原生 DLL
+cd native && ./build.sh     # 产出 ../resources/gtlimiter_x64/x86.dll 与 gtpadblock_x64/x86.dll
 ```
 
 ## 使用须知与已知限制
@@ -199,6 +209,7 @@ cd native && ./build.sh     # 产出 ../resources/gtlimiter_x64.dll 与 gtlimite
 - 游戏以管理员身份运行时，本工具也需「以管理员身份运行」。
 - 内置引擎仅支持 D3D11 / D3D9（通过 DXGI / D3D9 的 Present）；**Vulkan 或 OpenGL 游戏请切到 RTSS 引擎**，或直接用游戏内置的帧率上限。
 - 内置引擎对带反作弊的游戏主动拒绝注入；在线游戏请自行评估风险，优先使用 RTSS / 游戏内限帧。
+- **v5.1 手柄独占需真机验证**：① 打开面板后用摇杆 / 方向键 / A / B 操作工具箱，游戏角色 / 镜头 / 菜单是否完全不动；② B / Esc / 点击外部关闭面板后，手柄是否立即恢复控制游戏（无按键卡住）；③ 在桌面点托盘打开时是否同样拦住正在后台运行的游戏；④ 带反作弊的游戏是否跳过注入并提示一次（不注入、不封号）；⑤ 游戏以管理员身份运行时工具箱普通权限是否出现管理员提示；⑥ 个别游戏使用 DirectInput / Raw Input / 新版 GameInput 时可能仍会响应手柄，如遇到请提供游戏名。
 - RTSS 后端修改的是 RTSS 的**全局**帧率上限：关闭工具箱锁帧时会写回 0，会覆盖你在 RTSS 里手动设的全局上限。
 - 退出工具箱会关闭当前锁帧、解冻冰箱里的游戏（自动恢复设置保留）；退出后已绑定的磁贴全局快捷键随之注销。
 - 宏磁贴的全局快捷键在录制期间全部暂停，录制结束自动恢复；宏触发与输出依赖 Windows `RegisterHotKey` / `XInput` / `SendInput`，不同游戏 / 反作弊下的兼容性需按上面「限制说明」实测。

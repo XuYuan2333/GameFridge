@@ -183,9 +183,9 @@ pub fn inject_dll(pid: u32, dll64: &str, dll86: &str) -> Result<(), String> {
         if h.is_null() {
             let err = native::GetLastError();
             return Err(if err == 5 {
-                "无法打开游戏进程（拒绝访问）。若游戏以管理员身份运行，请右键「以管理员身份运行」打开工具箱。".into()
+                "无法打开目标进程（拒绝访问）。若游戏以管理员身份运行，请右键「以管理员身份运行」打开工具箱。".into()
             } else {
-                format!("无法打开游戏进程（Win32={}）。", err)
+                format!("无法打开目标进程（Win32={}）。", err)
             });
         }
         let result = (|| -> Result<(), String> {
@@ -193,7 +193,7 @@ pub fn inject_dll(pid: u32, dll64: &str, dll86: &str) -> Result<(), String> {
                 .ok_or_else(|| "无法判断游戏进程的位数。".to_string())?;
             let dll_path = if target32 { dll86 } else { dll64 };
             if dll_path.is_empty() || !std::path::Path::new(dll_path).exists() {
-                return Err("锁帧引擎文件缺失（可能被杀毒软件误删）。".into());
+                return Err("注入模块文件缺失（可能被杀毒软件误删）。".into());
             }
             let k32 = get_module_base(pid, "kernel32.dll");
             if k32 == 0 {
