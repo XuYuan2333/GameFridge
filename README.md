@@ -7,7 +7,7 @@
 
 **v4.x 使用 Rust + egui**：GPU 直接绘制、事件驱动刷新（手柄 / 热键 / 托盘线程主动唤醒）；面板隐藏时完全不绘制，只保留约 1 次/秒的心跳，后台常驻占用极低。旧的 WPF v3.0 源码归档在 [`legacy/wpf-v3/`](legacy/wpf-v3/)。
 
-新增 **按进程静音**（只静音当前游戏）与 **自定义宏磁贴**（v4.2：小磁贴可增删，每个磁贴可绑定全局快捷键、鼠标或手柄组合键触发，顺序执行键盘组合键 / 鼠标点击滚轮 / 延迟；手柄无驱只能作触发）。界面参照 ROG 控制中心：深蓝灰底、大号方形磁贴、ROG 红高亮；v4.3 全局字体放大 1.2× 并重排布局；v4.4 移除 ROG 控制中心联动，改为独立的键盘 / 手柄呼出热键（默认 `Ctrl+Alt+T`、`LB+RB`、`查看+菜单`，可分别录制），新增可开关的滑入滑出 / 页面 / 按钮 / 弹窗动画，面板覆盖底部任务栏并置顶；底部五页导航（控制台 / 冰箱 / 锁帧 / 磁贴 / 设置），**触屏 / 手柄 / 键盘都可操作**（方向键或左摇杆 + A 确认 + B 返回 + LB·RB 切页 + X 刷新 + Y 页面功能 + 数字 1–5）。启动时右下角播放「掌机拓展工具箱 已启动」提示动画后驻留托盘。
+新增 **按进程静音**（只静音当前游戏）与 **自定义宏磁贴**（v4.2：小磁贴可增删，每个磁贴可绑定全局快捷键、鼠标或手柄组合键触发，顺序执行键盘组合键 / 鼠标点击滚轮 / 延迟；手柄无驱只能作触发）。界面参照 ROG 控制中心：深蓝灰底、大号方形磁贴、ROG 红高亮；v4.3 全局字体放大 1.2× 并重排布局；v4.4 移除 ROG 控制中心联动，改为独立的键盘 / 手柄呼出热键（默认 `Ctrl+Alt+T`、`LB+RB`、`查看+菜单`，可分别录制），新增可开关的滑入滑出 / 页面 / 按钮 / 弹窗动画，面板覆盖底部任务栏并置顶；v4.5 加入原生 DWM Acrylic 毛玻璃，透明度 5%–50% 可调（滑块 / ± 步进），模糊由系统合成不占额外内存；底部五页导航（控制台 / 冰箱 / 锁帧 / 磁贴 / 设置），**触屏 / 手柄 / 键盘都可操作**（方向键或左摇杆 + A 确认 + B 返回 + LB·RB 切页 + X 刷新 + Y 页面功能 + 数字 1–5）。启动时右下角播放「掌机拓展工具箱 已启动」提示动画后驻留托盘。
 
 > 冻结逻辑来自 HaloDeck（GPL-3.0），因此同样以 **GPL-3.0** 发布，见 [LICENSE](LICENSE)。
 
@@ -15,7 +15,7 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| [`GameToolbox/`](GameToolbox/) | **v4.4（当前版本）**：Rust + egui/eframe，掌机拓展工具箱（托盘驻留 + 右侧约 32% 全高置顶面板 + 键盘/手柄呼出热键 + 可开关动画），五页：控制台 / 游戏冰箱 / 帧率锁定 / 自定义宏磁贴 / 设置，单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
+| [`GameToolbox/`](GameToolbox/) | **v4.5（当前版本）**：Rust + egui/eframe，掌机拓展工具箱（托盘驻留 + 右侧约 32% 全高置顶面板 + 键盘/手柄呼出热键 + 可开关动画 + 原生毛玻璃与可调透明度），五页：控制台 / 游戏冰箱 / 帧率锁定 / 自定义宏磁贴 / 设置，单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
 | [`legacy/wpf-v3/`](legacy/wpf-v3/) | v3.0 归档：.NET Framework 4.8 + WPF 实现（保留备查） |
 | [`GameFridge-Net48/`](GameFridge-Net48/) | v1.2，.NET Framework 4.8 + WinForms 手绘界面（历史版本） |
 | [`GameFridge-GUI/`](GameFridge-GUI/) | v1.2，.NET 8 WinForms（历史版本） |
@@ -26,7 +26,7 @@
 需要 Rust 工具链（stable）与 `x86_64-pc-windows-gnu` 目标，以及 llvm-mingw（Linux 云主机交叉编译）；脚本会自动处理 libgcc shim。
 
 ```bash
-# 主程序（v4.4 GameToolbox，Rust + egui）
+# 主程序（v4.5 GameToolbox，Rust + egui）
 cd GameToolbox
 ./build-win.sh
 # 产物：target/x86_64-pc-windows-gnu/release/GameToolbox.exe（单 exe，已内嵌 gtlimiter_x64/x86.dll）
@@ -43,7 +43,8 @@ cd GameToolbox/native && ./build.sh
 - 锁帧内置引擎只支持 D3D11 / D3D9，Vulkan / OpenGL 游戏请切到 RTSS 引擎；检测到反作弊特征的游戏会被内置引擎拒绝注入。RTSS 后端需安装 RTSS 并先于游戏启动。
 - 宏磁贴：手柄只能作触发、不能作输出（无驱限制）；键盘 / 鼠标输出走 `SendInput`，对 DirectInput / 反作弊游戏可能无效；鼠标左右键作触发会与日常点击叠加，推荐侧键或修饰键；`Alt+Tab` / `Win+D` 等请用动作弹窗预设，自定义录制可能抓不到系统组合。
 - 数据目录：`%LOCALAPPDATA%\GameToolbox`（含 `macros.json`；首次启动自动读取旧版 `%LOCALAPPDATA%\GameFridge` 的设置与冻结记录；JSON 字段与旧版兼容）。
-- v4.4 呼出热键：键盘全局热键 `Ctrl+Alt+T`，手柄 `LB+RB`（备用 `查看+菜单`），均可在设置页分别录制；显隐 / 页面 / 按钮 / 弹窗有轻量动画，可在设置页一键关闭。面板高度覆盖任务栏并持续置顶。详细见 [GameToolbox/README.md](GameToolbox/README.md)。
+- v4.4 呼出热键：键盘全局热键 `Ctrl+Alt+T`，手柄 `LB+RB`（备用 `查看+菜单`），均可在设置页分别录制；显隐 / 页面 / 按钮 / 弹窗有轻量动画，可在设置页一键关闭。面板高度覆盖任务栏并持续置顶。
+- v4.5 毛玻璃：原生 DWM Acrylic 实时模糊（优先 `SetWindowCompositionAttribute`，回退 Win11 系统 Acrylic 背景），无第三方依赖、无截图 / 离屏纹理，进程内存不增；设置页「毛玻璃背景」开关 + 「透明度」滑块（5%–50%）/ ± 按钮（5% 步进），不支持的系统会自动保持不透明。详细见 [GameToolbox/README.md](GameToolbox/README.md)。
 - 未签名的 exe，首次运行可能触发 SmartScreen，选择「仍要运行」即可。
 
 ## 致谢

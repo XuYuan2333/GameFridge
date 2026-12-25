@@ -4,7 +4,7 @@ use super::widgets::*;
 use super::*;
 use crate::limiter::rtss;
 use crate::monitor::Monitor;
-use crate::store::{APP_VERSION, FPS_PRESETS, MAX_FPS, MIN_FPS};
+use crate::store::{APP_VERSION, FPS_PRESETS, GLASS_TR_MAX, GLASS_TR_MIN, MAX_FPS, MIN_FPS};
 
 fn fmt_mb(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
@@ -81,22 +81,22 @@ fn hotkey_row(
     btn_id: u64,
     enabled: bool,
 ) -> bool {
-    p.rect(r, Rounding::same(9.0), CARD2, Stroke::new(1.0_f32, BORDER));
-    let it = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 10.0), egui::vec2(30.0, 30.0));
+    p.rect(r, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+    let it = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 9.0), egui::vec2(30.0, 30.0));
     p.rect_filled(it, Rounding::same(8.0), icon_bg);
     draw_icon(p, icon, it.center(), 7.3, icon_color, 1.8);
 
     let btn_w = 56.0;
     let chip_w = 112.0;
-    let btn_rect = Rect::from_min_size(Pos2::new(r.right() - 8.0 - btn_w, r.top() + 9.0), egui::vec2(btn_w, 32.0));
+    let btn_rect = Rect::from_min_size(Pos2::new(r.right() - 8.0 - btn_w, r.top() + 8.0), egui::vec2(btn_w, 32.0));
     let chip_rect = Rect::from_min_size(
-        Pos2::new(btn_rect.left() - 6.0 - chip_w, r.top() + 11.0),
+        Pos2::new(btn_rect.left() - 6.0 - chip_w, r.top() + 10.0),
         egui::vec2(chip_w, 28.0),
     );
     let text_left = r.left() + 48.0;
     let text_w = (chip_rect.left() - text_left - 4.0).max(36.0);
-    text_elided(p, Pos2::new(text_left, r.top() + 17.0), Align2::LEFT_CENTER, title, bold(11.5), TEXT, text_w);
-    text_elided(p, Pos2::new(text_left, r.top() + 35.0), Align2::LEFT_CENTER, desc, prop(8.8), TEXT3, text_w);
+    text_elided(p, Pos2::new(text_left, r.top() + 16.0), Align2::LEFT_CENTER, title, bold(11.5), TEXT, text_w);
+    text_elided(p, Pos2::new(text_left, r.top() + 34.0), Align2::LEFT_CENTER, desc, prop(8.8), TEXT3, text_w);
 
     p.rect_filled(chip_rect, Rounding::same(7.0), CARD3);
     p.rect_stroke(chip_rect, Rounding::same(7.0), Stroke::new(1.0_f32, BORDER));
@@ -794,11 +794,11 @@ impl App {
         let rec_ok = self.recording.is_none();
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键 ----------
-        let open_card = Rect::from_min_size(body.min, egui::vec2(cw, 166.0));
+        let open_card = Rect::from_min_size(body.min, egui::vec2(cw, 158.0));
         panel_card(&p, open_card, CARD2, BORDER);
-        let r1 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 8.0), egui::vec2(cw - 16.0, 50.0));
-        let r2 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 58.0), egui::vec2(cw - 16.0, 50.0));
-        let r3 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 108.0), egui::vec2(cw - 16.0, 50.0));
+        let r1 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 8.0), egui::vec2(cw - 16.0, 48.0));
+        let r2 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 56.0), egui::vec2(cw - 16.0, 48.0));
+        let r3 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 104.0), egui::vec2(cw - 16.0, 48.0));
         if hotkey_row(
             ui,
             &p,
@@ -850,12 +850,12 @@ impl App {
 
         // ---------- 工具箱全局热键 ----------
         let hk_card = Rect::from_min_size(
-            Pos2::new(body.left(), open_card.bottom() + 10.0),
-            egui::vec2(cw, 116.0),
+            Pos2::new(body.left(), open_card.bottom() + 8.0),
+            egui::vec2(cw, 108.0),
         );
         panel_card(&p, hk_card, CARD2, BORDER);
-        let h1 = Rect::from_min_size(Pos2::new(hk_card.left() + 8.0, hk_card.top() + 8.0), egui::vec2(cw - 16.0, 50.0));
-        let h2 = Rect::from_min_size(Pos2::new(hk_card.left() + 8.0, hk_card.top() + 58.0), egui::vec2(cw - 16.0, 50.0));
+        let h1 = Rect::from_min_size(Pos2::new(hk_card.left() + 8.0, hk_card.top() + 8.0), egui::vec2(cw - 16.0, 48.0));
+        let h2 = Rect::from_min_size(Pos2::new(hk_card.left() + 8.0, hk_card.top() + 56.0), egui::vec2(cw - 16.0, 48.0));
         if hotkey_row(
             ui,
             &p,
@@ -889,76 +889,133 @@ impl App {
             self.pending_actions.push(ids::SET_HOTKEY_LIMIT);
         }
 
-        // ---------- 行为：动画效果 / 自动恢复锁帧 ----------
+        // ---------- 外观与行为：毛玻璃 / 透明度 / 动画 / 自动恢复锁帧 ----------
         let beh_card = Rect::from_min_size(
-            Pos2::new(body.left(), hk_card.bottom() + 10.0),
-            egui::vec2(cw, 116.0),
+            Pos2::new(body.left(), hk_card.bottom() + 8.0),
+            egui::vec2(cw, 196.0),
         );
         panel_card(&p, beh_card, CARD2, BORDER);
-        let b1 = Rect::from_min_size(Pos2::new(beh_card.left() + 8.0, beh_card.top() + 8.0), egui::vec2(cw - 16.0, 50.0));
-        let b2 = Rect::from_min_size(Pos2::new(beh_card.left() + 8.0, beh_card.top() + 58.0), egui::vec2(cw - 16.0, 50.0));
-        // 动画效果
-        p.rect(b1, Rounding::same(9.0), CARD2, Stroke::new(1.0_f32, BORDER));
-        let bi1 = Rect::from_min_size(Pos2::new(b1.left() + 10.0, b1.top() + 10.0), egui::vec2(30.0, 30.0));
-        p.rect_filled(bi1, Rounding::same(8.0), BLUE_BG);
-        draw_icon(&p, "bolt", bi1.center(), 7.3, BLUE, 1.8);
-        p.text(Pos2::new(b1.left() + 48.0, b1.top() + 17.0), Align2::LEFT_CENTER, "动画效果", bold(11.5), TEXT);
+        let row = |i: usize| {
+            Rect::from_min_size(
+                Pos2::new(beh_card.left() + 8.0, beh_card.top() + 8.0 + i as f32 * 46.0),
+                egui::vec2(cw - 16.0, 44.0),
+            )
+        };
+
+        // 1) 毛玻璃开关
+        let g1 = row(0);
+        p.rect(g1, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let gi1 = Rect::from_min_size(Pos2::new(g1.left() + 10.0, g1.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi1, Rounding::same(8.0), BLUE_BG);
+        draw_icon(&p, "window", gi1.center(), 7.3, BLUE, 1.8);
+        p.text(Pos2::new(g1.left() + 48.0, g1.top() + 14.0), Align2::LEFT_CENTER, "毛玻璃背景", bold(11.5), TEXT);
         text_elided(
             &p,
-            Pos2::new(b1.left() + 48.0, b1.top() + 35.0),
+            Pos2::new(g1.left() + 48.0, g1.top() + 32.0),
+            Align2::LEFT_CENTER,
+            "原生系统 Acrylic 模糊，不新建纹理 / 线程，几乎不增内存",
+            prop(8.8),
+            TEXT3,
+            cw - 48.0 - 68.0,
+        );
+        let sw1 = Rect::from_min_size(Pos2::new(g1.right() - 8.0 - 54.0, g1.top() + 4.0), egui::vec2(54.0, 36.0));
+        if toggle(ui, &p, &mut self.nav, ids::SET_GLASS, sw1, self.settings.glass, true) {
+            self.pending_actions.push(ids::SET_GLASS);
+        }
+
+        // 2) 透明度（越大越透，毛玻璃越明显）
+        let g2 = row(1);
+        p.rect(g2, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let gi2 = Rect::from_min_size(Pos2::new(g2.left() + 10.0, g2.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi2, Rounding::same(8.0), PURPLE_BG);
+        draw_icon(&p, "tune", gi2.center(), 7.3, PURPLE, 1.8);
+        p.text(Pos2::new(g2.left() + 48.0, g2.top() + 13.5), Align2::LEFT_CENTER, "透明度", bold(11.5), TEXT);
+        text_elided(
+            &p,
+            Pos2::new(g2.left() + 48.0, g2.top() + 31.0),
+            Align2::LEFT_CENTER,
+            "越往右越透明",
+            prop(8.8),
+            TEXT3,
+            94.0,
+        );
+        let dec_r = Rect::from_min_size(Pos2::new(g2.left() + 148.0, g2.top() + 8.0), egui::vec2(28.0, 28.0));
+        let inc_r = Rect::from_min_size(Pos2::new(g2.right() - 8.0 - 28.0, g2.top() + 8.0), egui::vec2(28.0, 28.0));
+        let val_cx = inc_r.left() - 24.0;
+        let sl_r = Rect::from_min_max(
+            Pos2::new(dec_r.right() + 8.0, g2.center().y - 14.0),
+            Pos2::new(val_cx - 22.0, g2.center().y + 14.0),
+        );
+        let gl_on = self.settings.glass;
+        if button(ui, &p, &mut self.nav, ids::SET_GLASS_DEC, dec_r, gl_on, BtnKind::Ghost, Some("minus"), "") {
+            self.pending_actions.push(ids::SET_GLASS_DEC);
+        }
+        let span = (GLASS_TR_MAX - GLASS_TR_MIN) as f32;
+        let t = (self.settings.glass_transparency.saturating_sub(GLASS_TR_MIN) as f32 / span).clamp(0.0, 1.0);
+        if let Some(nt) = slider(ui, &p, sl_r, t, BLUE, gl_on) {
+            let tp = (GLASS_TR_MIN as f32 + nt * span).round() as u8;
+            if tp != self.settings.glass_transparency {
+                self.settings.glass_transparency = tp;
+                theme::set_glass(gl_on, 1.0 - tp as f32 / 100.0);
+                self.settings.save();
+                ui.ctx().request_repaint();
+            }
+        }
+        p.text(
+            Pos2::new(val_cx, g2.center().y + 0.5),
+            Align2::CENTER_CENTER,
+            format!("{}%", self.settings.glass_transparency),
+            bold(10.5),
+            if gl_on { BLUE } else { TEXT3 },
+        );
+        if button(ui, &p, &mut self.nav, ids::SET_GLASS_INC, inc_r, gl_on, BtnKind::Ghost, Some("plus"), "") {
+            self.pending_actions.push(ids::SET_GLASS_INC);
+        }
+
+        // 3) 动画效果
+        let g3 = row(2);
+        p.rect(g3, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let gi3 = Rect::from_min_size(Pos2::new(g3.left() + 10.0, g3.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi3, Rounding::same(8.0), BLUE_BG);
+        draw_icon(&p, "bolt", gi3.center(), 7.3, BLUE, 1.8);
+        p.text(Pos2::new(g3.left() + 48.0, g3.top() + 14.0), Align2::LEFT_CENTER, "动画效果", bold(11.5), TEXT);
+        text_elided(
+            &p,
+            Pos2::new(g3.left() + 48.0, g3.top() + 31.5),
             Align2::LEFT_CENTER,
             "页面滑动 / 按钮反馈 / 显隐过渡；关闭后瞬时切换更省资源",
             prop(8.8),
             TEXT3,
             cw - 48.0 - 68.0,
         );
-        let sw1 = Rect::from_min_size(Pos2::new(b1.right() - 8.0 - 54.0, b1.top() + 7.0), egui::vec2(54.0, 36.0));
-        if toggle(ui, &p, &mut self.nav, ids::SET_ANIMATIONS, sw1, self.settings.animations, true) {
+        let sw3 = Rect::from_min_size(Pos2::new(g3.right() - 8.0 - 54.0, g3.top() + 4.0), egui::vec2(54.0, 36.0));
+        if toggle(ui, &p, &mut self.nav, ids::SET_ANIMATIONS, sw3, self.settings.animations, true) {
             self.pending_actions.push(ids::SET_ANIMATIONS);
         }
-        // 自动恢复锁帧
-        p.rect(b2, Rounding::same(9.0), CARD2, Stroke::new(1.0_f32, BORDER));
-        let bi2 = Rect::from_min_size(Pos2::new(b2.left() + 10.0, b2.top() + 10.0), egui::vec2(30.0, 30.0));
-        p.rect_filled(bi2, Rounding::same(8.0), AMBER_BG);
-        draw_icon(&p, "clock", bi2.center(), 7.3, AMBER, 1.8);
-        p.text(Pos2::new(b2.left() + 48.0, b2.top() + 17.0), Align2::LEFT_CENTER, "自动恢复锁帧", bold(11.5), TEXT);
+
+        // 4) 自动恢复锁帧
+        let g4 = row(3);
+        p.rect(g4, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let gi4 = Rect::from_min_size(Pos2::new(g4.left() + 10.0, g4.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi4, Rounding::same(8.0), AMBER_BG);
+        draw_icon(&p, "clock", gi4.center(), 7.3, AMBER, 1.8);
+        p.text(Pos2::new(g4.left() + 48.0, g4.top() + 14.0), Align2::LEFT_CENTER, "自动恢复锁帧", bold(11.5), TEXT);
         text_elided(
             &p,
-            Pos2::new(b2.left() + 48.0, b2.top() + 35.0),
+            Pos2::new(g4.left() + 48.0, g4.top() + 31.5),
             Align2::LEFT_CENTER,
             "记住游戏与帧率，下次启动自动开启",
             prop(8.8),
             TEXT3,
             cw - 48.0 - 68.0,
         );
-        let sw2 = Rect::from_min_size(Pos2::new(b2.right() - 8.0 - 54.0, b2.top() + 7.0), egui::vec2(54.0, 36.0));
-        if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw2, self.settings.limit_remember, true) {
+        let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 4.0), egui::vec2(54.0, 36.0));
+        if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw4, self.settings.limit_remember, true) {
             self.pending_actions.push(ids::LIMIT_REMEMBER);
         }
 
-        // ---------- 底部：说明 + 按钮 ----------
+        // ---------- 底部按钮 ----------
         let btn_y = body.bottom() - 42.0;
-        let about_y = beh_card.bottom() + 16.0;
-        if about_y + 24.0 < btn_y {
-            text_elided(
-                &p,
-                Pos2::new(body.left() + 2.0, about_y),
-                Align2::LEFT_CENTER,
-                "全屏置顶（覆盖任务栏）· 空闲约 0.5–2 次/秒心跳，动画 / 操作时才提帧",
-                prop(8.6),
-                TEXT3,
-                cw - 4.0,
-            );
-            text_elided(
-                &p,
-                Pos2::new(body.left() + 2.0, about_y + 18.0),
-                Align2::LEFT_CENTER,
-                "扩展：游戏冰箱 · 帧率锁定（内置 / RTSS）· 按进程静音 · 自定义宏磁贴",
-                prop(8.6),
-                TEXT3,
-                cw - 4.0,
-            );
-        }
         let bw = (cw - 8.0) / 2.0;
         let open_b = Rect::from_min_size(Pos2::new(body.left(), btn_y), egui::vec2(bw, 42.0));
         let exit_b = Rect::from_min_size(Pos2::new(open_b.right() + 8.0, btn_y), egui::vec2(bw, 42.0));

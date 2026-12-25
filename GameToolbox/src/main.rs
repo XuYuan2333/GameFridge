@@ -30,6 +30,7 @@ fn main() {
             .with_position([-32000.0, -32000.0])
             .with_decorations(false)
             .with_resizable(false)
+            .with_transparent(true)
             .with_visible(true)
             .with_active(false)
             .with_taskbar(false)

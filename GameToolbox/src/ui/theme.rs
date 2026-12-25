@@ -3,7 +3,7 @@ use egui::{
     Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Pos2,
     Rect, Rounding, Shape, Stroke,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 // ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
@@ -11,12 +11,13 @@ pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0E);
 pub const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x1A, 0x21);
 pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x13);
 pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
-pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x21, 0x29);
-pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
-pub const CARD3: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
-pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2B, 0x35);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x36, 0x3D, 0x4B);
+// 卡片 / 边框 / 状态底色带半透明（预乘 sRGBA）：在毛玻璃背景上透出系统模糊，关闭毛玻璃时叠在纯色底上几乎无差别。
+pub const CARD: Color32 = Color32::from_rgba_premultiplied(0x0D, 0x10, 0x14, 150);
+pub const CARD_HOVER: Color32 = Color32::from_rgba_premultiplied(0x16, 0x19, 0x20, 166);
+pub const CARD2: Color32 = Color32::from_rgba_premultiplied(0x12, 0x15, 0x1B, 152);
+pub const CARD3: Color32 = Color32::from_rgba_premultiplied(0x1D, 0x22, 0x2A, 172);
+pub const BORDER: Color32 = Color32::from_rgba_premultiplied(0x21, 0x26, 0x2F, 205);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgba_premultiplied(0x33, 0x3A, 0x47, 230);
 pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
 
 pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xF9);
@@ -24,42 +25,93 @@ pub const TEXT2: Color32 = Color32::from_rgb(0xA3, 0xAA, 0xB6);
 pub const TEXT3: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
 
 pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
-pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
-pub const BLUE_BG: Color32 = Color32::from_rgb(0x10, 0x2B, 0x3A);
+pub const BLUE_SOFT: Color32 = Color32::from_rgba_premultiplied(0x13, 0x38, 0x4C, 220);
+pub const BLUE_BG: Color32 = Color32::from_rgba_premultiplied(0x0D, 0x26, 0x34, 205);
 pub const GREEN: Color32 = Color32::from_rgb(0x35, 0xD0, 0x7F);
-pub const GREEN_BG: Color32 = Color32::from_rgb(0x0F, 0x33, 0x24);
+pub const GREEN_BG: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x2D, 0x20, 205);
 pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-pub const PURPLE_BG: Color32 = Color32::from_rgb(0x25, 0x1C, 0x45);
+pub const PURPLE_BG: Color32 = Color32::from_rgba_premultiplied(0x21, 0x18, 0x3E, 205);
 pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
-pub const AMBER_BG: Color32 = Color32::from_rgb(0x38, 0x2A, 0x10);
+pub const AMBER_BG: Color32 = Color32::from_rgba_premultiplied(0x32, 0x25, 0x0D, 205);
 pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
-pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x13, 0x1A);
+pub const RED_BG: Color32 = Color32::from_rgba_premultiplied(0x35, 0x10, 0x17, 205);
 pub const ROG_RED: Color32 = Color32::from_rgb(0xE6, 0x24, 0x3C);
-pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x10, 0x18);
+pub const ROG_RED_BG: Color32 = Color32::from_rgba_premultiplied(0x34, 0x0D, 0x15, 205);
 
+/// 调整透明度（保持原色）。Color32 内部是预乘 sRGBA，半透明色需先反预乘再重新预乘。
 pub fn alpha(c: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    if c.a() == 255 {
+        return Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
+    }
+    if a == 0 {
+        return Color32::TRANSPARENT;
+    }
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// 在两色之间插值（含 alpha；不透明色走快速路径）。
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-    )
+    if a.a() == 255 && b.a() == 255 {
+        return Color32::from_rgb(
+            (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+            (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+            (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        );
+    }
+    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(l(ar, br), l(ag, bg), l(ab, bb), l(aa, ba))
+}
+
+// ---------------- 毛玻璃（原生 DWM Acrylic） ----------------
+/// 面板背景不透明度（0..1000，1.0 = 完全不透明）；由设置页「透明度」实时调节。
+static GLASS_ENABLED: AtomicBool = AtomicBool::new(true);
+static GLASS_OPACITY: AtomicU32 = AtomicU32::new(650);
+
+pub fn set_glass(enabled: bool, opacity: f32) {
+    GLASS_ENABLED.store(enabled, Ordering::Relaxed);
+    GLASS_OPACITY.store((opacity.clamp(0.0, 1.0) * 1000.0).round() as u32, Ordering::Relaxed);
+}
+
+pub fn glass_enabled() -> bool {
+    GLASS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn glass_opacity() -> f32 {
+    GLASS_OPACITY.load(Ordering::Relaxed) as f32 / 1000.0
+}
+
+/// 底部导航条底色：毛玻璃开启时略带透明，关闭时纯色。
+pub fn nav_bg() -> Color32 {
+    let base = Color32::from_rgb(0x0B, 0x0D, 0x10);
+    if glass_enabled() {
+        let a = (150.0 + 80.0 * glass_opacity()).round().clamp(0.0, 255.0) as u8;
+        alpha(base, a)
+    } else {
+        base
+    }
 }
 
 /// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕。
+/// 毛玻璃开启时整块背景带透明度（透出 DWM 原生 Acrylic 模糊）；关闭时完全不透明。
 pub fn panel_background(p: &Painter, rect: Rect) {
     use egui::epaint::{Vertex, WHITE_UV};
-    p.rect_filled(rect, Rounding::ZERO, BG);
+    let a = if glass_enabled() {
+        (glass_opacity() * 255.0).round().clamp(0.0, 255.0) as u8
+    } else {
+        255
+    };
+    let top = alpha(BG_TOP, a);
+    let bottom = alpha(BG, a);
     let mut mesh = egui::Mesh::default();
     let i0 = mesh.vertices.len() as u32;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: BG_TOP });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: BG_TOP });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: BG });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: BG });
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: top });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: top });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: bottom });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: bottom });
     mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
     p.add(Shape::mesh(mesh));
     // 顶部 ROG 红色光晕（几层同心低透明度圆叠出柔和过渡，无模糊特效）
@@ -67,6 +119,13 @@ pub fn panel_background(p: &Painter, rect: Rect) {
     p.circle_filled(c, 210.0, alpha(ROG_RED, 7));
     p.circle_filled(c, 150.0, alpha(ROG_RED, 8));
     p.circle_filled(c, 90.0, alpha(ROG_RED, 10));
+    // 左侧玻璃边缘高光细线，让面板与背后的游戏画面分界更干净
+    if glass_enabled() {
+        p.line_segment(
+            [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
+            Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 130)),
+        );
+    }
 }
 
 /// 顶部细分隔线（ROG 控制中心卡片分隔）。

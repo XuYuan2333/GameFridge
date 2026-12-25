@@ -58,6 +58,9 @@ pub mod ids {
     pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
     pub const SET_HOTKEY_PANEL_PAD2: u64 = 46;
     pub const SET_ANIMATIONS: u64 = 47;
+    pub const SET_GLASS: u64 = 48;
+    pub const SET_GLASS_DEC: u64 = 0x0420;
+    pub const SET_GLASS_INC: u64 = 0x0421;
 
     // ---- 宏磁贴页 ----
     pub const MACRO_ADD: u64 = 50;
@@ -225,6 +228,8 @@ pub struct App {
     last_topmost: Instant,
     hwnd: isize,
     first_frame: bool,
+    /// 毛玻璃原生生效方式：0 关闭 / 1 Acrylic / 2 DWM 系统背景 / 3 不支持
+    glass_native: u8,
 
     // 界面动画
     pub page_slide: Option<(Instant, f32)>,
@@ -282,6 +287,7 @@ impl App {
 
         let settings = Settings::load();
         theme::set_animations(settings.animations);
+        theme::set_glass(settings.glass, 1.0 - settings.glass_transparency as f32 / 100.0);
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
@@ -342,6 +348,7 @@ impl App {
             last_topmost: Instant::now() - Duration::from_secs(5),
             hwnd,
             first_frame: true,
+            glass_native: 0,
             page_slide: None,
             macro_view_anim: None,
             last_macro_editing: false,
@@ -412,6 +419,39 @@ impl App {
             }
             Page::Settings => ids::SET_HOTKEY_PANEL_KEY,
         }
+    }
+
+    /// 应用 / 关闭原生毛玻璃；不支持时自动回到不透明背景（避免透明窗口无模糊看不清）。
+    fn apply_glass_native(&mut self, ctx: &Context, announce: bool) {
+        let want = self.settings.glass;
+        let mode = if self.hwnd != 0 {
+            unsafe { native::set_window_glass(self.hwnd as native::HWND, want) }
+        } else {
+            0
+        };
+        if want && mode == 3 {
+            self.settings.glass = false;
+            self.settings.save();
+            self.glass_native = 0;
+            theme::set_glass(false, 1.0);
+            if announce {
+                self.toast("当前系统不支持毛玻璃，已保持不透明背景", true);
+            }
+        } else {
+            self.glass_native = mode;
+            theme::set_glass(want, 1.0 - self.settings.glass_transparency as f32 / 100.0);
+            if announce {
+                if want {
+                    self.toast(
+                        format!("已开启毛玻璃（透明度 {}%）", self.settings.glass_transparency),
+                        false,
+                    );
+                } else {
+                    self.toast("已关闭毛玻璃（不透明背景）", false);
+                }
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn show_panel(&mut self, ctx: &Context) {
@@ -1346,6 +1386,23 @@ impl App {
                     false,
                 );
             }
+            ids::SET_GLASS => {
+                self.settings.glass = !self.settings.glass;
+                self.settings.save();
+                self.apply_glass_native(ctx, true);
+            }
+            ids::SET_GLASS_DEC | ids::SET_GLASS_INC => {
+                let delta: i16 = if id == ids::SET_GLASS_INC { 5 } else { -5 };
+                let next = (self.settings.glass_transparency as i16 + delta)
+                    .clamp(store::GLASS_TR_MIN as i16, store::GLASS_TR_MAX as i16)
+                    as u8;
+                if next != self.settings.glass_transparency {
+                    self.settings.glass_transparency = next;
+                    self.settings.save();
+                    theme::set_glass(self.settings.glass, 1.0 - next as f32 / 100.0);
+                    ctx.request_repaint();
+                }
+            }
             ids::SET_OPEN_DATA => {
                 let dir = store::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1485,7 +1542,7 @@ impl App {
 
     fn draw_bottom_nav(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0x0B, 0x0D, 0x10));
+        p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
         let items: [(u64, &str, &str, Page); 5] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
@@ -1508,9 +1565,8 @@ impl App {
             let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
             let bg_t = active_t.max(hover_t * 0.65);
             if bg_t > 0.01 {
-                let nav_bg = Color32::from_rgb(0x0B, 0x0D, 0x10);
                 let target_bg = if active { CARD2 } else { CARD };
-                p.rect_filled(r, Rounding::same(9.0), mix(nav_bg, target_bg, bg_t));
+                p.rect_filled(r, Rounding::same(9.0), mix(nav_bg(), target_bg, bg_t));
             }
             if active_t > 0.01 {
                 // 顶部 ROG 红指示条（随激活状态展开）
@@ -1815,6 +1871,11 @@ fn key_to_vk(key: Key) -> Option<u32> {
 }
 
 impl eframe::App for App {
+    /// 透明清屏：让 DWM 原生 Acrylic 模糊透过半透明面板背景显示（关闭毛玻璃时背景不透明，无影响）。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 首次帧：把无边框窗口设成工具窗口并停到屏幕外（不占任务栏 / 不抢焦点）
         if self.first_frame {
@@ -1825,6 +1886,7 @@ impl eframe::App for App {
                     native::configure_tool_window(self.hwnd as native::HWND);
                     native::hide_panel_window(self.hwnd as native::HWND, w, h);
                 }
+                self.apply_glass_native(ctx, false);
             }
         }
 
@@ -1888,7 +1950,7 @@ impl eframe::App for App {
         // 5) 绘制
         self.nav.begin_frame();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG))
+            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 self.draw(ui, ctx);
             });

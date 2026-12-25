@@ -4,7 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.4.0";
+pub const APP_VERSION: &str = "4.5.0";
+pub const GLASS_TR_MIN: u8 = 5;
+pub const GLASS_TR_MAX: u8 = 50;
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
@@ -76,6 +78,10 @@ pub struct Settings {
     pub panel_pad_alt_mask: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
+    /// 毛玻璃背景模糊开关（原生 DWM Acrylic，不增加内存占用）
+    pub glass: bool,
+    /// 毛玻璃透明度百分比（5..=50，越大越透明、越能透出背后游戏画面）
+    pub glass_transparency: u8,
 }
 
 impl Default for Settings {
@@ -98,6 +104,8 @@ impl Default for Settings {
             panel_pad_mask: PAD_LB | PAD_RB,
             panel_pad_alt_mask: PAD_BACK | PAD_START,
             animations: true,
+            glass: true,
+            glass_transparency: 35,
         }
     }
 }
@@ -113,6 +121,7 @@ impl Settings {
                 if s.limit_fps < MIN_FPS || s.limit_fps > MAX_FPS {
                     s.limit_fps = 60;
                 }
+                s.glass_transparency = s.glass_transparency.clamp(GLASS_TR_MIN, GLASS_TR_MAX);
                 s
             }
             Err(_) => Self::default(),
