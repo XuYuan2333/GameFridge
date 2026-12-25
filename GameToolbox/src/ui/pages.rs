@@ -191,11 +191,22 @@ impl App {
         let r3 = Rect::from_min_size(Pos2::new(body.left(), r1.bottom() + 10.0), egui::vec2(tw, th));
         let r4 = Rect::from_min_size(Pos2::new(r3.right() + 10.0, r1.bottom() + 10.0), egui::vec2(tw, th));
 
-        // 1) 游戏冰箱
-        let freeze_sub = if fridge_busy {
+        // 1) 游戏冰箱（点按 = 冻结/解冻；长按 3 秒 = 冻结完成后自动休眠）
+        let limiter_conflict = limiter_active && limiter_pid == target_pid && target_pid != 0;
+        let can_long_home = !fridge_busy && !is_frozen && target.is_some() && !limiter_conflict;
+        self.freeze_rect = Some((ids::HOME_FREEZE, r1, can_long_home));
+        let hold_p = self.freeze_hold_progress(ids::HOME_FREEZE);
+        let hold_pending = self.freeze_hold_pending_sleep(ids::HOME_FREEZE);
+        let freeze_sub = if hold_pending {
+            "正在冻结，即将休眠…".to_string()
+        } else if fridge_busy {
             fridge_busy_text.clone()
         } else if is_frozen {
             "已冻结 · 点按解冻".to_string()
+        } else if let Some(p) = hold_p {
+            format!("继续按住 {:.1}s 后休眠", ((1.0 - p) * 3.0).max(0.0))
+        } else if target.is_some() {
+            "点按冻结 · 长按 3s 休眠".to_string()
         } else {
             "冻结并释放内存".to_string()
         };
@@ -210,9 +221,19 @@ impl App {
             "游戏冰箱",
             Some(&freeze_sub),
             AMBER,
-            is_frozen || fridge_busy,
+            is_frozen || fridge_busy || hold_p.is_some() || hold_pending,
         ) {
             self.pending_actions.push(ids::HOME_FREEZE);
+        }
+        // 长按进度条（在磁贴底部强调条上方，不遮副标题）
+        if let Some(prog) = hold_p {
+            let track = Rect::from_min_size(
+                Pos2::new(r1.left() + 14.0, r1.bottom() - 8.0),
+                egui::vec2(r1.width() - 28.0, 3.0),
+            );
+            p.rect_filled(track, Rounding::same(1.5), alpha(BORDER, 190));
+            let fill = Rect::from_min_size(track.min, egui::vec2(track.width() * prog, 3.0));
+            p.rect_filled(fill, Rounding::same(1.5), AMBER);
         }
 
         // 2) 帧率锁定
@@ -312,7 +333,7 @@ impl App {
             TEXT2,
             cw - 24.0,
         );
-        let tip2 = "冰箱 / 锁帧 / 静音 / 磁贴 · 设置可改键、整窗透明度与动画";
+        let tip2 = "冰箱 / 锁帧 / 静音 / 磁贴 · 长按冰箱 3s 休眠 · 设置可改键与动画";
         text_elided(
             &p,
             Pos2::new(body.left() + 24.0, tip_y + 19.0),
@@ -371,6 +392,19 @@ impl App {
             let btn = Rect::from_min_size(Pos2::new(card.right() - 12.0 - 96.0, card.top() + 31.0), egui::vec2(96.0, 42.0));
             text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 36.0), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, cw - 70.0 - 110.0);
             text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.0), TEXT2, cw - 70.0 - 110.0);
+            let limiter_conflict = self.limiter.active
+                && target.as_ref().map(|t| t.pid == self.limiter.active_pid).unwrap_or(false);
+            let can_long_fridge = !fridge_busy && target.is_some() && !limiter_conflict;
+            self.freeze_rect = Some((ids::FRIDGE_TOGGLE, btn, can_long_fridge));
+            let hold_p = self.freeze_hold_progress(ids::FRIDGE_TOGGLE);
+            let hold_pending = self.freeze_hold_pending_sleep(ids::FRIDGE_TOGGLE);
+            let btn_label = if hold_pending {
+                "即将休眠"
+            } else if hold_p.is_some() {
+                "按住…"
+            } else {
+                "冻结"
+            };
             if button(
                 ui,
                 &p,
@@ -380,9 +414,19 @@ impl App {
                 !fridge_busy && target.is_some(),
                 BtnKind::Primary,
                 Some("snow"),
-                "冻结",
+                btn_label,
             ) {
                 self.pending_actions.push(ids::FRIDGE_TOGGLE);
+            }
+            if let Some(prog) = hold_p {
+                // 长按进度条贴在按钮下方（卡片底部留白内）
+                let track = Rect::from_min_size(
+                    Pos2::new(btn.left() + 4.0, btn.bottom() + 8.0),
+                    egui::vec2(btn.width() - 8.0, 3.0),
+                );
+                p.rect_filled(track, Rounding::same(1.5), alpha(BORDER, 200));
+                let fill = Rect::from_min_size(track.min, egui::vec2(track.width() * prog, 3.0));
+                p.rect_filled(fill, Rounding::same(1.5), AMBER);
             }
         }
 

@@ -466,6 +466,15 @@ pub fn spawn_engine(ctx: egui::Context, tx: mpsc::Sender<MacroFire>) {
         let mut prev_pad: u32 = 0;
         let mut prev_mouse = [false; 5];
         loop {
+            // 休眠倒计时遮罩显示期间：屏蔽所有宏触发，只更新按键基线（避免拿遮罩里的按键去触发旧组合键）。
+            if crate::sleep::is_active() {
+                prev_pad = crate::input::read_pad_raw().unwrap_or(0);
+                for (i, b) in MouseButton::ALL.iter().enumerate() {
+                    prev_mouse[i] = key_down(b.vk());
+                }
+                thread::sleep(Duration::from_millis(80));
+                continue;
+            }
             let macros = runtime().read().map(|g| g.clone()).unwrap_or_default();
             let has_pad = macros.iter().any(|m| matches!(m.trigger, Trigger::Gamepad { .. }));
             let has_mouse = macros.iter().any(|m| matches!(m.trigger, Trigger::Mouse { .. }));

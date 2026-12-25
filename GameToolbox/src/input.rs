@@ -1,7 +1,7 @@
 //! 输入线程：XInput 手柄轮询（带方向键长按连发 + 全局呼出组合键）+ 全局热键隐藏消息窗口。
 //! 两个线程都在后台跑，只在有事件时通过 channel 唤醒 UI 重绘 —— 界面空闲时不占 CPU。
 use crate::native;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -108,6 +108,27 @@ pub fn read_pad_raw() -> Option<u32> {
     read_pad().map(|p| raw_bits_from_pad(&p))
 }
 
+/// 后台手柄线程最近一次读到的原始按键位（含摇杆方向映射位之外的 XInput 真实按键 + LT/RT）。
+/// 供 UI 判断“长按 A 键”何时松开，避免在松开前重复触发普通点击。
+static PAD_RAW_NOW: AtomicU32 = AtomicU32::new(0);
+pub fn pad_raw_now() -> u32 {
+    PAD_RAW_NOW.load(Ordering::Relaxed)
+}
+
+/// 读取 4 个 XInput 槽位的原始按键位（没有接通的手柄为 0）。休眠遮罩用它判断“任意新手柄按键”取消休眠。
+pub fn read_all_pads_raw() -> [u32; 4] {
+    let mut out = [0u32; 4];
+    if let Some(f) = xinput_api() {
+        for i in 0..4u32 {
+            let mut st = XInputState::default();
+            if unsafe { f(i, &mut st) } == 0 {
+                out[i as usize] = raw_bits_from_pad(&st.gamepad);
+            }
+        }
+    }
+    out
+}
+
 fn pad_bits(pad: &XInputGamepad) -> u16 {
     let mut bits = pad.buttons;
     const STICK_DEAD: i16 = 20000;
@@ -141,6 +162,7 @@ pub fn spawn_pad_thread(
             let pad_opt = read_pad();
             let raw = pad_opt.as_ref().map(pad_bits).unwrap_or(0);
             let raw_bits = pad_opt.as_ref().map(raw_bits_from_pad).unwrap_or(0);
+            PAD_RAW_NOW.store(raw_bits, Ordering::Relaxed);
             let now = Instant::now();
 
             // ---- 呼出组合键（全局生效，不受面板焦点影响） ----

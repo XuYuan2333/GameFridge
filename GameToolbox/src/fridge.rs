@@ -334,24 +334,24 @@ impl FridgeService {
         limiter_active_pid: Option<u32>,
         frozen: Option<&FrozenRecord>,
         toasts: &mut Vec<(String, bool)>,
-    ) {
+    ) -> bool {
         if self.busy {
-            return;
+            return false;
         }
         if let Some(rec) = frozen.cloned() {
             self.start_thaw(rec);
-            return;
+            return false;
         }
         let Some(target) = target else {
             toasts.push((
                 "没有可冻结的进程：请先启动游戏，或在游戏冰箱页的列表中选定一个。".into(),
                 true,
             ));
-            return;
+            return false;
         };
         if limiter_active_pid == Some(target.pid) {
             toasts.push(("这个游戏正在锁帧，请先关闭锁帧再冻结。".into(), true));
-            return;
+            return false;
         }
         let pid = target.pid;
         let name = target.name.clone();
@@ -389,6 +389,7 @@ impl FridgeService {
         });
         // 让调用方之后立刻保存设置（在 poll 结果时由 App 处理）
         let _ = settings;
+        true
     }
 
     pub fn start_thaw(&mut self, rec: FrozenRecord) {

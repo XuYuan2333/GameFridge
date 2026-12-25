@@ -12,6 +12,7 @@ use crate::limiter::{rtss, FrameLimiter, LimitBackend};
 use crate::macros::{self, MacroAction, MacroFire, MacroStore, Trigger};
 use crate::monitor::Monitor;
 use crate::native;
+use crate::sleep::{self, SleepOutcome};
 use crate::store::{self, Settings};
 use eframe::CreationContext;
 use egui::{
@@ -201,6 +202,21 @@ enum InputAction {
     GotoPage(Page),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldSource {
+    Pointer,
+    PadA,
+    AcceptKey,
+}
+
+/// 长按冻结 3 秒（触发后进入“冻结完成 → 自动休眠倒计时”流程）。
+struct FreezeHold {
+    id: u64,
+    start: Instant,
+    fired: bool,
+    source: HoldSource,
+}
+
 pub struct App {
     pub settings: Settings,
     pub monitor: Monitor,
@@ -271,6 +287,15 @@ pub struct App {
 
     pub pending_actions: Vec<u64>,
     last_scan: Instant,
+
+    // 长按冻结 3s → 冻结完成后自动休眠
+    pub freeze_rect: Option<(u64, Rect, bool)>,
+    freeze_hold: Option<FreezeHold>,
+    suppress_freeze_click: bool,
+    sleep_after_freeze: bool,
+    sleep_active: bool,
+    sleep_tx: mpsc::Sender<SleepOutcome>,
+    sleep_rx: mpsc::Receiver<SleepOutcome>,
 }
 
 impl App {
@@ -321,6 +346,8 @@ impl App {
         let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
         macros::spawn_engine(ctx.clone(), macro_tx);
 
+        let (sleep_tx, sleep_rx) = mpsc::channel::<SleepOutcome>();
+
         Self {
             settings,
             monitor,
@@ -370,6 +397,13 @@ impl App {
             pad_rx,
             pending_actions: Vec::new(),
             last_scan: Instant::now(),
+            freeze_rect: None,
+            freeze_hold: None,
+            suppress_freeze_click: false,
+            sleep_after_freeze: false,
+            sleep_active: false,
+            sleep_tx,
+            sleep_rx,
         }
     }
 
@@ -418,7 +452,7 @@ impl App {
     }
 
     fn show_panel(&mut self, ctx: &Context) {
-        if self.hwnd == 0 {
+        if self.hwnd == 0 || self.sleep_active || self.sleep_after_freeze {
             return;
         }
         if self.visible && !self.closing {
@@ -512,8 +546,14 @@ impl App {
         self.closing = false;
         self.slide_t = 0.0;
         self.slide_from = 0.0;
+        self.freeze_rect = None;
+        self.freeze_hold = None;
+        self.suppress_freeze_click = false;
         if self.prev_fg != 0 {
-            native::restore_foreground(self.prev_fg);
+            // 休眠倒计时中前台交给全屏遮罩，不把焦点还给游戏
+            if !self.sleep_active {
+                native::restore_foreground(self.prev_fg);
+            }
             self.prev_fg = 0;
         }
         ctx.request_repaint();
@@ -760,6 +800,14 @@ impl App {
     // ------------------------------------------------------------ 动作
 
     fn action_freeze(&mut self, ctx: &Context) {
+        self.start_freeze(false, ctx);
+    }
+
+    /// 启动冻结；`sleep_after = true` 表示长按 3 秒触发，冻结成功后自动进入休眠倒计时。
+    fn start_freeze(&mut self, sleep_after: bool, ctx: &Context) {
+        if self.fridge.busy || self.sleep_active {
+            return;
+        }
         let target = self.monitor.target().cloned();
         let frozen = self.monitor.frozen.clone();
         let limiter_pid = if self.limiter.active {
@@ -768,17 +816,194 @@ impl App {
             None
         };
         let mut toasts: Vec<(String, bool)> = Vec::new();
-        self.fridge.toggle(
+        let started = self.fridge.toggle(
             &mut self.settings,
             target.as_ref(),
             limiter_pid,
             frozen.as_ref(),
             &mut toasts,
         );
+        self.sleep_after_freeze = sleep_after && started;
         for (t, e) in toasts {
             self.toast(t, e);
         }
         ctx.request_repaint();
+    }
+
+    /// 长按 3 秒到点：开始冻结并标记“冻结完成后自动休眠”。返回是否真的进入了待休眠流程。
+    fn begin_long_freeze_sleep(&mut self, ctx: &Context, id: u64) -> bool {
+        if self.sleep_active || self.sleep_after_freeze || self.fridge.busy {
+            return false;
+        }
+        let can = self
+            .freeze_rect
+            .as_ref()
+            .map(|(rid, _, ok)| *rid == id && *ok)
+            .unwrap_or(false);
+        if !can || self.monitor.frozen.is_some() || self.monitor.target().is_none() {
+            return false;
+        }
+        self.start_freeze(true, ctx);
+        self.sleep_after_freeze
+    }
+
+    /// 长按进度：0..=1（用于磁贴 / 按钮底部进度条）。
+    pub fn freeze_hold_progress(&self, id: u64) -> Option<f32> {
+        let h = self.freeze_hold.as_ref()?;
+        if h.id != id {
+            return None;
+        }
+        if h.fired {
+            // 冻结失败后（sleep_after_freeze 被清掉）不再显示满进度条
+            return if self.sleep_after_freeze { Some(1.0) } else { None };
+        }
+        Some((h.start.elapsed().as_secs_f32() / 3.0).clamp(0.0, 1.0))
+    }
+
+    /// 长按已满 3 秒且正在等待冻结结果 / 休眠倒计时。
+    pub fn freeze_hold_pending_sleep(&self, id: u64) -> bool {
+        self.sleep_after_freeze && matches!(id, ids::HOME_FREEZE | ids::FRIDGE_TOGGLE)
+    }
+
+    fn can_start_accept_hold(&self, id: u64) -> bool {
+        matches!(id, ids::HOME_FREEZE | ids::FRIDGE_TOGGLE)
+            && self.freeze_hold.is_none()
+            && !self.sleep_active
+            && !self.sleep_after_freeze
+            && !self.fridge.busy
+            && self
+                .freeze_rect
+                .as_ref()
+                .map(|(rid, _, ok)| *rid == id && *ok)
+                .unwrap_or(false)
+    }
+
+    /// 冻结完成 → 启动全屏 3 秒倒计时遮罩：挂起热键 / 手柄面板事件 / 宏，收起点工具面板。
+    fn start_sleep_countdown(&mut self, ctx: &Context) {
+        if self.sleep_active {
+            return;
+        }
+        self.sleep_active = true;
+        self.sleep_after_freeze = false;
+        self.freeze_hold = None;
+        self.freeze_rect = None;
+        self.suppress_freeze_click = false;
+        self.macro_modal = None;
+        self.macro_delay_modal = None;
+        self.macro_editing = None;
+        self.last_macro_editing = false;
+        self.recording = None;
+        self.pad_capture_seen = 0;
+        self.pad_capture_raw = 0;
+        if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+            cfg.suspended = true;
+        }
+        input::reload_hotkeys(&self.hotkey_hwnd);
+        if self.visible {
+            self.hide_panel(ctx);
+        }
+        sleep::start_countdown(ctx.clone(), self.sleep_tx.clone());
+        ctx.request_repaint();
+    }
+
+    /// 处理遮罩结果：取消 / 从睡眠唤醒 / 睡眠失败后恢复全局热键与宏。
+    fn poll_sleep(&mut self, ctx: &Context) {
+        while let Ok(out) = self.sleep_rx.try_recv() {
+            self.sleep_active = false;
+            if let Ok(mut cfg) = self.hotkey_cfg.lock() {
+                cfg.suspended = false;
+            }
+            input::reload_hotkeys(&self.hotkey_hwnd);
+            let (text, err) = match out {
+                SleepOutcome::Cancelled => ("已取消休眠，游戏保持冻结".to_string(), false),
+                SleepOutcome::Sleeping => ("已从休眠唤醒".to_string(), false),
+                SleepOutcome::SleepFailed => ("进入休眠失败：系统未允许睡眠".to_string(), true),
+            };
+            self.toast(text, err);
+            ctx.request_repaint();
+        }
+    }
+
+    /// 每帧轮询长按冻结：鼠标/触屏按住、手柄 A、键盘 Enter/Space 均支持（3 秒）。
+    fn poll_freeze_hold(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        if let Some(mut h) = self.freeze_hold.take() {
+            let still_valid = self
+                .freeze_rect
+                .as_ref()
+                .map(|(id, _, ok)| *id == h.id && *ok)
+                .unwrap_or(false)
+                && !self.sleep_active
+                && !self.closing;
+            let released = match h.source {
+                HoldSource::Pointer => ctx.input(|i| {
+                    let down = i.pointer.primary_down();
+                    let inside = self
+                        .freeze_rect
+                        .as_ref()
+                        .zip(i.pointer.interact_pos())
+                        .map(|((_, r, _), p)| r.expand(10.0).contains(p))
+                        .unwrap_or(false);
+                    !down || !inside
+                }),
+                HoldSource::PadA => input::pad_raw_now() & 0x1000 == 0,
+                HoldSource::AcceptKey => {
+                    ctx.input(|i| !(i.key_down(Key::Enter) || i.key_down(Key::Space)))
+                }
+            };
+
+            if !still_valid && !h.fired {
+                // 按住期间换了页面 / 控件不可用：静默取消
+            } else if released {
+                if h.source == HoldSource::Pointer && h.fired {
+                    // 吞掉松手时 egui 产生的普通 click，避免重复触发冻结/解冻
+                    self.suppress_freeze_click = true;
+                }
+                if !h.fired && still_valid && h.source != HoldSource::Pointer {
+                    // 手柄 A / 键盘 Enter/Space 短按：松开时按普通点击执行
+                    self.handle_action(h.id, ctx);
+                }
+            } else if !h.fired && now.duration_since(h.start) >= Duration::from_millis(3000) {
+                // 到达 3 秒：只触发一次；即使冻结条件正好失效也不再重复尝试，等松手即可
+                h.fired = true;
+                let hid = h.id;
+                self.freeze_hold = Some(h);
+                let _ = self.begin_long_freeze_sleep(ctx, hid);
+            } else if h.fired {
+                // 已触发长按：保留到松手以吞掉 click；若已进入休眠流程 / 面板切走则丢弃
+                if (self.sleep_after_freeze || still_valid) && !self.sleep_active {
+                    self.freeze_hold = Some(h);
+                }
+            } else {
+                self.freeze_hold = Some(h);
+            }
+        } else {
+            // 新的鼠标 / 触屏长按：必须按在可冻结控件的矩形内
+            if !self.sleep_active && !self.sleep_after_freeze && !self.fridge.busy {
+                if let Some((id, rect, ok)) = self.freeze_rect {
+                    if ok {
+                        let started = ctx.input(|i| {
+                            if i.pointer.primary_pressed() {
+                                i.pointer.press_origin().map(|p| rect.contains(p)).unwrap_or(false)
+                            } else {
+                                false
+                            }
+                        });
+                        if started {
+                            self.freeze_hold = Some(FreezeHold {
+                                id,
+                                start: now,
+                                fired: false,
+                                source: HoldSource::Pointer,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if self.freeze_hold.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
     }
 
     fn action_limit(&mut self, ctx: &Context) {
@@ -831,6 +1056,9 @@ impl App {
     }
 
     fn poll_async(&mut self, ctx: &Context) {
+        // ---- 休眠遮罩结果（取消 / 唤醒 / 失败） ----
+        self.poll_sleep(ctx);
+
         // ---- 冰箱结果 ----
         if let Some(res) = self.fridge.poll() {
             match res {
@@ -843,6 +1071,8 @@ impl App {
                     details,
                     error,
                 } => {
+                    let want_sleep = self.sleep_after_freeze;
+                    self.sleep_after_freeze = false;
                     if ok {
                         self.settings.last_target_name = name;
                         self.settings.last_target_path = path;
@@ -858,9 +1088,14 @@ impl App {
                         self.toast(format!("冻结失败：{}", error), true);
                     }
                     self.monitor.refresh(&self.settings, true);
+                    if ok && want_sleep {
+                        // 长按冻结 3 秒成功：进入 3 秒自动休眠倒计时
+                        self.start_sleep_countdown(ctx);
+                    }
                     ctx.request_repaint();
                 }
                 FridgeResult::Thawed { ok, title } => {
+                    self.sleep_after_freeze = false;
                     if ok {
                         self.toast(format!("已解冻「{}」", title), false);
                     } else {
@@ -884,7 +1119,10 @@ impl App {
         while let Ok(ev) = self.hk_rx.try_recv() {
             match ev {
                 HotkeyEvent::TogglePanel => {
-                    // 录制热键时忽略刚入队的呼出事件，避免面板被误收起
+                    // 休眠倒计时 / 冻结待休眠期间不响应呼出；录制热键时忽略刚入队的呼出事件
+                    if self.sleep_active || self.sleep_after_freeze {
+                        continue;
+                    }
                     if self.recording.is_none() {
                         if self.splash_mode {
                             self.splash_mode = false;
@@ -903,6 +1141,9 @@ impl App {
                     );
                 }
                 HotkeyEvent::Macro(id) => {
+                    if self.sleep_active || self.sleep_after_freeze {
+                        continue;
+                    }
                     // 宏磁贴键盘快捷键：后台线程执行动作，不阻塞界面
                     macros::run_by_id(&self.macro_store.macros, id);
                 }
@@ -921,6 +1162,9 @@ impl App {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Toggle => {
+                    if self.sleep_active || self.sleep_after_freeze {
+                        continue;
+                    }
                     if self.splash_mode {
                         self.splash_mode = false;
                         self.splash_window_ready = false;
@@ -958,7 +1202,7 @@ impl App {
         }
         let pad_recording = matches!(self.recording, Some(RecordTarget::PanelPad));
         for a in pads {
-            if !self.visible || self.closing || pad_recording {
+            if !self.visible || self.closing || pad_recording || self.sleep_active || self.sleep_after_freeze {
                 continue;
             }
             if self.recording.is_some() {
@@ -1001,7 +1245,23 @@ impl App {
                 }
             }
             InputAction::Accept => {
+                // 长按冻结进行中（或等待冻结完成 / 休眠倒计时）：忽略键盘自动重复 / 手柄重复的 Accept
+                if self.freeze_hold.is_some() || self.sleep_after_freeze || self.sleep_active {
+                    return;
+                }
                 if let Some(id) = self.nav.current() {
+                    // 可冻结控件：A / Enter / Space 按下先进入“长按候选”，松开不足 3 秒再按普通点击执行
+                    if self.can_start_accept_hold(id) {
+                        let pad_a = input::pad_raw_now() & 0x1000 != 0;
+                        self.freeze_hold = Some(FreezeHold {
+                            id,
+                            start: Instant::now(),
+                            fired: false,
+                            source: if pad_a { HoldSource::PadA } else { HoldSource::AcceptKey },
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
                     self.handle_action(id, ctx);
                 }
             }
@@ -1308,6 +1568,9 @@ impl App {
     // ------------------------------------------------------------ 动作分发
 
     pub fn handle_action(&mut self, id: u64, ctx: &Context) {
+        if self.sleep_active {
+            return;
+        }
         if self.handle_macro_action(id, ctx) {
             ctx.request_repaint();
             return;
@@ -1428,6 +1691,8 @@ impl App {
     // ------------------------------------------------------------ 绘制
 
     fn draw(&mut self, ui: &mut Ui, ctx: &Context) {
+        // 每帧由页面重新登记“可长按冻结控件”的矩形与可用性（供下一帧的长按检测使用）
+        self.freeze_rect = None;
         let full = ui.max_rect();
         let p = ui.painter().clone();
         theme::panel_background(&p, full);
@@ -1890,8 +2155,8 @@ impl eframe::App for App {
             self.poll_pad_recording(ctx);
         }
 
-        // 2) 键盘输入（面板可见且不在收起动画中）
-        if self.visible && !self.closing {
+        // 2) 键盘输入（面板可见且不在收起动画 / 休眠流程中）
+        if self.visible && !self.closing && !self.sleep_active && !self.sleep_after_freeze {
             self.process_keyboard(ctx);
         }
 
@@ -1920,14 +2185,18 @@ impl eframe::App for App {
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
-            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy;
-            ctx.request_repaint_after(Duration::from_millis(if fast { 250 } else { 900 }));
+            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze;
+            let hidden_delay = if self.sleep_after_freeze { 30 } else if fast { 250 } else { 900 };
+            ctx.request_repaint_after(Duration::from_millis(hidden_delay));
             return;
         }
         if self.closing {
             ctx.request_repaint_after(Duration::from_millis(15));
             return;
         }
+
+        // 4.5) 长按冻结 3 秒检测（鼠标 / 手柄 A / 键盘 Enter/Space）
+        self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
         let mk = if self.macro_modal.is_some() {
@@ -1955,8 +2224,16 @@ impl eframe::App for App {
 
         // 6) 鼠标点击触发的动作（绘制期间收集）
         let acts = std::mem::take(&mut self.pending_actions);
+        let swallow = self.suppress_freeze_click && self.freeze_hold.is_none();
         for id in acts {
+            // 长按冻结 3 秒后松手：吞掉 egui 产生的普通 click，避免又触发一次冻结/解冻
+            if swallow && matches!(id, ids::HOME_FREEZE | ids::FRIDGE_TOGGLE) {
+                continue;
+            }
             self.handle_action(id, ctx);
+        }
+        if self.freeze_hold.is_none() {
+            self.suppress_freeze_click = false;
         }
 
         // 7) 下一帧调度：动画 / 录制时 15ms 一帧；操作后短时加快；静置时降频到 450ms，降低占用
@@ -1978,6 +2255,7 @@ impl eframe::App for App {
         let hot = self.limiter.active
             || self.limiter.busy
             || self.fridge.busy
+            || self.sleep_after_freeze
             || self.recording.is_some()
             || self.macro_modal.is_some()
             || self.macro_delay_modal.is_some()
@@ -1986,8 +2264,10 @@ impl eframe::App for App {
                 .as_ref()
                 .map(|(_, _, at)| at.elapsed() < Duration::from_millis(4300))
                 .unwrap_or(false);
-        let delay = if self.recording.is_some() || animating {
+        let delay = if self.recording.is_some() || animating || self.freeze_hold.is_some() {
             15
+        } else if self.sleep_after_freeze {
+            30
         } else if hot {
             200
         } else {
