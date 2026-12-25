@@ -139,7 +139,7 @@ pub fn spawn_pad_thread(ctx: egui::Context, tx: mpsc::Sender<PadAction>) {
     });
 }
 
-// ============================================================ 全局热键
+// ============================================================ 全局热键 + 托盘图标
 
 #[derive(Clone, Copy, Debug)]
 pub struct HotkeyCfg {
@@ -159,10 +159,54 @@ pub enum HotkeyEvent {
     RegisterFailed { freeze: bool },
 }
 
+/// 托盘图标事件：左键切换右侧面板，右键菜单显示/退出。
+#[derive(Clone, Copy, Debug)]
+pub enum TrayEvent {
+    Toggle,
+    Exit,
+}
+
 struct HotkeyGlobals {
     ctx: egui::Context,
     tx: mpsc::Sender<HotkeyEvent>,
+    tray_tx: mpsc::Sender<TrayEvent>,
     cfg: SharedHotkeyCfg,
+}
+
+const WM_TRAY: u32 = 0x8002;
+const TRAY_ID: u32 = 1;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_CONTEXTMENU: u32 = 0x007B;
+
+unsafe fn send_tray(ev: TrayEvent) {
+    if let Some(g) = HOTKEY_GLOBALS.get() {
+        let _ = g.tray_tx.send(ev);
+        let _ = g.ctx.request_repaint();
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: native::HWND) {
+    let menu = native::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    native::AppendMenuW(menu, native::MF_STRING, 1, native::wide("显示 / 隐藏右侧工具箱").as_ptr());
+    native::AppendMenuW(menu, native::MF_STRING, 2, native::wide("退出掌机拓展工具箱").as_ptr());
+    let mut pt = native::POINT::default();
+    native::GetCursorPos(&mut pt);
+    native::SetForegroundWindow(hwnd);
+    native::TrackPopupMenu(
+        menu,
+        native::TPM_RIGHTBUTTON | native::TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    native::PostMessageW(hwnd, native::WM_NULL, 0, 0);
+    native::DestroyMenu(menu);
 }
 
 static HOTKEY_GLOBALS: OnceLock<HotkeyGlobals> = OnceLock::new();
@@ -225,6 +269,31 @@ unsafe extern "system" fn hotkey_wnd_proc(
             apply_hotkeys(hwnd);
             0
         }
+        WM_TRAY => {
+            let ev = (lp as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == native::NIN_SELECT {
+                send_tray(TrayEvent::Toggle);
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_tray_menu(hwnd);
+            }
+            0
+        }
+        native::WM_DESTROY => {
+            let mut nid = native::NOTIFYICONDATAW::default();
+            nid.hwnd = hwnd;
+            nid.u_id = TRAY_ID;
+            native::Shell_NotifyIconW(native::NIM_DELETE, &mut nid);
+            native::PostQuitMessage(0);
+            0
+        }
+        native::WM_COMMAND => {
+            match (wp & 0xFFFF) as u32 {
+                1 => send_tray(TrayEvent::Toggle),
+                2 => send_tray(TrayEvent::Exit),
+                _ => {}
+            }
+            0
+        }
         _ => native::DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -233,14 +302,15 @@ unsafe extern "system" fn hotkey_wnd_proc(
 pub fn spawn_hotkey_thread(
     ctx: egui::Context,
     tx: mpsc::Sender<HotkeyEvent>,
+    tray_tx: mpsc::Sender<TrayEvent>,
     cfg: SharedHotkeyCfg,
 ) -> Arc<AtomicIsize> {
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let slot = hwnd_slot.clone();
     thread::spawn(move || unsafe {
-        let _ = HOTKEY_GLOBALS.set(HotkeyGlobals { ctx, tx, cfg });
+        let _ = HOTKEY_GLOBALS.set(HotkeyGlobals { ctx, tx, tray_tx, cfg });
         let hinst = native::GetModuleHandleW(std::ptr::null());
-        let class_name = native::wide("GameToolboxHotkeyWnd");
+        let class_name = native::wide("GameToolboxTrayWnd");
         let wc = native::WNDCLASSEXW {
             cb_size: std::mem::size_of::<native::WNDCLASSEXW>() as u32,
             style: 0,
@@ -256,16 +326,17 @@ pub fn spawn_hotkey_thread(
             h_icon_sm: std::ptr::null_mut(),
         };
         let _ = native::RegisterClassExW(&wc);
+        // 隐藏的顶层窗口（不是 HWND_MESSAGE，托盘图标回调与右键菜单更可靠）
         let hwnd = native::CreateWindowExW(
-            0,
+            native::WS_EX_TOOLWINDOW as u32,
             class_name.as_ptr(),
-            native::wide("GameToolboxHotkeyWnd").as_ptr(),
+            native::wide("GameToolboxTrayWnd").as_ptr(),
             0,
             0,
             0,
             0,
             0,
-            -3isize as native::HWND, // HWND_MESSAGE
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
             std::ptr::null_mut(),
@@ -275,6 +346,38 @@ pub fn spawn_hotkey_thread(
         }
         slot.store(hwnd as isize, Ordering::SeqCst);
         apply_hotkeys(hwnd);
+
+        // ---- 托盘图标 ----
+        let icon = crate::appicon::icon_data();
+        let hicon = native::create_icon_from_rgba(&icon.rgba, icon.width, icon.height);
+        let mut nid = native::NOTIFYICONDATAW::default();
+        nid.hwnd = hwnd;
+        nid.u_id = TRAY_ID;
+        nid.u_flags = native::NIF_MESSAGE | native::NIF_ICON | native::NIF_TIP;
+        nid.u_callback_message = WM_TRAY;
+        nid.h_icon = hicon;
+        let tip: Vec<u16> = "掌机拓展工具箱 · 左键展开右侧面板".encode_utf16().collect();
+        for (i, c) in tip.into_iter().take(127).enumerate() {
+            nid.sz_tip[i] = c;
+        }
+        native::Shell_NotifyIconW(native::NIM_ADD, &mut nid);
+
+        // ---- 启动提示：系统托盘气泡「掌机拓展工具箱 已启动」 ----
+        nid.u_flags = native::NIF_INFO;
+        nid.h_icon = std::ptr::null_mut();
+        let title: Vec<u16> = "掌机拓展工具箱 已启动".encode_utf16().collect();
+        nid.sz_info_title = [0; 64];
+        for (i, c) in title.into_iter().take(63).enumerate() {
+            nid.sz_info_title[i] = c;
+        }
+        let info: Vec<u16> = "已驻留系统托盘 · 点击托盘图标展开右侧面板".encode_utf16().collect();
+        nid.sz_info = [0; 256];
+        for (i, c) in info.into_iter().take(255).enumerate() {
+            nid.sz_info[i] = c;
+        }
+        nid.dw_info_flags = native::NIIF_INFO;
+        native::Shell_NotifyIconW(native::NIM_MODIFY, &mut nid);
+
         let mut msg = native::MSG::default();
         while native::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             native::TranslateMessage(&msg);

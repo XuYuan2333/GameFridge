@@ -1,13 +1,13 @@
 # GameToolbox 游戏工具箱（由 GameFridge 重构）
 
-把 Windows 掌机上最常用的两个「游戏体验」工具合进一个单文件 exe：
+把 Windows 掌机（ROG Ally 等）最常用的游戏体验工具合进一个常驻托盘的单文件 exe；v4.1 起改为 **ROG Command Center 风格的右侧停靠面板**（约 30% 宽、100% 高、置顶），点托盘图标或联动呼出 ROG 控制中心时在屏幕右侧并排展开：
 
 - **游戏冰箱**（原有功能，逻辑来自 [HaloDeck](https://github.com/Lokilankaaa/HaloDeck)）：把游戏冻结进冰箱——挂起全部线程、静音、最小化并回收工作集内存；再点一下解冻，游戏从原地继续。
 - **帧率锁定**：把游戏帧率稳定锁定到目标值（10–240 FPS，常用预设 30 / 40 / 45 / 60 / 90 / 120），降低掌机功耗、发热与风扇噪音。内置免安装的 Present 钩子引擎（D3D11 / D3D9），也支持切换到 RTSS 后端（兼容 Vulkan / OpenGL）。
 
-**v4.0 起改用 Rust + egui 重写界面**：GPU 直接绘制、事件驱动刷新（后台手柄/热键线程主动唤醒）、去掉 WPF 的模糊阴影与高频 UI 线程重算，空闲时只有约 2 次/秒的心跳，操作滑动与页面切换更跟手。旧的 WPF v3.0 源码归档在 [`legacy/wpf-v3/`](legacy/wpf-v3/)。
+**v4.x 使用 Rust + egui**：GPU 直接绘制、事件驱动刷新（手柄 / 热键 / 托盘 / 控制中心侦测线程主动唤醒）；v4.1 面板隐藏时完全不绘制，只保留约 1 次/秒的心跳，后台常驻占用极低。旧的 WPF v3.0 源码归档在 [`legacy/wpf-v3/`](legacy/wpf-v3/)。
 
-界面仍是深色单 exe，按 7 寸掌机屏与手柄操作设计：**触屏 / 手柄 / 键盘都可操作**，几何焦点导航（方向键或左摇杆 + A 确认 / B 返回 / LB·RB 切页 / X 刷新 / Y 页面功能），小屏启动自动铺满工作区。
+新增 **按进程静音**（只静音当前游戏）。界面参照 ROG 控制中心：深蓝灰底、大号方形磁贴、ROG 红高亮；底部四页导航（控制台 / 冰箱 / 锁帧 / 设置），**触屏 / 手柄 / 键盘都可操作**（方向键或左摇杆 + A 确认 + B 返回 + LB·RB 切页 + X 刷新 + Y 页面功能）。启动时右下角播放「掌机拓展工具箱 已启动」提示动画后驻留托盘。
 
 > 冻结逻辑来自 HaloDeck（GPL-3.0），因此同样以 **GPL-3.0** 发布，见 [LICENSE](LICENSE)。
 
@@ -15,7 +15,7 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| [`GameToolbox/`](GameToolbox/) | **v4.0（当前版本）**：Rust + egui/eframe，多页面工具箱（总览 / 游戏冰箱 / 帧率锁定 / 设置），单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
+| [`GameToolbox/`](GameToolbox/) | **v4.1（当前版本）**：Rust + egui/eframe，掌机拓展工具箱（托盘驻留 + 右侧 30% 置顶面板 + 联动 ROG 控制中心），四页：控制台 / 游戏冰箱 / 帧率锁定 / 设置，单 exe，锁帧 DLL 内嵌。详见 [GameToolbox/README.md](GameToolbox/README.md) |
 | [`legacy/wpf-v3/`](legacy/wpf-v3/) | v3.0 归档：.NET Framework 4.8 + WPF 实现（保留备查） |
 | [`GameFridge-Net48/`](GameFridge-Net48/) | v1.2，.NET Framework 4.8 + WinForms 手绘界面（历史版本） |
 | [`GameFridge-GUI/`](GameFridge-GUI/) | v1.2，.NET 8 WinForms（历史版本） |
@@ -26,7 +26,7 @@
 需要 Rust 工具链（stable）与 `x86_64-pc-windows-gnu` 目标，以及 llvm-mingw（Linux 云主机交叉编译）；脚本会自动处理 libgcc shim。
 
 ```bash
-# 主程序（v4.0 GameToolbox，Rust + egui）
+# 主程序（v4.1 GameToolbox，Rust + egui）
 cd GameToolbox
 ./build-win.sh
 # 产物：target/x86_64-pc-windows-gnu/release/GameToolbox.exe（单 exe，已内嵌 gtlimiter_x64/x86.dll）
@@ -42,6 +42,7 @@ cd GameToolbox/native && ./build.sh
 - 冻结：挂起线程不会把数据写到虚拟内存，也不读写硬盘；内存吃紧时 Windows 可能把挂起进程的页面分页到页面文件，属系统正常行为。退出 / 关机 / 注销时自动解冻全部进程。
 - 锁帧内置引擎只支持 D3D11 / D3D9，Vulkan / OpenGL 游戏请切到 RTSS 引擎；检测到反作弊特征的游戏会被内置引擎拒绝注入。RTSS 后端需安装 RTSS 并先于游戏启动。
 - 数据目录：`%LOCALAPPDATA%\GameToolbox`（首次启动自动读取旧版 `%LOCALAPPDATA%\GameFridge` 的设置与冻结记录；JSON 字段与旧版兼容）。
+- 控制中心联动：Armoury Crate SE 的窗口名未公开，采用进程 / 标题 / 左侧覆盖层几何的启发式侦测，设置页有诊断行；真机若未自动弹出，把诊断行文本反馈即可调整规则。详细见 [GameToolbox/README.md](GameToolbox/README.md)。
 - 未签名的 exe，首次运行可能触发 SmartScreen，选择「仍要运行」即可。
 
 ## 致谢

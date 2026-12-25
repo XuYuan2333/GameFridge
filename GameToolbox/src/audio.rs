@@ -53,3 +53,22 @@ unsafe fn inner(pid: u32, muted: bool) -> Result<Option<bool>, ()> {
     }
     Ok(if found { Some(all_were_muted) } else { None })
 }
+
+/// 切换该进程所有音频会话的静音状态：全静音 → 全部取消静音；否则 → 全部静音。
+/// 返回 `Some(now_muted)`；`None` 表示该进程当前没有音频会话。
+pub fn toggle_muted(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let was_all = inner(pid, false).ok().flatten()?;
+        if was_all {
+            let _ = inner(pid, false);
+            Some(false)
+        } else {
+            let _ = inner(pid, true);
+            Some(true)
+        }
+    }
+}

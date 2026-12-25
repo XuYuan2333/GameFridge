@@ -4,10 +4,11 @@ version = 4
 
 [[package]]
 name = "GameToolbox"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows",

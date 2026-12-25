@@ -941,3 +941,350 @@ pub fn shell_execute_minimized(exe: &str, dir: &str) -> bool {
         (h as usize) > 32
     }
 }
+// ============================================================ 托盘图标 / 窗口样式（v4.1 掌机扩展模式）
+
+pub const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
+pub const HWND_TOPMOST: HWND = -1isize as HWND;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+pub const SWP_FRAMECHANGED: u32 = 0x0020;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+
+pub const NIM_ADD: u32 = 0;
+pub const NIM_MODIFY: u32 = 1;
+pub const NIM_DELETE: u32 = 2;
+pub const NIF_MESSAGE: u32 = 0x01;
+pub const NIF_ICON: u32 = 0x02;
+pub const NIF_TIP: u32 = 0x04;
+pub const NIF_SHOWTIP: u32 = 0x80;
+pub const MF_STRING: u32 = 0x0000;
+pub const TPM_RIGHTBUTTON: u32 = 0x0002;
+pub const TPM_BOTTOMALIGN: u32 = 0x0020;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_NULL: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[repr(C)]
+pub struct NOTIFYICONDATAW {
+    pub cb_size: u32,
+    pub hwnd: HWND,
+    pub u_id: u32,
+    pub u_flags: u32,
+    pub u_callback_message: u32,
+    pub h_icon: HANDLE,
+    pub sz_tip: [u16; 128],
+    pub dw_state: u32,
+    pub dw_state_mask: u32,
+    pub sz_info: [u16; 256],
+    pub u_version: u32,
+    pub sz_info_title: [u16; 64],
+    pub dw_info_flags: u32,
+    pub guid_item: GUID,
+    pub h_balloon_icon: HANDLE,
+}
+
+impl Default for NOTIFYICONDATAW {
+    fn default() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hwnd: std::ptr::null_mut(),
+            u_id: 0,
+            u_flags: 0,
+            u_callback_message: 0,
+            h_icon: std::ptr::null_mut(),
+            sz_tip: [0u16; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0u16; 256],
+            u_version: 0,
+            sz_info_title: [0u16; 64],
+            dw_info_flags: 0,
+            guid_item: GUID::default(),
+            h_balloon_icon: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NOTIFYICONDATAW) -> BOOL;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn CreateIconFromResourceEx(
+        presbits: *const u8,
+        dwressize: u32,
+        ficon: BOOL,
+        dwver: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> HANDLE;
+    pub fn LoadIconW(hinstance: HANDLE, name: *const u16) -> HANDLE;
+    pub fn CreatePopupMenu() -> HANDLE;
+    pub fn AppendMenuW(hmenu: HANDLE, uflags: u32, uidnewitem: usize, lpnewitem: *const u16) -> BOOL;
+    pub fn TrackPopupMenu(
+        hmenu: HANDLE,
+        uflags: u32,
+        x: i32,
+        y: i32,
+        nreserved: i32,
+        hwnd: HWND,
+        prc: *const c_void,
+    ) -> BOOL;
+    pub fn DestroyMenu(hmenu: HANDLE) -> BOOL;
+    pub fn GetCursorPos(lp: *mut POINT) -> BOOL;
+    pub fn GetWindowLongPtrW(h: HWND, index: i32) -> isize;
+    pub fn SetWindowLongPtrW(h: HWND, index: i32, new: isize) -> isize;
+    pub fn SetWindowPos(
+        h: HWND,
+        insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> BOOL;
+    pub fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
+    pub fn GetShellWindow() -> HWND;
+}
+
+/// 把 64×64 RGBA 像素打包成 RT_ICON 资源，CreateIconFromResourceEx 生成 HICON（供托盘图标使用）。
+pub fn create_icon_from_rgba(rgba: &[u8], w: u32, h: u32) -> HANDLE {
+    if rgba.len() < (w * h * 4) as usize {
+        return std::ptr::null_mut();
+    }
+    let w = w as usize;
+    let h = h as usize;
+    let xor_size = w * h * 4;
+    let mask_row = ((w + 31) / 32) * 4;
+    let and_size = mask_row * h;
+    let mut blob: Vec<u8> = Vec::with_capacity(40 + xor_size + and_size);
+    // BITMAPINFOHEADER
+    blob.extend_from_slice(&(40u32).to_le_bytes());
+    blob.extend_from_slice(&(w as i32).to_le_bytes());
+    blob.extend_from_slice(&((h * 2) as i32).to_le_bytes()); // XOR + AND
+    blob.extend_from_slice(&(1u16).to_le_bytes()); // planes
+    blob.extend_from_slice(&(32u16).to_le_bytes()); // bpp
+    blob.extend_from_slice(&(0u32).to_le_bytes()); // BI_RGB
+    blob.extend_from_slice(&((xor_size + and_size) as u32).to_le_bytes());
+    for _ in 0..4 {
+        blob.extend_from_slice(&0u32.to_le_bytes()); // 0,0,clrUsed,clrImportant
+    }
+    // XOR 像素：BGRA，自下而上
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+            // 透明像素置 0，避免边缘黑晕
+            if a == 0 {
+                blob.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                blob.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+    }
+    // AND 掩码全 0（透明度交给 alpha 通道）
+    blob.resize(blob.len() + and_size, 0);
+    unsafe {
+        let hicon = CreateIconFromResourceEx(
+            blob.as_ptr(),
+            blob.len() as u32,
+            1,
+            0x0003_0000,
+            w as i32,
+            h as i32,
+            0,
+        );
+        if !hicon.is_null() {
+            return hicon;
+        }
+        // 兜底：系统默认应用程序图标
+        LoadIconW(std::ptr::null_mut(), 32512usize as *const u16)
+    }
+}
+
+pub fn find_window_by_title(title: &str) -> HWND {
+    unsafe { FindWindowW(std::ptr::null(), wide(title).as_ptr()) }
+}
+
+/// 让窗口不进入 Alt+Tab：设置 WS_EX_TOOLWINDOW。
+pub fn configure_tool_window(h: HWND) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as i32;
+        let new_ex = ex | WS_EX_TOOLWINDOW;
+        if new_ex != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// 打开 / 关闭窗口的 WS_EX_NOACTIVATE（控制中心联动模式下不抢焦点）。
+pub fn set_no_activate(h: HWND, on: bool) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as i32;
+        let new_ex = if on { ex | WS_EX_NOACTIVATE } else { ex & !WS_EX_NOACTIVATE };
+        if new_ex != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// 当前前台窗口句柄（0 表示无）。
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// 把焦点还给之前的窗口（隐藏面板时）；失败则退回桌面 shell。
+pub fn restore_foreground(prev: isize) {
+    unsafe {
+        let cur = GetForegroundWindow();
+        let me = find_window_by_title("GameToolboxPanel");
+        if cur != me && cur != std::ptr::null_mut() {
+            // 前台已经不是我们，不用抢
+            return;
+        }
+        let mut target = prev as HWND;
+        if target.is_null() || target == me {
+            target = GetShellWindow();
+        }
+        if !target.is_null() {
+            SetForegroundWindow(target);
+        }
+    }
+}
+
+pub const SPI_GETWORKAREA: u32 = 0x0030;
+pub const HWND_NOTOPMOST: HWND = -2isize as HWND;
+pub const NIF_INFO: u32 = 0x0000_0004;
+pub const NIIF_INFO: u32 = 0x0000_0001;
+pub const NIIF_NOSOUND: u32 = 0x0000_0010;
+pub const NIN_SELECT: u32 = 0x0400;
+pub const WM_DESTROY: u32 = 0x0002;
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn SystemParametersInfoW(
+        action: u32,
+        param: u32,
+        pv_param: *mut c_void,
+        win_ini: u32,
+    ) -> BOOL;
+    pub fn GetSystemMetrics(index: i32) -> i32;
+}
+
+/// 主显示器工作区（物理像素，已排除任务栏）。
+pub fn work_area() -> RECT {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut r as *mut RECT as *mut c_void,
+            0,
+        );
+        if ok == 0 || r.right <= r.left || r.bottom <= r.top {
+            r = RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(0),
+                bottom: GetSystemMetrics(1),
+            };
+        }
+    }
+    r
+}
+
+/// 把面板窗口贴到指定物理像素位置并置顶显示；no_activate=true 时不抢前台焦点。
+pub fn show_panel_window(h: HWND, x: i32, y: i32, w: i32, hgt: i32, no_activate: bool) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let mut flags = SWP_SHOWWINDOW;
+        if no_activate {
+            flags |= SWP_NOACTIVATE;
+        }
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, hgt, flags);
+        if !no_activate {
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+/// 隐藏面板到屏幕外（取消置顶，避免挡到屏幕外之外的东西不需要关心，但保持不抢焦点）。
+pub fn hide_panel_window(h: HWND, keep_w: i32, keep_h: i32) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            HWND_NOTOPMOST,
+            -32000,
+            -32000,
+            keep_w,
+            keep_h,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 把窗口直接放到屏幕外（保留可见状态，保证后台心跳与锁帧监控不断）。
+pub fn park_window_offscreen(h: HWND, x: i32, y: i32) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 隐藏面板后恢复焦点到先前窗口（如游戏 / 控制中心）。
+pub fn give_back_focus(prev: isize) {
+    restore_foreground(prev);
+}

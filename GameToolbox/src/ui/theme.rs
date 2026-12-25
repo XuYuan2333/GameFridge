@@ -5,33 +5,36 @@ use egui::{
 };
 use std::sync::Arc;
 
-// ---------------- 配色（与 WPF 版一致的深色 + 蓝紫点缀） ----------------
-pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x13);
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x10, 0x17);
-pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x16);
-pub const CARD: Color32 = Color32::from_rgb(0x13, 0x18, 0x22);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x19, 0x22, 0x2F);
-pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x22, 0x31);
-pub const CARD3: Color32 = Color32::from_rgb(0x21, 0x2B, 0x3C);
-pub const BORDER: Color32 = Color32::from_rgb(0x23, 0x2D, 0x3E);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x2E, 0x3A, 0x4F);
-pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x93, 0xBE, 0xFF);
+// ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
+pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0E);
+pub const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x1A, 0x21);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x13);
+pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
+pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x21, 0x29);
+pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
+pub const CARD3: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
+pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2B, 0x35);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x36, 0x3D, 0x4B);
+pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xEE, 0xF3, 0xFA);
-pub const TEXT2: Color32 = Color32::from_rgb(0x9A, 0xA7, 0xBA);
-pub const TEXT3: Color32 = Color32::from_rgb(0x6C, 0x79, 0x8D);
+pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xF9);
+pub const TEXT2: Color32 = Color32::from_rgb(0xA3, 0xAA, 0xB6);
+pub const TEXT3: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
 
-pub const BLUE: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xFF);
-pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x1B, 0x2C, 0x4D);
-pub const BLUE_BG: Color32 = Color32::from_rgb(0x16, 0x23, 0x3B);
-pub const GREEN: Color32 = Color32::from_rgb(0x2D, 0xBE, 0x7E);
-pub const GREEN_BG: Color32 = Color32::from_rgb(0x12, 0x31, 0x2A);
-pub const PURPLE: Color32 = Color32::from_rgb(0x9B, 0x82, 0xFF);
-pub const PURPLE_BG: Color32 = Color32::from_rgb(0x1F, 0x1B, 0x3D);
-pub const AMBER: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x41);
-pub const AMBER_BG: Color32 = Color32::from_rgb(0x35, 0x29, 0x0F);
-pub const RED: Color32 = Color32::from_rgb(0xF2, 0x6A, 0x6A);
-pub const RED_BG: Color32 = Color32::from_rgb(0x3A, 0x1B, 0x1F);
+pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
+pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
+pub const BLUE_BG: Color32 = Color32::from_rgb(0x10, 0x2B, 0x3A);
+pub const GREEN: Color32 = Color32::from_rgb(0x35, 0xD0, 0x7F);
+pub const GREEN_BG: Color32 = Color32::from_rgb(0x0F, 0x33, 0x24);
+pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+pub const PURPLE_BG: Color32 = Color32::from_rgb(0x25, 0x1C, 0x45);
+pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
+pub const AMBER_BG: Color32 = Color32::from_rgb(0x38, 0x2A, 0x10);
+pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
+pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x13, 0x1A);
+pub const ROG_RED: Color32 = Color32::from_rgb(0xE6, 0x24, 0x3C);
+pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x10, 0x18);
 
 pub fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
@@ -44,6 +47,30 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
         (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
         (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
     )
+}
+
+/// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕。
+pub fn panel_background(p: &Painter, rect: Rect) {
+    use egui::epaint::{Vertex, WHITE_UV};
+    p.rect_filled(rect, Rounding::ZERO, BG);
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: BG_TOP });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: BG_TOP });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: BG });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: BG });
+    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    p.add(Shape::mesh(mesh));
+    // 顶部 ROG 红色光晕（几层同心低透明度圆叠出柔和过渡，无模糊特效）
+    let c = Pos2::new(rect.left() + 34.0, rect.top() + 2.0);
+    p.circle_filled(c, 210.0, alpha(ROG_RED, 7));
+    p.circle_filled(c, 150.0, alpha(ROG_RED, 8));
+    p.circle_filled(c, 90.0, alpha(ROG_RED, 10));
+}
+
+/// 顶部细分隔线（ROG 控制中心卡片分隔）。
+pub fn hairline(p: &Painter, x0: f32, x1: f32, y: f32) {
+    p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, alpha(BORDER, 200)));
 }
 
 // ---------------- 字体 ----------------
@@ -405,6 +432,26 @@ pub fn draw_icon(p: &Painter, name: &str, c: Pos2, s: f32, color: Color32, w: f3
                 color,
                 Stroke::NONE,
             ));
+        }
+        "rog" => {
+            // ROG 之眼风格徽标：斜切眼形轮廓 + 中心瞳孔
+            line(vec![pt(-0.92, -0.18), pt(0.02, -0.82), pt(0.92, -0.22), pt(0.28, 0.06)]);
+            line(vec![pt(0.92, -0.22), pt(0.22, 0.78), pt(-0.14, 0.12), pt(-0.92, -0.18)]);
+            p.circle_filled(pt(0.08, -0.2), 0.16 * u, color);
+        }
+        "exit" => {
+            line(vec![pt(-0.62, -0.62), pt(-0.62, 0.62)]);
+            line(vec![pt(0.62, -0.62), pt(0.62, 0.62)]);
+            line(vec![pt(-0.62, 0.0), pt(0.62, 0.0)]);
+            line(vec![pt(0.2, -0.42), pt(0.62, 0.0), pt(0.2, 0.42)]);
+        }
+        "tune" => {
+            line(vec![pt(-0.8, -0.45), pt(0.8, -0.45)]);
+            line(vec![pt(-0.8, 0.0), pt(0.8, 0.0)]);
+            line(vec![pt(-0.8, 0.45), pt(0.8, 0.45)]);
+            p.circle_filled(pt(-0.25, -0.45), 0.17 * u, color);
+            p.circle_filled(pt(0.3, 0.0), 0.17 * u, color);
+            p.circle_filled(pt(-0.05, 0.45), 0.17 * u, color);
         }
         "close" => {
             p.line_segment([pt(-0.42, -0.42), pt(0.42, 0.42)], st);

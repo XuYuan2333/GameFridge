@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.0.0";
+pub const APP_VERSION: &str = "4.1.0";
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
@@ -60,6 +60,8 @@ pub struct Settings {
     pub limit_enabled: bool,
     pub limit_exe_path: String,
     pub limit_process_name: String,
+    /// 联动 ROG Ally 控制中心：控制中心呼出时自动在右侧并排展开工具箱
+    pub cc_link: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             limit_enabled: false,
             limit_exe_path: String::new(),
             limit_process_name: String::new(),
+            cc_link: true,
         }
     }
 }

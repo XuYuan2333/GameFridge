@@ -1,42 +1,45 @@
-//! 应用壳层：窗口/状态管理、输入分发、标题栏、侧栏、状态栏、全局弹窗。
+//! 应用壳层：常驻托盘 + 右侧 30% 置顶停靠面板 + ROG 控制中心联动 + 输入分发 + ROG Command Center 风格壳层。
 pub mod pages;
 pub mod theme;
 pub mod widgets;
 
+use crate::audio;
+use crate::companion::{self, CompanionInfo};
 use crate::fridge::{FridgeResult, FridgeService};
-use crate::input::{
-    self, HotkeyCfg, HotkeyEvent, PadAction, SharedHotkeyCfg,
-};
+use crate::input::{self, HotkeyCfg, HotkeyEvent, PadAction, SharedHotkeyCfg, TrayEvent};
 use crate::limiter::{rtss, FrameLimiter, LimitBackend};
 use crate::monitor::Monitor;
-use crate::store::{self, Settings, APP_VERSION};
+use crate::native;
+use crate::store::{self, Settings};
 use eframe::CreationContext;
 use egui::{
     Align2, Color32, Context, Event, Id, Key, Modifiers, Order, Pos2, Rect, Rounding, Sense,
     Stroke, Ui, ViewportCommand,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::AtomicIsize;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
-use widgets::*;
 
 pub mod ids {
     pub const NAV_HOME: u64 = 1;
     pub const NAV_FRIDGE: u64 = 2;
     pub const NAV_LIMITER: u64 = 3;
     pub const NAV_SETTINGS: u64 = 4;
+    pub const PANEL_HIDE: u64 = 5;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
-    pub const HOME_REFRESH: u64 = 12;
-    pub const HOME_GOTO_FRIDGE: u64 = 13;
-    pub const HOME_GOTO_LIMITER: u64 = 14;
+    pub const HOME_FPS: u64 = 12;
+    pub const HOME_MUTE: u64 = 13;
+    pub const HOME_REFRESH: u64 = 14;
+    pub const HOME_GOTO_SETTINGS: u64 = 15;
 
     pub const FRIDGE_TOGGLE: u64 = 20;
     pub const FRIDGE_REFRESH: u64 = 21;
-    pub const FRIDGE_SEARCH: u64 = 22;
-    pub const FRIDGE_THAW: u64 = 23;
+    pub const FRIDGE_THAW: u64 = 22;
+    pub const FRIDGE_AUTO: u64 = 23;
 
     pub const LIMIT_TOGGLE: u64 = 30;
     pub const LIMIT_MINUS: u64 = 31;
@@ -48,10 +51,8 @@ pub mod ids {
     pub const SET_HOTKEY_FREEZE: u64 = 40;
     pub const SET_HOTKEY_LIMIT: u64 = 41;
     pub const SET_OPEN_DATA: u64 = 42;
-
-    pub const TITLE_MIN: u64 = 0x9001;
-    pub const TITLE_MAX: u64 = 0x9002;
-    pub const TITLE_CLOSE: u64 = 0x9003;
+    pub const SET_CC_LINK: u64 = 43;
+    pub const SET_EXIT: u64 = 44;
 
     pub fn row_id(pid: u32) -> u64 {
         0x1000_0000 + pid as u64
@@ -127,14 +128,23 @@ pub struct App {
     pub page: Page,
 
     pub status: Option<(String, bool, Instant)>,
-    pub fullscreen: bool,
     pub rtss_installed: bool,
 
-    // 冰箱页状态
-    pub filter: String,
-    pub search_has_focus: bool,
-    pub search_focus_req: bool,
-    pub search_unfocus_req: bool,
+    // 面板状态
+    pub visible: bool,
+    pub pinned: bool,
+    pub cc_forced: bool,
+    cc_suppressed: bool,
+    pub companion: CompanionInfo,
+    hwnd: isize,
+    first_frame: bool,
+    just_shown: bool,
+
+    // 快捷静音（按进程 WASAPI 会话）
+    pub muted_pid: u32,
+    pub muted_on: bool,
+
+    // 冰箱列表滚动
     pub scroll_fridge: f32,
 
     // 热键录制
@@ -142,18 +152,26 @@ pub struct App {
     hotkey_cfg: SharedHotkeyCfg,
     hotkey_hwnd: Arc<AtomicIsize>,
     hk_rx: mpsc::Receiver<HotkeyEvent>,
-
+    tray_rx: mpsc::Receiver<TrayEvent>,
+    cc_rx: mpsc::Receiver<CompanionInfo>,
     pad_rx: mpsc::Receiver<PadAction>,
 
     pub pending_actions: Vec<u64>,
     last_scan: Instant,
-    scale_init: bool,
 }
 
 impl App {
     pub fn new(cc: &CreationContext) -> Self {
         let ctx = cc.egui_ctx.clone();
         theme::setup(&ctx);
+
+        let hwnd = match cc.window_handle() {
+            Ok(h) => match h.as_raw() {
+                RawWindowHandle::Win32(w) => w.hwnd.get(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
 
         let settings = Settings::load();
         let mut monitor = Monitor::new();
@@ -164,6 +182,7 @@ impl App {
         input::spawn_pad_thread(ctx.clone(), pad_tx);
 
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
+        let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
         let hotkey_cfg: SharedHotkeyCfg = Arc::new(Mutex::new(HotkeyCfg {
             freeze_mods: settings.freeze_mods,
             freeze_key: settings.freeze_key,
@@ -171,7 +190,13 @@ impl App {
             limit_key: settings.limit_key,
             suspended: false,
         }));
-        let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx, hotkey_cfg.clone());
+        let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx, tray_tx, hotkey_cfg.clone());
+
+        let (cc_tx, cc_rx) = mpsc::channel::<CompanionInfo>();
+        companion::spawn_watcher(ctx.clone(), cc_tx);
+
+        // 启动提示动画：右下角「掌机拓展工具箱 已启动」淡入淡出卡片
+        crate::splash::spawn();
 
         Self {
             settings,
@@ -181,22 +206,104 @@ impl App {
             nav: Nav::new(),
             page: Page::Home,
             status: None,
-            fullscreen: false,
             rtss_installed: rtss::installed(),
-            filter: String::new(),
-            search_has_focus: false,
-            search_focus_req: false,
-            search_unfocus_req: false,
+            visible: false,
+            pinned: false,
+            cc_forced: false,
+            cc_suppressed: false,
+            companion: CompanionInfo::default(),
+            hwnd,
+            first_frame: true,
+            just_shown: false,
+            muted_pid: 0,
+            muted_on: false,
             scroll_fridge: 0.0,
             recording: None,
             hotkey_cfg,
             hotkey_hwnd,
             hk_rx,
+            tray_rx,
+            cc_rx,
             pad_rx,
             pending_actions: Vec::new(),
             last_scan: Instant::now(),
-            scale_init: false,
         }
+    }
+
+    // ------------------------------------------------------------ 面板显示 / 隐藏
+
+    fn panel_geometry() -> (i32, i32, i32, i32) {
+        let wa = native::work_area();
+        let wa_w = (wa.right - wa.left).max(1);
+        let wa_h = (wa.bottom - wa.top).max(1);
+        // 右侧 30% 宽、100% 高；小屏保底 440px，最大 720px，避免窄到放不下磁贴
+        let mut w = (wa_w as f32 * 0.30).round() as i32;
+        w = w.max(440).min((wa_w as f32 * 0.45).round() as i32).min(720);
+        let x = wa.right - w;
+        (x, wa.top, w, wa_h)
+    }
+
+    fn default_focus(&self, page: Page) -> u64 {
+        match page {
+            Page::Home => ids::HOME_FREEZE,
+            Page::Fridge => {
+                if self.monitor.frozen.is_some() {
+                    ids::FRIDGE_THAW
+                } else {
+                    ids::FRIDGE_TOGGLE
+                }
+            }
+            Page::Limiter => ids::LIMIT_TOGGLE,
+            Page::Settings => ids::SET_CC_LINK,
+        }
+    }
+
+    fn show_panel(&mut self, ctx: &Context, from_cc: bool) {
+        if self.hwnd == 0 {
+            return;
+        }
+        if self.visible && from_cc {
+            return;
+        }
+        let (x, y, w, h) = Self::panel_geometry();
+        unsafe {
+            native::configure_tool_window(self.hwnd as native::HWND);
+            // 联动模式 SWP_NOACTIVATE：弹出时不抢焦点（控制中心 / 游戏保持前台），用户点一下面板仍可正常激活键盘；
+            // 托盘模式：直接激活窗口以支持键盘导航与热键录制
+            native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, from_cc);
+        }
+        self.visible = true;
+        self.just_shown = true;
+        if from_cc {
+            self.cc_forced = !self.pinned;
+            self.cc_suppressed = false;
+        } else {
+            self.pinned = true;
+            self.cc_forced = false;
+        }
+        self.nav.reset_base();
+        let f = self.default_focus(self.page);
+        self.nav.focus(f);
+        ctx.request_repaint();
+    }
+
+    fn hide_panel(&mut self, ctx: &Context) {
+        if self.hwnd != 0 {
+            let (_, _, w, h) = Self::panel_geometry();
+            unsafe {
+                native::hide_panel_window(self.hwnd as native::HWND, w, h);
+            }
+        }
+        let cc_active = self.companion.present;
+        self.visible = false;
+        self.pinned = false;
+        self.cc_forced = false;
+        self.recording = None;
+        if cc_active {
+            // 用户手动关掉面板：本控制中心会话内不再自动弹出，等控制中心关闭后复位
+            self.cc_suppressed = true;
+        }
+        ctx.request_repaint();
     }
 
     // ------------------------------------------------------------ 状态小工具
@@ -205,28 +312,18 @@ impl App {
         self.status = Some((text.into(), error, Instant::now()));
     }
 
-    fn current_status(&self) -> (String, bool) {
-        if let Some((t, err, at)) = &self.status {
-            if at.elapsed() < Duration::from_millis(5000) {
-                return (t.clone(), *err);
-            }
-        }
-        (
-            "方向键移动 · A 确认 · B 返回 · X 刷新 · LB/RB 切换页面".into(),
-            false,
-        )
-    }
-
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            self.scroll_fridge = 0.0;
             self.nav.reset_base();
+            let f = self.default_focus(page);
+            self.nav.focus(f);
         }
     }
 
     pub fn do_refresh(&mut self) {
-        let changed = self.monitor.refresh(&self.settings, true);
-        let _ = changed;
+        self.monitor.refresh(&self.settings, true);
         self.rtss_installed = rtss::installed();
         self.toast("已刷新窗口列表", false);
     }
@@ -265,7 +362,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ 异步结果轮询
+    // ------------------------------------------------------------ 动作
 
     fn action_freeze(&mut self, ctx: &Context) {
         let target = self.monitor.target().cloned();
@@ -295,6 +392,38 @@ impl App {
         self.limiter
             .toggle_for(target.as_ref(), frozen.as_ref(), &mut self.settings);
         self.drain_limiter_toasts();
+        ctx.request_repaint();
+    }
+
+    fn action_mute(&mut self, ctx: &Context) {
+        let frozen = self.monitor.frozen.clone();
+        if let Some(f) = &frozen {
+            self.toast(format!("「{}」在冰箱中，先解冻再静音", f.title()), true);
+            ctx.request_repaint();
+            return;
+        }
+        let Some(t) = self.monitor.target().cloned() else {
+            self.toast("没有可静音的游戏目标", true);
+            ctx.request_repaint();
+            return;
+        };
+        match audio::toggle_muted(t.pid) {
+            Some(now) => {
+                self.muted_pid = t.pid;
+                self.muted_on = now;
+                self.toast(
+                    if now {
+                        format!("已静音「{}」（仅此游戏）", t.display_title())
+                    } else {
+                        format!("已恢复「{}」声音", t.display_title())
+                    },
+                    false,
+                );
+            }
+            None => {
+                self.toast(format!("「{}」当前没有播放中的声音", t.display_title()), true);
+            }
+        }
         ctx.request_repaint();
     }
 
@@ -368,12 +497,52 @@ impl App {
                 HotkeyEvent::RegisterFailed { freeze } => {
                     self.toast(
                         format!(
-                            "{}热键被其它程序占用，请在设置页重新录制一个组合键",
+                            "{}热键被其它程序占用，请在设置页重新录制",
                             if freeze { "冻结" } else { "锁帧" }
                         ),
                         true,
                     );
                 }
+            }
+        }
+
+        // ---- 托盘 ----
+        while let Ok(ev) = self.tray_rx.try_recv() {
+            match ev {
+                TrayEvent::Toggle => {
+                    if self.visible {
+                        self.hide_panel(ctx);
+                    } else {
+                        self.show_panel(ctx, false);
+                    }
+                }
+                TrayEvent::Exit => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
+        // ---- 控制中心联动 ----
+        let mut cc_latest: Option<CompanionInfo> = None;
+        while let Ok(info) = self.cc_rx.try_recv() {
+            cc_latest = Some(info);
+        }
+        if let Some(info) = cc_latest {
+            let was_present = self.companion.present;
+            self.companion = info;
+            let now = self.companion.present;
+            if !now {
+                self.cc_suppressed = false;
+            }
+            if now && !was_present {
+                if self.settings.cc_link && !self.cc_suppressed && !self.visible {
+                    self.show_panel(ctx, true);
+                }
+            } else if !now && was_present {
+                if self.cc_forced && self.visible && !self.pinned {
+                    self.hide_panel(ctx);
+                }
+                self.cc_forced = false;
             }
         }
 
@@ -408,11 +577,6 @@ impl App {
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
         match ia {
             InputAction::Dir(d) => {
-                // 搜索框聚焦时按方向键：先退出输入状态，再照常移动焦点
-                if self.search_has_focus {
-                    self.search_unfocus_req = true;
-                    self.search_has_focus = false;
-                }
                 if self.nav.navigate(d) {
                     ctx.request_repaint();
                 }
@@ -437,19 +601,13 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
-        if self.search_has_focus {
-            if !self.filter.is_empty() {
-                self.filter.clear();
-            } else {
-                self.search_unfocus_req = true;
-            }
-            ctx.request_repaint();
-            return;
-        }
         if self.page != Page::Home {
             self.goto(Page::Home);
-            ctx.request_repaint();
+        } else if self.visible {
+            // 总览页按 B / Esc：收起面板回到托盘
+            self.hide_panel(ctx);
         }
+        ctx.request_repaint();
     }
 
     fn process_keyboard(&mut self, ctx: &Context) {
@@ -506,19 +664,6 @@ impl App {
             if k(Key::ArrowRight) {
                 actions.push(InputAction::Dir(NavDir::Right));
             }
-            if self.search_has_focus {
-                if k(Key::Escape) {
-                    actions.push(InputAction::Back);
-                }
-                // 上下键离开搜索框回到列表导航（左右键仍交给文本框移动光标）
-                if k(Key::ArrowDown) {
-                    actions.push(InputAction::Dir(NavDir::Down));
-                }
-                if k(Key::ArrowUp) {
-                    actions.push(InputAction::Dir(NavDir::Up));
-                }
-                return;
-            }
             if k(Key::Enter) || k(Key::Space) {
                 actions.push(InputAction::Accept);
             }
@@ -561,7 +706,14 @@ impl App {
             cfg.suspended = true;
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
-        self.toast("正在录制热键：按下新组合键，Esc 取消", false);
+        // 录制需要键盘焦点：退出 NOACTIVATE 并激活面板窗口
+        if self.hwnd != 0 {
+            unsafe {
+                native::set_no_activate(self.hwnd as native::HWND, false);
+                let _ = native::SetForegroundWindow(self.hwnd as native::HWND);
+            }
+        }
+        self.toast("按下新的组合键（需含 Ctrl / Alt / Shift），Esc 取消", false);
         ctx.request_repaint();
     }
 
@@ -614,29 +766,29 @@ impl App {
 
     pub fn handle_action(&mut self, id: u64, ctx: &Context) {
         match id {
+            ids::PANEL_HIDE => self.hide_panel(ctx),
             ids::NAV_HOME => self.goto(Page::Home),
             ids::NAV_FRIDGE => self.goto(Page::Fridge),
             ids::NAV_LIMITER => self.goto(Page::Limiter),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
 
-            ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => {
-                self.action_freeze(ctx);
-            }
-            ids::HOME_LIMIT | ids::LIMIT_TOGGLE => {
-                self.action_limit(ctx);
-            }
+            ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
+            ids::HOME_LIMIT | ids::LIMIT_TOGGLE => self.action_limit(ctx),
+            ids::HOME_MUTE => self.action_mute(ctx),
+            ids::HOME_FPS => self.goto(Page::Limiter),
             ids::HOME_REFRESH | ids::FRIDGE_REFRESH => self.do_refresh(),
-            ids::HOME_GOTO_FRIDGE => self.goto(Page::Fridge),
-            ids::HOME_GOTO_LIMITER => self.goto(Page::Limiter),
+            ids::HOME_GOTO_SETTINGS => self.goto(Page::Settings),
 
-            ids::FRIDGE_SEARCH => {
-                self.search_focus_req = true;
-            }
             ids::FRIDGE_THAW => {
                 if let Some(rec) = self.monitor.frozen.clone() {
                     self.fridge.start_thaw(rec);
                 }
             }
+            ids::FRIDGE_AUTO => {
+                self.monitor.clear_manual(&self.settings);
+                self.toast("已恢复自动识别目标", false);
+            }
+
             ids::LIMIT_MINUS => {
                 let fps = self.limiter.target_fps - 5;
                 self.limiter.set_target_fps(fps, &mut self.settings);
@@ -665,6 +817,7 @@ impl App {
                     false,
                 );
             }
+
             ids::SET_HOTKEY_FREEZE => self.start_recording(RecordTarget::Freeze, ctx),
             ids::SET_HOTKEY_LIMIT => self.start_recording(RecordTarget::Limit, ctx),
             ids::SET_OPEN_DATA => {
@@ -673,6 +826,27 @@ impl App {
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 self.toast(format!("已打开数据目录：{}", dir.display()), false);
             }
+            ids::SET_CC_LINK => {
+                self.settings.cc_link = !self.settings.cc_link;
+                self.settings.save();
+                if !self.settings.cc_link && self.cc_forced {
+                    // 关闭联动时保留当前面板，转为手动展开
+                    self.cc_forced = false;
+                    self.pinned = true;
+                }
+                self.toast(
+                    if self.settings.cc_link {
+                        "已开启：呼出 ROG 控制中心时右侧自动展开工具箱"
+                    } else {
+                        "已关闭控制中心联动（仍可点托盘图标展开）"
+                    },
+                    false,
+                );
+            }
+            ids::SET_EXIT => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+
             _ if ids::is_row(id) => {
                 let pid = ids::row_pid(id);
                 let title = self
@@ -694,320 +868,230 @@ impl App {
         ctx.request_repaint();
     }
 
-    // ------------------------------------------------------------ 主循环
-
-    fn apply_scale_fit(&mut self, ctx: &Context) {
-        if self.scale_init {
-            return;
-        }
-        // 等窗口连上显示器后再取逻辑分辨率（monitor_size 为逻辑点）
-        let Some(mon) = ctx.input(|i| i.viewport().monitor_size) else {
-            return;
-        };
-        self.scale_init = true;
-        if mon.y <= 780.0 && mon.x <= 1400.0 {
-            // 7 寸掌机 1080p@150%（1280×720 逻辑分辨率）等小屏：直接最大化铺满工作区
-            if !self.fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            }
-        } else if mon.x < 1100.0 {
-            // 极窄屏：整体缩放 UI，保证内容不裁切
-            let pp = ctx.pixels_per_point();
-            let fit = (mon.x / 1100.0).max(0.75);
-            ctx.set_pixels_per_point((pp * fit * 100.0).round() / 100.0);
-        }
-    }
+    // ------------------------------------------------------------ 绘制
 
     fn draw(&mut self, ui: &mut Ui, ctx: &Context) {
         let full = ui.max_rect();
         let p = ui.painter().clone();
-        p.rect_filled(full, Rounding::ZERO, BG);
+        theme::panel_background(&p, full);
 
-        let title_h = 40.0;
-        let status_h = 32.0;
-        let sidebar_w = 184.0;
-
-        let title_rect = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + title_h));
-        let status_rect =
-            Rect::from_min_max(Pos2::new(full.min.x, full.max.y - status_h), full.max);
-        let sidebar_rect = Rect::from_min_max(
-            Pos2::new(full.min.x, title_rect.bottom()),
-            Pos2::new(full.min.x + sidebar_w, status_rect.top()),
-        );
+        let header_h = 50.0;
+        let nav_h = 58.0;
+        let header = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + header_h));
+        let nav_rect = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - nav_h), full.max);
         let content = Rect::from_min_max(
-            Pos2::new(sidebar_rect.right() + 18.0, title_rect.bottom() + 14.0),
-            Pos2::new(full.max.x - 18.0, status_rect.top() - 12.0),
+            Pos2::new(full.left() + 14.0, header.bottom() + 10.0),
+            Pos2::new(full.right() - 14.0, nav_rect.top() - 8.0),
         );
 
-        self.draw_title_bar(ui, ctx, title_rect);
-        self.draw_sidebar(ui, sidebar_rect);
+        self.draw_header(ui, ctx, header);
         match self.page {
             Page::Home => self.page_home(ui, content),
             Page::Fridge => self.page_fridge(ui, content),
             Page::Limiter => self.page_limiter(ui, content),
             Page::Settings => self.page_settings(ui, content),
         }
-        self.draw_status_bar(ui, status_rect);
+        self.draw_bottom_nav(ui, ctx, nav_rect);
+        self.draw_toast(&p, nav_rect, content);
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
         }
     }
 
-    fn draw_title_bar(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
+    fn draw_header(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        p.rect_filled(rect, Rounding::ZERO, TITLEBAR_BG);
-        p.line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0_f32, BORDER),
-        );
-
-        // 窗口按钮（鼠标专用，不进入手柄焦点）
-        let bw = 44.0;
-        let close_rect = Rect::from_min_size(Pos2::new(rect.right() - bw, rect.top()), egui::vec2(bw, rect.height()));
-        let max_rect = close_rect.translate(egui::vec2(-bw, 0.0));
-        let min_rect = max_rect.translate(egui::vec2(-bw, 0.0));
-
-        let drag_rect = Rect::from_min_max(rect.min, Pos2::new(min_rect.left(), rect.bottom()));
-        let drag = ui.interact(drag_rect, Id::new("titlebar.drag"), Sense::click_and_drag());
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        if drag.double_clicked() {
-            self.toggle_fullscreen(ctx);
-        }
-
-        // Logo + 标题
-        draw_icon(&p, "gamepad", Pos2::new(rect.left() + 24.0, rect.center().y), 9.0, BLUE, 1.8);
+        // 左侧 ROG 红竖条 + 标题
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 15.0), egui::vec2(4.0, 21.0));
+        p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
         p.text(
-            Pos2::new(rect.left() + 42.0, rect.center().y + 0.5),
+            Pos2::new(rect.left() + 26.0, rect.top() + 21.0),
             Align2::LEFT_CENTER,
-            "GAME TOOLBOX",
-            bold(13.0),
+            "掌机拓展工具箱",
+            bold(16.0),
             TEXT,
         );
         p.text(
-            Pos2::new(rect.left() + 172.0, rect.center().y + 0.5),
+            Pos2::new(rect.left() + 26.0, rect.top() + 38.0),
             Align2::LEFT_CENTER,
-            "掌机游戏工具箱 · 冰箱 + 锁帧",
-            prop(11.5),
+            "GAME TOOLBOX · HANDHELD EXTENSION",
+            prop(7.8),
             TEXT3,
         );
 
-        let mut close_hover = false;
-        for (i, (r, icon, danger)) in [
-            (min_rect, "min", false),
-            (max_rect, if self.fullscreen { "restore" } else { "max" }, false),
-            (close_rect, "close", true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = [ids::TITLE_MIN, ids::TITLE_MAX, ids::TITLE_CLOSE][i];
-            let resp = ui.interact(r, Id::new(id), Sense::click());
-            let hover = resp.hovered();
-            if hover {
-                let bg = if danger {
-                    Color32::from_rgb(0xC4, 0x3B, 0x3B)
-                } else {
-                    CARD2
-                };
-                p.rect_filled(r.shrink(2.0), Rounding::same(8.0), bg);
-            }
-            let fg = if hover { Color32::WHITE } else { TEXT2 };
-            draw_icon(&p, icon, r.center(), 8.5, fg, 1.6);
-            if resp.clicked() {
-                match id {
-                    ids::TITLE_MIN => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                    ids::TITLE_MAX => self.toggle_fullscreen(ctx),
-                    ids::TITLE_CLOSE => {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                    _ => {}
-                }
-            }
-            if id == ids::TITLE_CLOSE {
-                close_hover = hover;
-            }
-        }
-        let _ = close_hover;
-    }
-
-    fn toggle_fullscreen(&mut self, ctx: &Context) {
-        self.fullscreen = !self.fullscreen;
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
-        ctx.request_repaint();
-    }
-
-    fn draw_sidebar(&mut self, ui: &mut Ui, rect: Rect) {
-        let p = ui.painter().clone();
-        p.rect_filled(rect, Rounding::ZERO, SIDEBAR_BG);
-        p.line_segment(
-            [rect.right_top(), rect.right_bottom()],
-            Stroke::new(1.0_f32, BORDER),
+        // 右上关闭（收起面板到托盘）
+        let close = Rect::from_min_size(
+            Pos2::new(rect.right() - 14.0 - 32.0, rect.top() + 9.0),
+            egui::vec2(32.0, 32.0),
         );
+        let resp = ui.interact(close, Id::new(ids::PANEL_HIDE), Sense::click());
+        let focused = self.nav.register(ids::PANEL_HIDE, close);
+        let hovered = resp.hovered();
+        if hovered {
+            p.rect_filled(close, Rounding::same(8.0), CARD_HOVER);
+        }
+        draw_icon(
+            &p,
+            "close",
+            close.center(),
+            6.5,
+            if hovered || focused { TEXT } else { TEXT2 },
+            1.9,
+        );
+        if resp.clicked() {
+            self.nav.focus(ids::PANEL_HIDE);
+            self.pending_actions.push(ids::PANEL_HIDE);
+        }
+        focus_ring(ui, &p, ids::PANEL_HIDE, close, 8.0, focused);
 
-        let items = [
-            (ids::NAV_HOME, "home", "总览", Page::Home),
-            (ids::NAV_FRIDGE, "snow", "游戏冰箱", Page::Fridge),
-            (ids::NAV_LIMITER, "gauge", "帧率锁定", Page::Limiter),
+        // 底部细分隔线
+        hairline(&p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 0.5);
+        // 左下小状态点（联动 / 托盘）
+        let _ = ctx;
+    }
+
+    fn draw_bottom_nav(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
+        let p = ui.painter().clone();
+        p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(0x0B, 0x0D, 0x10));
+        hairline(&p, rect.left(), rect.right(), rect.top());
+        let items: [(u64, &str, &str, Page); 4] = [
+            (ids::NAV_HOME, "home", "控制台", Page::Home),
+            (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
+            (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let mut y = rect.top() + 14.0;
-        for (id, icon, label, page) in items {
-            let r = Rect::from_min_size(Pos2::new(rect.left() + 10.0, y), egui::vec2(rect.width() - 20.0, 46.0));
-            let active = self.page == page;
-            let resp = ui.interact(r, Id::new(id), Sense::click());
-            let focused = self.nav.register(id, r);
+        let tw = rect.width() / 4.0;
+        for (i, (id, icon, label, page)) in items.iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 5.0),
+                egui::vec2(tw - 8.0, rect.height() - 10.0),
+            );
+            let resp = ui.interact(r, Id::new(*id), Sense::click());
+            let focused = self.nav.register(*id, r);
+            let active = self.page == *page;
             let hovered = resp.hovered();
-            let clicked = resp.clicked();
-            if clicked {
-                self.nav.focus(id);
-                self.pending_actions.push(id);
-            }
-            let bg = if active {
-                BLUE_BG
-            } else if hovered {
-                CARD
-            } else {
-                Color32::TRANSPARENT
-            };
-            if bg != Color32::TRANSPARENT {
-                p.rect_filled(r, Rounding::same(11.0), bg);
+            if active || hovered {
+                p.rect_filled(r, Rounding::same(9.0), if active { CARD2 } else { CARD });
             }
             if active {
-                let bar = Rect::from_min_size(Pos2::new(r.left() + 1.0, r.top() + 12.0), egui::vec2(3.0, r.height() - 24.0));
-                p.rect_filled(bar, Rounding::same(1.5), BLUE);
+                // 顶部 ROG 红指示条
+                let bar = Rect::from_min_size(
+                    Pos2::new(r.center().x - 14.0, r.top() + 1.0),
+                    egui::vec2(28.0, 3.0),
+                );
+                p.rect_filled(bar, Rounding::same(1.5), ROG_RED);
             }
-            let fg = if active {
+            let color = if active {
                 TEXT
-            } else if hovered || focused {
-                TEXT
-            } else {
+            } else if focused || hovered {
                 TEXT2
-            };
-            let icon_color = if active { BLUE } else { fg };
-            draw_icon(&p, icon, Pos2::new(r.left() + 30.0, r.center().y), 9.5, icon_color, 1.8);
-            p.text(
-                Pos2::new(r.left() + 52.0, r.center().y + 0.5),
-                Align2::LEFT_CENTER,
-                label,
-                if active { bold(15.0) } else { prop(15.0) },
-                fg,
-            );
-            focus_ring(ui, &p, id, r, 11.0, focused);
-            y += 46.0 + 6.0;
-        }
-
-        // 底部当前目标小卡片
-        let card_h = 96.0;
-        let cr = Rect::from_min_size(
-            Pos2::new(rect.left() + 10.0, rect.bottom() - card_h - 12.0),
-            egui::vec2(rect.width() - 20.0, card_h),
-        );
-        p.rect(cr, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, BORDER));
-        p.text(Pos2::new(cr.left() + 12.0, cr.top() + 16.0), Align2::LEFT_CENTER, "当前目标", prop(11.0), TEXT3);
-
-        let (title, sub, pill_text, pill_bg, pill_fg) = if let Some(f) = &self.monitor.frozen {
-            (
-                f.title(),
-                format!("{} · PID {}", f.process_name, f.pid),
-                "已冻结".to_string(),
-                AMBER_BG,
-                AMBER,
-            )
-        } else if self.fridge.busy {
-            (
-                "处理中…".to_string(),
-                self.fridge.busy_text.clone(),
-                "忙碌".to_string(),
-                BLUE_BG,
-                BLUE,
-            )
-        } else if let Some(t) = self.monitor.target() {
-            let (pt, pb, pf) = if self.limiter.active && self.limiter.active_pid == t.pid {
-                ("已锁定".to_string(), GREEN_BG, GREEN)
-            } else if t.is_foreground {
-                ("前台".to_string(), BLUE_BG, BLUE)
-            } else if t.fullscreen {
-                ("全屏".to_string(), PURPLE_BG, PURPLE)
             } else {
-                ("已选择".to_string(), CARD3, TEXT2)
+                TEXT3
             };
-            (
-                t.display_title(),
-                format!("{} · PID {}", t.name, t.pid),
-                pt,
-                pb,
-                pf,
-            )
-        } else {
-            (
-                "未检测到游戏".to_string(),
-                "启动游戏后自动识别".to_string(),
-                "空闲".to_string(),
-                CARD3,
-                TEXT2,
-            )
+            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 22.0), 9.5, if active { ROG_RED } else { color }, 1.8);
+            p.text(
+                Pos2::new(r.center().x, r.top() + 39.0),
+                Align2::CENTER_CENTER,
+                *label,
+                if active { bold(11.0) } else { prop(11.0) },
+                color,
+            );
+            if resp.clicked() {
+                self.nav.focus(*id);
+                self.pending_actions.push(*id);
+            }
+            focus_ring(ui, &p, *id, r, 9.0, focused);
+        }
+    }
+
+    fn draw_toast(&self, p: &egui::Painter, nav_rect: Rect, content: Rect) {
+        let Some((text, error, at)) = &self.status else {
+            return;
         };
-        text_elided(
-            &p,
-            Pos2::new(cr.left() + 12.0, cr.top() + 40.0),
-            Align2::LEFT_CENTER,
-            &title,
-            bold(14.0),
-            TEXT,
-            cr.width() - 24.0,
+        if at.elapsed() > Duration::from_millis(4200) {
+            return;
+        }
+        let max_w = content.width() - 8.0;
+        let tw = p
+            .layout_no_wrap(text.clone(), prop(11.5), TEXT)
+            .size()
+            .x
+            .min(max_w - 44.0);
+        let w = (tw + 44.0).clamp(120.0, max_w);
+        let r = Rect::from_min_size(
+            Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 46.0),
+            egui::vec2(w, 36.0),
+        );
+        let (bg, border, fg) = if *error {
+            (Color32::from_rgb(0x2A, 0x10, 0x14), alpha(RED, 200), Color32::from_rgb(0xFF, 0xD9, 0xDC))
+        } else {
+            (mix(CARD3, BLUE_BG, 0.45), alpha(BLUE, 170), TEXT)
+        };
+        p.rect(r, Rounding::same(9.0), bg, Stroke::new(1.0_f32, border));
+        draw_icon(
+            p,
+            if *error { "info" } else { "check" },
+            Pos2::new(r.left() + 18.0, r.center().y),
+            6.5,
+            if *error { RED } else { BLUE },
+            1.9,
         );
         text_elided(
-            &p,
-            Pos2::new(cr.left() + 12.0, cr.top() + 60.0),
+            p,
+            Pos2::new(r.left() + 32.0, r.center().y + 0.5),
             Align2::LEFT_CENTER,
-            &sub,
+            text,
             prop(11.5),
-            TEXT2,
-            cr.width() - 24.0,
-        );
-        pill(
-            &p,
-            Pos2::new(cr.left() + 12.0, cr.bottom() - 14.0),
-            Align2::LEFT_CENTER,
-            &pill_text,
-            pill_bg,
-            pill_fg,
-            10.5,
+            fg,
+            w - 42.0,
         );
     }
 
-    fn draw_status_bar(&mut self, ui: &Ui, rect: Rect) {
-        let p = ui.painter().clone();
-        p.rect_filled(rect, Rounding::ZERO, TITLEBAR_BG);
-        p.line_segment(
-            [rect.left_top(), rect.right_top()],
-            Stroke::new(1.0_f32, BORDER),
-        );
-        let (text, error) = self.current_status();
-        let dot_color = if error { RED } else { GREEN };
-        p.circle_filled(Pos2::new(rect.left() + 16.0, rect.center().y), 3.5, dot_color);
-        let hint = "方向键 移动 · A 确认 · B 返回 · X 刷新 · LB/RB 切页";
-        let hint_w = 330.0;
-        let show_hint = rect.width() > 900.0;
+    pub fn draw_recording_overlay(&mut self, ctx: &Context, full: Rect) {
+        let Some(target) = self.recording else { return };
+        let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("recording_overlay")));
+        p.rect_filled(full, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, 210));
+
+        let cw = (full.width() - 28.0).max(280.0);
+        let card = Rect::from_center_size(full.center(), egui::vec2(cw, 224.0));
+        p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ROG_RED, 200)));
+
+        let (title, combo) = match target {
+            RecordTarget::Freeze => ("录制 · 冻结 / 解冻热键", self.settings.freeze_hotkey_text()),
+            RecordTarget::Limit => ("录制 · 帧率锁定开关热键", self.settings.limit_hotkey_text()),
+        };
+        p.text(Pos2::new(card.left() + 20.0, card.top() + 30.0), Align2::LEFT_CENTER, title, bold(15.0), TEXT);
         p.text(
-            Pos2::new(rect.right() - 14.0, rect.center().y + 0.5),
-            Align2::RIGHT_CENTER,
-            hint,
-            prop(11.0),
+            Pos2::new(card.left() + 20.0, card.top() + 53.0),
+            Align2::LEFT_CENTER,
+            "当前热键",
+            prop(10.0),
             TEXT3,
         );
-        let text_max = rect.width() - 40.0 - if show_hint { hint_w } else { 0.0 };
-        text_elided(
-            &p,
-            Pos2::new(rect.left() + 28.0, rect.center().y + 0.5),
+        let chip = Rect::from_min_size(Pos2::new(card.left() + 20.0, card.top() + 66.0), egui::vec2(card.width() - 40.0, 50.0));
+        p.rect_filled(chip, Rounding::same(9.0), CARD3);
+        p.rect_stroke(chip, Rounding::same(9.0), Stroke::new(1.0_f32, BORDER_LIGHT));
+        p.text(chip.center(), Align2::CENTER_CENTER, &combo, bold(21.0), TEXT);
+        p.text(
+            Pos2::new(card.left() + 20.0, card.top() + 140.0),
             Align2::LEFT_CENTER,
-            &text,
-            prop(12.0),
-            if error { RED } else { TEXT2 },
-            text_max,
+            "请按下新的组合键（需包含 Ctrl / Alt / Shift 至少一个）",
+            prop(11.5),
+            FOCUS_BORDER,
+        );
+        p.text(
+            Pos2::new(card.left() + 20.0, card.top() + 164.0),
+            Align2::LEFT_CENTER,
+            "Esc 或手柄 B 取消 · 录制期间原热键暂时停用",
+            prop(10.5),
+            TEXT3,
+        );
+        p.text(
+            Pos2::new(card.center().x, card.bottom() - 22.0),
+            Align2::CENTER_CENTER,
+            "GAME TOOLBOX · 热键录制中",
+            prop(9.0),
+            TEXT3,
         );
     }
 }
@@ -1060,6 +1144,38 @@ fn key_to_vk(key: Key) -> Option<u32> {
         "End" => 0x23,
         "PageUp" => 0x21,
         "PageDown" => 0x22,
+        ":" => 0xBA,
+        ";" => 0xBA,
+        "=" => 0xBB,
+        "+" => 0xBB,
+        "," => 0xBC,
+        "<" => 0xBC,
+        "-" => 0xBD,
+        "_" => 0xBD,
+        "." => 0xBE,
+        ">" => 0xBE,
+        "/" => 0xBF,
+        "?" => 0xBF,
+        "`" => 0xC0,
+        "~" => 0xC0,
+        "[" => 0xDB,
+        "{" => 0xDB,
+        "\\" => 0xDC,
+        "|" => 0xDC,
+        "]" => 0xDD,
+        "}" => 0xDD,
+        "'" => 0xDE,
+        "\"" => 0xDE,
+        "!" => 0x31,
+        "@" => 0x32,
+        "#" => 0x33,
+        "$" => 0x34,
+        "%" => 0x35,
+        "^" => 0x36,
+        "&" => 0x37,
+        "*" => 0x38,
+        "(" => 0x39,
+        ")" => 0x30,
         "Left" => 0x25,
         "Up" => 0x26,
         "Right" => 0x27,
@@ -1070,16 +1186,29 @@ fn key_to_vk(key: Key) -> Option<u32> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.apply_scale_fit(ctx);
+        // 首次帧：把无边框窗口设成工具窗口并停到屏幕外（不占任务栏 / 不抢焦点）
+        if self.first_frame {
+            self.first_frame = false;
+            if self.hwnd != 0 {
+                let (_, _, w, h) = Self::panel_geometry();
+                unsafe {
+                    native::configure_tool_window(self.hwnd as native::HWND);
+                    native::hide_panel_window(self.hwnd as native::HWND, w, h);
+                }
+            }
+        }
 
-        // 1) 异步结果 / 热键 / 手柄事件
+        // 1) 异步结果 / 热键 / 托盘 / 控制中心联动 / 手柄事件
         self.poll_async(ctx);
 
-        // 2) 键盘输入
-        self.process_keyboard(ctx);
+        // 2) 键盘输入（面板可见时）
+        if self.visible {
+            self.process_keyboard(ctx);
+        }
 
-        // 3) 周期扫描 + 锁帧心跳（约 600ms 一次）
-        if self.last_scan.elapsed() >= Duration::from_millis(600) {
+        // 3) 周期扫描 + 锁帧心跳（隐藏到托盘时也保持，锁帧监测不断）
+        let scan_ms = if self.visible { 600 } else { 900 };
+        if self.last_scan.elapsed() >= Duration::from_millis(scan_ms) {
             self.last_scan = Instant::now();
             self.monitor.refresh(&self.settings, false);
             self.rtss_installed = rtss::installed();
@@ -1094,7 +1223,21 @@ impl eframe::App for App {
             }
         }
 
-        // 4) 绘制
+        // 4) 隐藏状态：不绘制，只保留低频心跳
+        if !self.visible {
+            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy;
+            ctx.request_repaint_after(Duration::from_millis(if fast { 250 } else { 900 }));
+            return;
+        }
+
+        // 刚展开的那一帧等 winit 处理完 SetWindowPos 的 WM_SIZE，避免按旧尺寸画一帧
+        if self.just_shown {
+            self.just_shown = false;
+            ctx.request_repaint();
+            return;
+        }
+
+        // 5) 绘制
         self.nav.begin_frame();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG))
@@ -1105,15 +1248,22 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        // 5) 鼠标点击触发的动作（绘制期间收集）
+        // 6) 鼠标点击触发的动作（绘制期间收集）
         let acts = std::mem::take(&mut self.pending_actions);
         for id in acts {
             self.handle_action(id, ctx);
         }
 
-        // 6) 下一帧调度：事件驱动 + 低频心跳（比 WPF 版少很多无效重绘）
-        let fast = self.limiter.active || self.limiter.busy || self.fridge.busy;
-        ctx.request_repaint_after(Duration::from_millis(if fast { 200 } else { 500 }));
+        // 7) 下一帧调度：操作后短时加快刷新，静置时降频
+        let hot = self.limiter.active
+            || self.limiter.busy
+            || self.fridge.busy
+            || self
+                .status
+                .as_ref()
+                .map(|(_, _, at)| at.elapsed() < Duration::from_millis(4300))
+                .unwrap_or(false);
+        ctx.request_repaint_after(Duration::from_millis(if hot { 200 } else { 450 }));
     }
 }
 
