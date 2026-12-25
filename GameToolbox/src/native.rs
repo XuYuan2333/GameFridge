@@ -1288,3 +1288,75 @@ pub fn park_window_offscreen(h: HWND, x: i32, y: i32) {
 pub fn give_back_focus(prev: isize) {
     restore_foreground(prev);
 }
+
+
+// ============================================================ v4.3 控制中心联动共存：Raw Input 键盘 + 置顶保持
+
+pub const WM_INPUT: u32 = 0x00FF;
+pub const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+pub const RID_INPUT: u32 = 0x1000_0003;
+pub const RIM_TYPEKEYBOARD: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RAWINPUTDEVICE {
+    pub us_usage_page: u16,
+    pub us_usage: u16,
+    pub dw_flags: u32,
+    pub hwnd_target: HWND,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RAWINPUTHEADER {
+    pub dw_type: u32,
+    pub dw_size: u32,
+    pub h_device: *mut c_void,
+    pub w_param: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RAWKEYBOARD {
+    pub make_code: u16,
+    pub flags: u16,
+    pub reserved: u16,
+    pub vkey: u16,
+    pub message: u32,
+    pub extra_information: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn RegisterRawInputDevices(
+        p_raw_input_devices: *const RAWINPUTDEVICE,
+        ui_num_devices: u32,
+        cb_size_device: u32,
+    ) -> BOOL;
+    pub fn GetRawInputData(
+        h_raw_input: HANDLE,
+        ui_command: u32,
+        p_data: *mut c_void,
+        pcb_size: *mut u32,
+        cb_size_header: u32,
+    ) -> u32;
+}
+
+/// 重新把面板提到置顶带最上层（不抢焦点、不改位置尺寸）。
+/// 联动 ROG 控制中心时，其覆盖层可能也是置顶窗口；定时调用可保证右侧面板始终压在最上面，点击 / 触摸才不会被它拦截。
+pub fn assert_panel_topmost(h: HWND) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}

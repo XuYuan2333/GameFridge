@@ -177,6 +177,8 @@ pub enum HotkeyEvent {
     Macro(u64),
     /// 宏磁贴的快捷键注册失败（被占用或重复）
     MacroRegisterFailed { id: u64 },
+    /// 后台 Raw Input 键盘事件（虚拟键码，仅按下沿）：供联动控制中心、面板无焦点时做键盘导航
+    PanelKey(u32),
 }
 
 /// 托盘图标事件：左键切换右侧面板，右键菜单显示/退出。
@@ -318,6 +320,35 @@ unsafe extern "system" fn hotkey_wnd_proc(
             apply_hotkeys(hwnd);
             0
         }
+        native::WM_INPUT => {
+            // 背景键盘输入（RIDEV_INPUTSINK）：即使 ROG 控制中心占据前台、面板没有焦点，也能用方向键 / Enter / Esc 操作面板。
+            if let Some(g) = HOTKEY_GLOBALS.get() {
+                let mut buf = [0u8; 128];
+                let mut size = buf.len() as u32;
+                let n = native::GetRawInputData(
+                    lp as native::HANDLE,
+                    native::RID_INPUT,
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut size,
+                    std::mem::size_of::<native::RAWINPUTHEADER>() as u32,
+                );
+                let hdr_sz = std::mem::size_of::<native::RAWINPUTHEADER>();
+                let kb_sz = std::mem::size_of::<native::RAWKEYBOARD>();
+                if n != u32::MAX && (size as usize) >= hdr_sz + kb_sz {
+                    let hdr = &*(buf.as_ptr() as *const native::RAWINPUTHEADER);
+                    if hdr.dw_type == native::RIM_TYPEKEYBOARD {
+                        let kb = &*(buf.as_ptr().add(hdr_sz) as *const native::RAWKEYBOARD);
+                        let vk = kb.vkey as u32;
+                        let is_break = kb.flags & 0x0001 != 0;
+                        if !is_break && vk != 0 && vk != 0xFF {
+                            let _ = g.tx.send(HotkeyEvent::PanelKey(vk));
+                            let _ = g.ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            0
+        }
         WM_TRAY => {
             let ev = (lp as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == native::NIN_SELECT {
@@ -395,6 +426,19 @@ pub fn spawn_hotkey_thread(
         }
         slot.store(hwnd as isize, Ordering::SeqCst);
         apply_hotkeys(hwnd);
+
+        // 注册后台键盘 Raw Input（输入即接收，不需要窗口焦点；仅用于联动控制中心时的面板导航）
+        let rid = native::RAWINPUTDEVICE {
+            us_usage_page: 0x01,
+            us_usage: 0x06,
+            dw_flags: native::RIDEV_INPUTSINK,
+            hwnd_target: hwnd,
+        };
+        native::RegisterRawInputDevices(
+            &rid,
+            1,
+            std::mem::size_of::<native::RAWINPUTDEVICE>() as u32,
+        );
 
         // ---- 托盘图标 ----
         let icon = crate::appicon::icon_data();

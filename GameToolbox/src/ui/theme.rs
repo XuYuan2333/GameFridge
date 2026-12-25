@@ -75,12 +75,16 @@ pub fn hairline(p: &Painter, x0: f32, x1: f32, y: f32) {
 
 // ---------------- 字体 ----------------
 
+/// 全局字体放大系数（v4.3）：掌机小屏上原始字号偏小，统一放大到 1.2×；
+/// 所有字号都走 `prop` / `bold`，因此各页面的布局数值按「基准字号 × 1.2」预留空间即可。
+pub const FONT_SCALE: f32 = 1.2;
+
 pub fn prop(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(size * FONT_SCALE, FontFamily::Proportional)
 }
 
 pub fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("bold")))
+    FontId::new(size * FONT_SCALE, FontFamily::Name(Arc::from("bold")))
 }
 
 /// 从系统字体目录加载微软雅黑常规 + 粗体，挂到 Proportional 与自定义 "bold" 家族。

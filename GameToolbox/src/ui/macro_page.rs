@@ -468,7 +468,7 @@ impl App {
         let cw = body.width();
 
         // 右上「添加」按钮
-        let add_rect = Rect::from_min_size(Pos2::new(area.right() - 86.0, area.top() + 1.5), egui::vec2(86.0, 30.0));
+        let add_rect = Rect::from_min_size(Pos2::new(area.right() - 96.0, area.top() + 1.0), egui::vec2(96.0, 34.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加") {
             self.pending_actions.push(ids::MACRO_ADD);
         }
@@ -483,11 +483,11 @@ impl App {
             TEXT3,
         );
 
-        let tiles_top = body.top() + 24.0;
+        let tiles_top = body.top() + 28.0;
         let view_bottom = area.bottom();
         let view_h = (view_bottom - tiles_top).max(10.0);
         let gap = 10.0;
-        let tile_h = 96.0;
+        let tile_h = 118.0;
         let stride = tile_h + gap;
         let cols = 2.0;
         let content_w = cw - 6.0;
@@ -526,16 +526,18 @@ impl App {
         self.scroll_macro = self.scroll_macro.clamp(0.0, max_scroll);
 
         if n == 0 {
-            let empty = Rect::from_min_size(Pos2::new(body.left(), tiles_top), egui::vec2(content_w, 150.0));
+            let empty = Rect::from_min_size(Pos2::new(body.left(), tiles_top), egui::vec2(content_w, 176.0));
             panel_card(&p, empty, CARD, BORDER);
-            draw_icon(&p, "bolt", Pos2::new(empty.center().x, empty.top() + 46.0), 13.0, TEXT3, 1.8);
-            p.text(Pos2::new(empty.center().x, empty.top() + 80.0), Align2::CENTER_CENTER, "还没有磁贴", bold(13.5), TEXT2);
-            p.text(
-                Pos2::new(empty.center().x, empty.top() + 102.0),
+            draw_icon(&p, "bolt", Pos2::new(empty.center().x, empty.top() + 54.0), 14.0, TEXT3, 1.9);
+            p.text(Pos2::new(empty.center().x, empty.top() + 94.0), Align2::CENTER_CENTER, "还没有磁贴", bold(13.5), TEXT2);
+            text_elided(
+                &p,
+                Pos2::new(empty.center().x, empty.top() + 124.0),
                 Align2::CENTER_CENTER,
                 "点右上角「添加」或按 Y 新建：绑定键盘 / 鼠标 / 手柄组合键",
                 prop(10.0),
                 TEXT3,
+                content_w - 20.0,
             );
         } else {
             let clip_rect = Rect::from_min_max(Pos2::new(area.left() - 2.0, tiles_top - 4.0), Pos2::new(area.right() + 2.0, view_bottom + 4.0));
@@ -556,13 +558,13 @@ impl App {
                 let main_id = ids::macro_tile(m.id);
                 let del_id = ids::macro_del(m.id);
                 let edit_id = ids::macro_edit(m.id);
+                let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 34.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
+                let edit_rect = Rect::from_min_size(Pos2::new(rr.right() - 66.0, rr.bottom() - 34.0), egui::vec2(58.0, 28.0));
                 let resp = ui.interact(rr, Id::new(main_id), Sense::click());
                 let focused = self.nav.register(main_id, rr);
                 let hovered = hover_in_view && resp.hovered();
                 if resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 30.0, rr.top() + 4.0), egui::vec2(26.0, 26.0));
-                        let edit_rect = Rect::from_min_size(Pos2::new(rr.right() - 54.0, rr.bottom() - 26.0), egui::vec2(48.0, 22.0));
                         if del_rect.contains(pos) {
                             self.nav.focus(del_id);
                             self.pending_actions.push(del_id);
@@ -584,21 +586,21 @@ impl App {
                 } else {
                     BORDER
                 };
-                clipped.rect(rr, Rounding::same(10.0), fill, Stroke::new(1.0_f32, border));
+                clipped.rect(rr, Rounding::same(11.0), fill, Stroke::new(1.0_f32, border));
 
                 // 左上图标块 + 标题（首条动作）
-                let it = Rect::from_min_size(Pos2::new(rr.left() + 10.0, rr.top() + 10.0), egui::vec2(28.0, 28.0));
-                clipped.rect_filled(it, Rounding::same(8.0), BLUE_BG);
-                draw_icon(&clipped, "bolt", it.center(), 7.2, BLUE, 1.7);
+                let it = Rect::from_min_size(Pos2::new(rr.left() + 12.0, rr.top() + 12.0), egui::vec2(34.0, 34.0));
+                clipped.rect_filled(it, Rounding::same(9.0), BLUE_BG);
+                draw_icon(&clipped, "bolt", it.center(), 8.6, BLUE, 1.8);
                 let title = macros::macro_title(m);
                 text_elided(
                     &clipped,
-                    Pos2::new(rr.left() + 46.0, rr.top() + 24.0),
+                    Pos2::new(rr.left() + 54.0, rr.top() + 29.0),
                     Align2::LEFT_CENTER,
                     &title,
                     bold(13.0),
                     TEXT,
-                    rr.width() - 46.0 - 30.0,
+                    rr.width() - 54.0 - 36.0,
                 );
 
                 // 触发方式描述
@@ -610,12 +612,12 @@ impl App {
                 };
                 text_elided(
                     &clipped,
-                    Pos2::new(rr.left() + 12.0, rr.top() + 56.0),
+                    Pos2::new(rr.left() + 13.0, rr.top() + 67.0),
                     Align2::LEFT_CENTER,
                     &trig,
                     prop(10.0),
                     trig_color,
-                    rr.width() - 24.0,
+                    rr.width() - 26.0,
                 );
                 // 底部动作数量提示
                 let act_line = if m.actions.len() > 1 {
@@ -627,7 +629,7 @@ impl App {
                 };
                 if !act_line.is_empty() {
                     clipped.text(
-                        Pos2::new(rr.left() + 12.0, rr.top() + 78.0),
+                        Pos2::new(rr.left() + 13.0, rr.top() + 95.0),
                         Align2::LEFT_CENTER,
                         &act_line,
                         prop(9.0),
@@ -636,28 +638,26 @@ impl App {
                 }
 
                 // 右上角删除「−」
-                let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 30.0, rr.top() + 4.0), egui::vec2(26.0, 26.0));
                 let dresp = ui.interact(del_rect, Id::new(del_id), Sense::click());
                 let dfocus = self.nav.register(del_id, del_rect);
                 let dhover = pointer.map(|pos| del_rect.contains(pos) && pos.y >= tiles_top && pos.y <= view_bottom).unwrap_or(false);
                 if dhover || dfocus {
-                    clipped.rect_filled(del_rect, Rounding::same(7.0), if dhover { RED_BG } else { CARD3 });
+                    clipped.rect_filled(del_rect, Rounding::same(8.0), if dhover { RED_BG } else { CARD3 });
                 }
-                draw_icon(&clipped, "minus", del_rect.center(), 5.5, if dhover || dfocus { RED } else { TEXT3 }, 2.0);
+                draw_icon(&clipped, "minus", del_rect.center(), 6.2, if dhover || dfocus { RED } else { TEXT3 }, 2.1);
                 if dresp.clicked() {
                     self.nav.focus(del_id);
                     self.pending_actions.push(del_id);
                 }
-                focus_ring(ui, &clipped, del_id, del_rect, 7.0, dfocus);
+                focus_ring(ui, &clipped, del_id, del_rect, 8.0, dfocus);
 
                 // 右下角编辑
-                let edit_rect = Rect::from_min_size(Pos2::new(rr.right() - 54.0, rr.bottom() - 26.0), egui::vec2(48.0, 22.0));
                 let eresp = ui.interact(edit_rect, Id::new(edit_id), Sense::click());
                 let efocus = self.nav.register(edit_id, edit_rect);
                 let ehover = pointer.map(|pos| edit_rect.contains(pos) && pos.y >= tiles_top && pos.y <= view_bottom).unwrap_or(false);
                 clipped.rect(
                     edit_rect,
-                    Rounding::same(6.0),
+                    Rounding::same(8.0),
                     if ehover || efocus { CARD3 } else { CARD },
                     Stroke::new(1.0_f32, if efocus { FOCUS_BORDER } else { BORDER }),
                 );
@@ -672,9 +672,9 @@ impl App {
                     self.nav.focus(edit_id);
                     self.pending_actions.push(edit_id);
                 }
-                focus_ring(ui, &clipped, edit_id, edit_rect, 6.0, efocus);
+                focus_ring(ui, &clipped, edit_id, edit_rect, 8.0, efocus);
 
-                focus_ring(ui, &clipped, main_id, rr, 10.0, focused);
+                focus_ring(ui, &clipped, main_id, rr, 11.0, focused);
             }
             if max_scroll > 0.5 {
                 let track = Rect::from_min_max(
@@ -695,33 +695,33 @@ impl App {
         let Some(m) = self.macro_store.get(mid).cloned() else { return };
 
         // ---- 顶部返回条 ----
-        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(76.0, 30.0));
+        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 34.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_EDIT_BACK, back_rect, true, BtnKind::Ghost, Some("chevron_left"), "返回") {
             self.pending_actions.push(ids::MACRO_EDIT_BACK);
         }
-        p.text(Pos2::new(area.left() + 88.0, area.top() + 16.5), Align2::LEFT_CENTER, "编辑磁贴", bold(15.0), TEXT);
-        p.text(Pos2::new(area.right() - 2.0, area.top() + 16.5), Align2::RIGHT_CENTER, "修改即时生效", prop(9.0), TEXT3);
+        p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑磁贴", bold(15.0), TEXT);
+        p.text(Pos2::new(area.right() - 2.0, area.top() + 18.5), Align2::RIGHT_CENTER, "修改即时生效", prop(9.0), TEXT3);
 
         // ---- 触发方式卡片 ----
-        let trig_card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 38.0), egui::vec2(cw, 168.0));
+        let trig_card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 180.0));
         panel_card(&p, trig_card, CARD2, BORDER);
-        p.text(Pos2::new(trig_card.left() + 12.0, trig_card.top() + 16.0), Align2::LEFT_CENTER, "触发方式（全局生效）", bold(10.5), TEXT3);
+        p.text(Pos2::new(trig_card.left() + 14.0, trig_card.top() + 19.0), Align2::LEFT_CENTER, "触发方式（全局生效）", bold(10.5), TEXT3);
 
-        let tabs_y = trig_card.top() + 28.0;
-        let tab_w = (cw - 24.0 - 8.0) / 3.0;
+        let tabs_y = trig_card.top() + 33.0;
+        let tab_w = (cw - 28.0 - 8.0) / 3.0;
         let cur_kind = macro_kind_idx(&m.trigger);
         for (i, label) in ["键盘", "鼠标", "手柄"].iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(trig_card.left() + 12.0 + i as f32 * (tab_w + 4.0), tabs_y), egui::vec2(tab_w, 30.0));
+            let r = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0 + i as f32 * (tab_w + 4.0), tabs_y), egui::vec2(tab_w, 32.0));
             if chip(ui, &p, &mut self.nav, ids::macro_trig_type(i), r, label, cur_kind == i, BLUE) {
                 self.pending_actions.push(ids::macro_trig_type(i));
             }
         }
 
-        let y0 = tabs_y + 40.0;
+        let y0 = tabs_y + 44.0;
         match &m.trigger {
             Trigger::Key { mods: _, vk } => {
-                let chip_rect = Rect::from_min_size(Pos2::new(trig_card.left() + 12.0, y0 + 2.0), egui::vec2(cw - 24.0 - 92.0 - 8.0, 36.0));
-                p.rect(chip_rect, Rounding::same(9.0), CARD3, Stroke::new(1.0_f32, if *vk == 0 { BORDER } else { BORDER_LIGHT }));
+                let chip_rect = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0, y0 + 1.0), egui::vec2(cw - 28.0 - 98.0 - 8.0, 42.0));
+                p.rect(chip_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, if *vk == 0 { BORDER } else { BORDER_LIGHT }));
                 let txt = macros::trigger_combo_text(&m.trigger);
                 text_elided(
                     &p,
@@ -732,49 +732,49 @@ impl App {
                     if *vk == 0 { TEXT3 } else { TEXT },
                     chip_rect.width() - 12.0,
                 );
-                let rec_rect = Rect::from_min_size(Pos2::new(trig_card.right() - 12.0 - 92.0, y0), egui::vec2(92.0, 40.0));
+                let rec_rect = Rect::from_min_size(Pos2::new(trig_card.right() - 14.0 - 98.0, y0), egui::vec2(98.0, 44.0));
                 let kind = if *vk == 0 { BtnKind::Primary } else { BtnKind::Soft };
                 if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_RECORD, rec_rect, true, kind, Some("bolt"), if *vk == 0 { "录制" } else { "重录" }) {
                     self.pending_actions.push(ids::MACRO_TRIG_RECORD);
                 }
                 text_elided(
                     &p,
-                    Pos2::new(trig_card.left() + 12.0, y0 + 56.0),
+                    Pos2::new(trig_card.left() + 14.0, y0 + 60.0),
                     Align2::LEFT_CENTER,
                     "全局快捷键，游戏里也能触发；F1–F24 可单独使用，其余需搭配修饰键",
                     prop(9.0),
                     TEXT3,
-                    cw - 24.0,
+                    cw - 28.0,
                 );
                 text_elided(
                     &p,
-                    Pos2::new(trig_card.left() + 12.0, y0 + 72.0),
+                    Pos2::new(trig_card.left() + 14.0, y0 + 80.0),
                     Align2::LEFT_CENTER,
                     "Alt+Tab、Win 等系统组合可能被拦截：动作请优先用上方预设",
                     prop(9.0),
                     TEXT3,
-                    cw - 24.0,
+                    cw - 28.0,
                 );
             }
             Trigger::Mouse { button: cur_btn, mods } => {
                 let n = MouseButton::ALL.len() as f32;
                 let gap = 6.0;
-                let bw = (cw - 24.0 - gap * (n - 1.0)) / n;
+                let bw = (cw - 28.0 - gap * (n - 1.0)) / n;
                 for (i, b) in MouseButton::ALL.iter().enumerate() {
                     let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 12.0 + i as f32 * (bw + gap), y0),
-                        egui::vec2(bw, 30.0),
+                        Pos2::new(trig_card.left() + 14.0 + i as f32 * (bw + gap), y0),
+                        egui::vec2(bw, 32.0),
                     );
                     if chip(ui, &p, &mut self.nav, ids::macro_mouse_btn(i), r, b.label(), *b == *cur_btn, BLUE) {
                         self.pending_actions.push(ids::macro_mouse_btn(i));
                     }
                 }
                 let mods_list = [("Ctrl", MOD_CONTROL), ("Alt", MOD_ALT), ("Shift", MOD_SHIFT), ("Win", MOD_WIN)];
-                let mw = (cw - 24.0 - gap * 3.0) / 4.0;
+                let mw = (cw - 28.0 - gap * 3.0) / 4.0;
                 for (i, (label, bit)) in mods_list.iter().enumerate() {
                     let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 12.0 + i as f32 * (mw + gap), y0 + 36.0),
-                        egui::vec2(mw, 28.0),
+                        Pos2::new(trig_card.left() + 14.0 + i as f32 * (mw + gap), y0 + 38.0),
+                        egui::vec2(mw, 32.0),
                     );
                     if chip(ui, &p, &mut self.nav, ids::macro_mouse_mod(i), r, label, mods & *bit != 0, PURPLE) {
                         self.pending_actions.push(ids::macro_mouse_mod(i));
@@ -782,24 +782,24 @@ impl App {
                 }
                 text_elided(
                     &p,
-                    Pos2::new(trig_card.left() + 12.0, y0 + 77.0),
+                    Pos2::new(trig_card.left() + 14.0, y0 + 88.0),
                     Align2::LEFT_CENTER,
                     "全局生效：左/右键会与日常点击同时触发，推荐侧键4/5或中键",
                     prop(9.0),
                     TEXT3,
-                    cw - 24.0,
+                    cw - 28.0,
                 );
             }
             Trigger::Gamepad { mask } => {
                 let n = 6.0;
                 let gap = 6.0;
-                let bw = (cw - 24.0 - gap * (n - 1.0)) / n;
-                let bh = 28.0;
+                let bw = (cw - 28.0 - gap * (n - 1.0)) / n;
+                let bh = 32.0;
                 for (i, (label, bit)) in PAD_CHOICES.iter().enumerate() {
                     let col = (i % 6) as f32;
                     let row = (i / 6) as f32;
                     let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 12.0 + col * (bw + gap), y0 + row * (bh + 6.0)),
+                        Pos2::new(trig_card.left() + 14.0 + col * (bw + gap), y0 + row * (bh + 6.0)),
                         egui::vec2(bw, bh),
                     );
                     if chip(ui, &p, &mut self.nav, ids::macro_pad_chip(i), r, label, mask & *bit != 0, BLUE) {
@@ -814,18 +814,18 @@ impl App {
                 };
                 text_elided(
                     &p,
-                    Pos2::new(trig_card.left() + 12.0, y0 + 77.0),
+                    Pos2::new(trig_card.left() + 14.0, y0 + 88.0),
                     Align2::LEFT_CENTER,
                     &hint,
                     prop(9.0),
                     if valid { TEXT3 } else { AMBER },
-                    cw - 24.0,
+                    cw - 28.0,
                 );
             }
         }
 
         // ---- 执行操作 ----
-        let ah_y = trig_card.bottom() + 15.0;
+        let ah_y = trig_card.bottom() + 16.0;
         p.text(Pos2::new(area.left() + 2.0, ah_y), Align2::LEFT_CENTER, "执行操作", bold(12.0), TEXT2);
         p.text(
             Pos2::new(area.right() - 2.0, ah_y),
@@ -835,11 +835,11 @@ impl App {
             TEXT3,
         );
 
-        let rows_top = ah_y + 14.0;
-        let row_h = 38.0;
-        let stride = 43.0;
+        let rows_top = ah_y + 16.0;
+        let row_h = 40.0;
+        let stride = 44.0;
         if m.actions.is_empty() {
-            let rr = Rect::from_min_size(Pos2::new(area.left(), rows_top), egui::vec2(cw, 50.0));
+            let rr = Rect::from_min_size(Pos2::new(area.left(), rows_top), egui::vec2(cw, 54.0));
             panel_card(&p, rr, CARD, BORDER);
             p.text(
                 rr.center(),
@@ -855,7 +855,7 @@ impl App {
             let del_id = ids::macro_action_del(i);
             let resp = ui.interact(rr, Id::new(row_id), Sense::click());
             let focused = self.nav.register(row_id, rr);
-            let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 32.0, rr.top() + 6.0), egui::vec2(26.0, 26.0));
+            let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 34.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
             let pointer = ui.ctx().pointer_hover_pos();
             let hovered = resp.hovered();
             if resp.clicked() {
@@ -872,22 +872,22 @@ impl App {
 
             let fill = if hovered || focused { CARD_HOVER } else { CARD2 };
             let border = if focused { FOCUS_BORDER } else { BORDER };
-            p.rect(rr, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+            p.rect(rr, Rounding::same(10.0), fill, Stroke::new(1.0_f32, border));
 
             let (icon, color, bg) = action_visual(a);
-            let it = Rect::from_min_size(Pos2::new(rr.left() + 8.0, rr.top() + 7.0), egui::vec2(24.0, 24.0));
-            p.rect_filled(it, Rounding::same(7.0), bg);
-            draw_icon(&p, icon, it.center(), 6.0, color, 1.6);
+            let it = Rect::from_min_size(Pos2::new(rr.left() + 8.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
+            p.rect_filled(it, Rounding::same(8.0), bg);
+            draw_icon(&p, icon, it.center(), 6.8, color, 1.7);
 
             let line = format!("{} · {}", macros::action_kind_label(a), macros::action_text(a));
             text_elided(
                 &p,
-                Pos2::new(rr.left() + 40.0, rr.top() + 19.5),
+                Pos2::new(rr.left() + 44.0, rr.top() + 20.0),
                 Align2::LEFT_CENTER,
                 &line,
                 bold(11.8),
                 TEXT,
-                rr.width() - 40.0 - 34.0,
+                rr.width() - 44.0 - 36.0,
             );
 
             // 右侧「−」删除操作
@@ -895,15 +895,15 @@ impl App {
             let dfocus = self.nav.register(del_id, del_rect);
             let dhover = pointer.map(|pos| del_rect.contains(pos)).unwrap_or(false);
             if dhover || dfocus {
-                p.rect_filled(del_rect, Rounding::same(7.0), if dhover { RED_BG } else { CARD3 });
+                p.rect_filled(del_rect, Rounding::same(8.0), if dhover { RED_BG } else { CARD3 });
             }
-            draw_icon(&p, "minus", del_rect.center(), 5.5, if dhover || dfocus { RED } else { TEXT3 }, 2.0);
+            draw_icon(&p, "minus", del_rect.center(), 6.0, if dhover || dfocus { RED } else { TEXT3 }, 2.1);
             if dresp.clicked() {
                 self.nav.focus(del_id);
                 self.pending_actions.push(del_id);
             }
-            focus_ring(ui, &p, row_id, rr, 9.0, focused);
-            focus_ring(ui, &p, del_id, del_rect, 7.0, dfocus);
+            focus_ring(ui, &p, row_id, rr, 10.0, focused);
+            focus_ring(ui, &p, del_id, del_rect, 8.0, dfocus);
         }
 
         // ---- 添加操作（3 个小按钮，固定在第 5 行下方） ----
@@ -916,7 +916,7 @@ impl App {
             (ids::MACRO_ADD_ACTION_DELAY, "plus", "延迟"),
         ];
         for (i, (aid, ic, label)) in add_items.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(area.left() + i as f32 * (aw + 6.0), add_y), egui::vec2(aw, 30.0));
+            let r = Rect::from_min_size(Pos2::new(area.left() + i as f32 * (aw + 6.0), add_y), egui::vec2(aw, 32.0));
             if button(ui, &p, &mut self.nav, *aid, r, !full, BtnKind::Ghost, Some(ic), label) {
                 self.pending_actions.push(*aid);
             }
@@ -924,7 +924,8 @@ impl App {
 
         // ---- 立即执行 ----
         let exec_y = add_y + 38.0;
-        let exec_rect = Rect::from_min_size(Pos2::new(area.left(), exec_y), egui::vec2(cw, (area.bottom() - exec_y).clamp(42.0, 48.0)));
+        let exec_h = (area.bottom() - exec_y - 4.0).clamp(38.0, 44.0);
+        let exec_rect = Rect::from_min_size(Pos2::new(area.left(), exec_y), egui::vec2(cw, exec_h));
         if button(
             ui,
             &p,
@@ -952,9 +953,8 @@ impl App {
         };
         let is_key = matches!(action, MacroAction::Key { .. });
         let cw = (area.width() - 24.0).max(260.0);
-        let card_h = if is_key { 372.0 } else { 292.0 };
-        let card_center = area.center();
-        let card = Rect::from_center_size(card_center, egui::vec2(cw, card_h));
+        let card_h = if is_key { 424.0 } else { 312.0 };
+        let card = Rect::from_center_size(area.center(), egui::vec2(cw, card_h));
 
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
@@ -970,58 +970,60 @@ impl App {
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
 
                 if is_key {
-                    p.text(Pos2::new(card.left() + 18.0, card.top() + 26.0), Align2::LEFT_CENTER, "键盘操作", bold(15.0), TEXT);
-                    p.text(Pos2::new(card.right() - 18.0, card.top() + 26.0), Align2::RIGHT_CENTER, "选预设或自定义录制", prop(9.2), TEXT3);
+                    p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "键盘操作", bold(15.0), TEXT);
+                    p.text(Pos2::new(card.right() - 18.0, card.top() + 30.0), Align2::RIGHT_CENTER, "选预设或自定义录制", prop(9.2), TEXT3);
                     let cols = 2.0;
                     let gap = 8.0;
                     let bw = (cw - 36.0 - gap) / cols;
-                    let bh = 34.0;
-                    let mut y = card.top() + 46.0;
+                    let bh = 38.0;
+                    let mut y = card.top() + 54.0;
                     for (i, (label, _, _)) in KEY_PRESETS.iter().enumerate() {
                         let col = (i % 2) as f32;
                         if i % 2 == 0 && i > 0 {
-                            y += bh + 6.0;
+                            y += bh + 7.0;
                         }
                         let r = Rect::from_min_size(Pos2::new(card.left() + 18.0 + col * (bw + gap), y), egui::vec2(bw, bh));
                         if chip(ui, &p, nav, ids::macro_preset(i), r, label, false, BLUE) {
                             clicks.push(ids::macro_preset(i));
                         }
                     }
-                    let custom = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 254.0), egui::vec2(cw - 36.0, 38.0));
+                    let custom = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 292.0), egui::vec2(cw - 36.0, 42.0));
                     if button(ui, &p, nav, ids::MACRO_MODAL_CUSTOM, custom, true, BtnKind::Soft, Some("bolt"), "自定义录制组合键") {
                         clicks.push(ids::MACRO_MODAL_CUSTOM);
                     }
-                    p.text(
-                        Pos2::new(card.left() + 18.0, card.top() + 310.0),
+                    text_elided(
+                        &p,
+                        Pos2::new(card.left() + 18.0, card.top() + 357.0),
                         Align2::LEFT_CENTER,
                         "Alt+Tab / Win+D 等组合可能被系统拦截，建议直接用上方预设",
                         prop(9.0),
                         TEXT3,
+                        cw - 36.0,
                     );
-                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 324.0), egui::vec2(cw - 36.0, 34.0));
+                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 372.0), egui::vec2(cw - 36.0, 38.0));
                     if button(ui, &p, nav, ids::MACRO_MODAL_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
                         clicks.push(ids::MACRO_MODAL_CANCEL);
                     }
                 } else {
-                    p.text(Pos2::new(card.left() + 18.0, card.top() + 26.0), Align2::LEFT_CENTER, "鼠标操作", bold(15.0), TEXT);
-                    p.text(Pos2::new(card.right() - 18.0, card.top() + 26.0), Align2::RIGHT_CENTER, "选择要模拟的鼠标动作", prop(9.2), TEXT3);
+                    p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "鼠标操作", bold(15.0), TEXT);
+                    p.text(Pos2::new(card.right() - 18.0, card.top() + 30.0), Align2::RIGHT_CENTER, "选择要模拟的鼠标动作", prop(9.2), TEXT3);
                     let opts = ["鼠标左键", "鼠标右键", "鼠标中键", "滚轮向上", "滚轮向下", "侧键4（后退）", "侧键5（前进）"];
                     let cols = 2.0;
                     let gap = 8.0;
                     let bw = (cw - 36.0 - gap) / cols;
-                    let bh = 36.0;
-                    let mut y = card.top() + 46.0;
+                    let bh = 40.0;
+                    let mut y = card.top() + 54.0;
                     for (i, label) in opts.iter().enumerate() {
                         let col = (i % 2) as f32;
                         if i % 2 == 0 && i > 0 {
-                            y += bh + 6.0;
+                            y += bh + 7.0;
                         }
                         let r = Rect::from_min_size(Pos2::new(card.left() + 18.0 + col * (bw + gap), y), egui::vec2(bw, bh));
                         if chip(ui, &p, nav, ids::macro_mouse_opt(i), r, label, false, PURPLE) {
                             clicks.push(ids::macro_mouse_opt(i));
                         }
                     }
-                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + card_h - 48.0), egui::vec2(cw - 36.0, 34.0));
+                    let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + card_h - 56.0), egui::vec2(cw - 36.0, 38.0));
                     if button(ui, &p, nav, ids::MACRO_MODAL_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
                         clicks.push(ids::MACRO_MODAL_CANCEL);
                     }
@@ -1038,7 +1040,7 @@ impl App {
     fn draw_delay_modal(&mut self, ui: &mut Ui, ctx: &Context, area: Rect) {
         let Some((idx, ms)) = self.macro_delay_modal else { return };
         let cw = (area.width() - 24.0).max(260.0);
-        let card_h = 236.0;
+        let card_h = 268.0;
         let card = Rect::from_center_size(area.center(), egui::vec2(cw, card_h));
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
@@ -1052,14 +1054,14 @@ impl App {
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF1), Sense::click());
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(AMBER, 180)));
 
-                p.text(Pos2::new(card.left() + 18.0, card.top() + 26.0), Align2::LEFT_CENTER, "延迟", bold(15.0), TEXT);
-                p.text(Pos2::new(card.left() + 18.0, card.top() + 46.0), Align2::LEFT_CENTER, "执行到这一步时等待的时间", prop(9.4), TEXT3);
+                p.text(Pos2::new(card.left() + 18.0, card.top() + 30.0), Align2::LEFT_CENTER, "延迟", bold(15.0), TEXT);
+                p.text(Pos2::new(card.left() + 18.0, card.top() + 54.0), Align2::LEFT_CENTER, "执行到这一步时等待的时间", prop(9.4), TEXT3);
 
                 let val = format!("{} ms", ms);
-                p.text(Pos2::new(card.center().x, card.top() + 92.0), Align2::CENTER_CENTER, &val, bold(30.0), TEXT);
-                let bsize = 44.0;
-                let minus = Rect::from_min_size(Pos2::new(card.center().x - 132.0, card.top() + 70.0), egui::vec2(bsize, 42.0));
-                let plus = Rect::from_min_size(Pos2::new(card.center().x + 132.0 - bsize, card.top() + 70.0), egui::vec2(bsize, 42.0));
+                p.text(Pos2::new(card.center().x, card.top() + 104.0), Align2::CENTER_CENTER, &val, bold(30.0), TEXT);
+                let bsize = 48.0;
+                let minus = Rect::from_min_size(Pos2::new(card.center().x - 142.0, card.top() + 81.0), egui::vec2(bsize, 46.0));
+                let plus = Rect::from_min_size(Pos2::new(card.center().x + 142.0 - bsize, card.top() + 81.0), egui::vec2(bsize, 46.0));
                 if button(ui, &p, nav, ids::MACRO_DELAY_MINUS, minus, ms > 0, BtnKind::Soft, Some("minus"), "") {
                     clicks.push(ids::MACRO_DELAY_MINUS);
                 }
@@ -1070,14 +1072,14 @@ impl App {
                 let gap = 6.0;
                 let pw = (cw - 36.0 - gap * 3.0) / 4.0;
                 for (i, preset) in DELAY_PRESETS.iter().enumerate() {
-                    let r = Rect::from_min_size(Pos2::new(card.left() + 18.0 + i as f32 * (pw + gap), card.top() + 130.0), egui::vec2(pw, 28.0));
+                    let r = Rect::from_min_size(Pos2::new(card.left() + 18.0 + i as f32 * (pw + gap), card.top() + 148.0), egui::vec2(pw, 34.0));
                     if chip(ui, &p, nav, DELAY_PRESET_BASE + i as u64, r, &format!("{} ms", preset), ms == *preset, AMBER) {
                         clicks.push(DELAY_PRESET_BASE + i as u64);
                     }
                 }
                 let bw = (cw - 36.0 - 8.0) / 2.0;
-                let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 180.0), egui::vec2(bw, 38.0));
-                let ok = Rect::from_min_size(Pos2::new(cancel.right() + 8.0, card.top() + 180.0), egui::vec2(bw, 38.0));
+                let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 202.0), egui::vec2(bw, 42.0));
+                let ok = Rect::from_min_size(Pos2::new(cancel.right() + 8.0, card.top() + 202.0), egui::vec2(bw, 42.0));
                 if button(ui, &p, nav, ids::MACRO_MODAL_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
                     clicks.push(ids::MACRO_MODAL_CANCEL);
                 }

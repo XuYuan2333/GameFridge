@@ -72,16 +72,16 @@ pub fn button(
     let label_galley = p.layout_no_wrap(label.to_string(), font.clone(), fg);
     let tw = label_galley.size().x;
     let th = label_galley.size().y;
-    let icon_sz = if icon.is_some() { 9.0 } else { 0.0 };
-    let gap = if icon.is_some() { 7.0 } else { 0.0 };
+    let icon_sz = if icon.is_some() { 10.5 } else { 0.0 };
+    let gap = if icon.is_some() { 8.0 } else { 0.0 };
     let total = icon_sz * 2.0 + gap + tw;
     let start_x = rect.center().x - total / 2.0;
     let cy = rect.center().y;
     if let Some(ic) = icon {
         if !label.is_empty() {
-            draw_icon(p, ic, Pos2::new(start_x + icon_sz, cy), icon_sz, fg, 1.8);
+            draw_icon(p, ic, Pos2::new(start_x + icon_sz, cy), icon_sz, fg, 1.9);
         } else {
-            draw_icon(p, ic, rect.center(), 9.5, fg, 1.9);
+            draw_icon(p, ic, rect.center(), 11.0, fg, 2.0);
         }
     }
     if !label.is_empty() {
@@ -167,26 +167,26 @@ pub fn tile(
     };
     let label_color = if enabled { TEXT } else { alpha(TEXT2, 120) };
     let sub_color = if enabled { TEXT3 } else { alpha(TEXT3, 120) };
-    let icon_size = if rect.height() >= 96.0 { 15.0 } else { 12.0 };
+    let icon_size = if rect.height() >= 88.0 { 16.5 } else { 13.5 };
     let cx = rect.center().x;
     let has_sub = sub.is_some();
     let icon_cy = if has_sub {
-        rect.top() + rect.height() * 0.36
+        rect.top() + rect.height() * 0.34
     } else {
         rect.top() + rect.height() * 0.40
     };
-    draw_icon(p, icon, Pos2::new(cx, icon_cy), icon_size, ic_color, 2.0);
-    let label_y = rect.top() + rect.height() * if has_sub { 0.66 } else { 0.72 };
+    draw_icon(p, icon, Pos2::new(cx, icon_cy), icon_size, ic_color, 2.1);
+    let label_y = rect.top() + rect.height() * if has_sub { 0.64 } else { 0.72 };
     p.text(Pos2::new(cx, label_y), Align2::CENTER_CENTER, label, bold(13.5), label_color);
     if let Some(s) = sub {
         text_elided(
             p,
-            Pos2::new(cx, label_y + 18.0),
+            Pos2::new(cx, label_y + 23.0),
             Align2::CENTER_CENTER,
             s,
             prop(10.5),
             sub_color,
-            rect.width() - 16.0,
+            rect.width() - 14.0,
         );
     }
     focus_ring(ui, p, id, rect, radius, focused);

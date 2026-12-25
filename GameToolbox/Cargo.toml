@@ -1,6 +1,6 @@
 [package]
 name = "GameToolbox"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2021"
 description = "掌机拓展工具箱：ROG Ally 控制中心右侧联动面板 — 游戏冰箱 + 帧率锁定 + 按进程静音（Rust + egui）"
 license = "GPL-3.0-only"
