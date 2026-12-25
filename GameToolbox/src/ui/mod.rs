@@ -42,6 +42,8 @@ pub mod ids {
     pub const FRIDGE_REFRESH: u64 = 21;
     pub const FRIDGE_THAW: u64 = 22;
     pub const FRIDGE_AUTO: u64 = 23;
+    pub const FRIDGE_CLOSE_OK: u64 = 24;
+    pub const FRIDGE_CLOSE_CANCEL: u64 = 25;
 
     pub const LIMIT_TOGGLE: u64 = 30;
     pub const LIMIT_MINUS: u64 = 31;
@@ -71,6 +73,7 @@ pub mod ids {
     pub const MACRO_DELAY_OK: u64 = 61;
     pub const MACRO_ADD_FILE: u64 = 62;
     pub const MACRO_FILE_REPLACE: u64 = 63;
+    pub const MACRO_EDIT_MODE: u64 = 64;
 
     pub const MACRO_TILE_BASE: u64 = 0x3000_0000;
     pub const MACRO_DEL_BASE: u64 = 0x3100_0000;
@@ -193,6 +196,7 @@ enum InputAction {
     Accept,
     Back,
     Refresh,
+    AuxX,
     AuxY,
     PagePrev,
     PageNext,
@@ -263,10 +267,14 @@ pub struct App {
 
     // 冰箱列表滚动
     pub scroll_fridge: f32,
+    /// 冰箱页「结束任务」确认框（局部弹窗，A 确认 / B 取消）
+    pub fridge_close_confirm: Option<native::WindowEntry>,
 
     // 宏磁贴
     pub macro_store: MacroStore,
     pub macro_editing: Option<u64>,
+    /// 磁贴列表「编辑模式」：每个磁贴变成上方编辑 / 下方删除
+    pub macro_edit_mode: bool,
     pub scroll_macro: f32,
     /// 键盘/鼠标动作选择弹窗：正在编辑的动作下标
     pub macro_modal: Option<usize>,
@@ -375,8 +383,10 @@ impl App {
             muted_pid: 0,
             muted_on: false,
             scroll_fridge: 0.0,
+            fridge_close_confirm: None,
             macro_store,
             macro_editing: None,
+            macro_edit_mode: false,
             scroll_macro: 0.0,
             macro_modal: None,
             macro_delay_modal: None,
@@ -548,8 +558,10 @@ impl App {
         self.macro_modal = None;
         self.macro_delay_modal = None;
         self.macro_editing = None;
+        self.macro_edit_mode = false;
         self.last_macro_editing = false;
         self.macro_view_anim = None;
+        self.fridge_close_confirm = None;
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;
@@ -762,6 +774,9 @@ impl App {
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
             let dir = if page.index() > self.page.index() { 1.0 } else { -1.0 };
+            if page != Page::Fridge {
+                self.fridge_close_confirm = None;
+            }
             self.page = page;
             self.page_slide = if theme::animations_enabled() {
                 Some((Instant::now(), dir))
@@ -781,6 +796,7 @@ impl App {
             }
             if page != Page::Macros {
                 self.macro_editing = None;
+                self.macro_edit_mode = false;
                 self.macro_modal = None;
                 self.macro_delay_modal = None;
                 self.last_macro_editing = false;
@@ -803,13 +819,22 @@ impl App {
         self.goto(next);
     }
 
+    fn page_x(&mut self, ctx: &Context) {
+        if self.page == Page::Fridge {
+            if self.monitor.manual_pid != 0 {
+                self.monitor.clear_manual(&self.settings);
+                self.toast("已切换为自动识别目标", false);
+            } else {
+                self.toast("当前已是自动识别目标（选列表行可手动指定）", false);
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn page_y(&mut self, ctx: &Context) {
         match self.page {
             Page::Home => self.do_refresh(),
-            Page::Fridge => {
-                self.monitor.clear_manual(&self.settings);
-                self.toast("已恢复自动识别目标", false);
-            }
+            Page::Fridge => self.open_fridge_close_confirm(ctx),
             Page::Limiter => {
                 let next = if self.limiter.backend == LimitBackend::BuiltIn {
                     LimitBackend::Rtss
@@ -820,12 +845,96 @@ impl App {
                 self.toast(format!("锁帧引擎已切换为「{}」", next.label()), false);
             }
             Page::Macros => {
-                // Y：在磁贴列表页快速新建一个磁贴并进入编辑（编辑中 / 弹窗时不响应）
+                // Y：在磁贴列表页切换「编辑模式」（上方编辑 / 下方删除；B 退出）
                 if self.macro_editing.is_none() && self.macro_modal.is_none() && self.macro_delay_modal.is_none() && self.recording.is_none() {
-                    self.macro_add_new(ctx);
+                    self.macro_toggle_edit_mode(ctx);
                 }
             }
             Page::Settings => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// 冰箱页当前要关闭的应用：优先列表焦点行，其次当前目标 / 冻结记录 / 第一行。
+    fn fridge_close_target(&self) -> Option<native::WindowEntry> {
+        if let Some(cur) = self.nav.current() {
+            if ids::is_row(cur) {
+                let pid = ids::row_pid(cur);
+                if let Some(e) = self.monitor.entries.iter().find(|e| e.pid == pid) {
+                    return Some(e.clone());
+                }
+            }
+        }
+        // 冰箱顶部卡片优先展示冻结记录：焦点不在列表行时，Y 默认针对这张卡片
+        if let Some(f) = &self.monitor.frozen {
+            return Some(native::WindowEntry {
+                pid: f.pid,
+                name: f.process_name.clone(),
+                title: f.display_name.clone(),
+                exe_path: f.exe_path.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(e) = self.monitor.target() {
+            return Some(e.clone());
+        }
+        self.monitor.entries.first().cloned()
+    }
+
+    fn open_fridge_close_confirm(&mut self, ctx: &Context) {
+        if self.fridge.busy {
+            self.toast("冰箱正在处理中，请稍候再结束任务", true);
+            return;
+        }
+        let Some(target) = self.fridge_close_target() else {
+            self.toast("没有可关闭的应用", true);
+            return;
+        };
+        let own_pid = unsafe { native::GetCurrentProcessId() };
+        if target.pid == 0
+            || target.pid == own_pid
+            || native::is_protected_name(&target.name.to_lowercase())
+        {
+            self.toast("安全保护：拒绝结束系统进程", true);
+            return;
+        }
+        self.fridge_close_confirm = Some(target);
+        self.modal_open_at = Instant::now();
+        ctx.request_repaint();
+    }
+
+    fn cancel_fridge_close(&mut self, ctx: &Context) {
+        if self.fridge_close_confirm.take().is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn confirm_fridge_close(&mut self, ctx: &Context) {
+        let Some(target) = self.fridge_close_confirm.take() else {
+            return;
+        };
+        let pid = target.pid;
+        let title = target.display_title();
+        match native::terminate_process(pid) {
+            Ok(()) => {
+                if self.monitor.frozen.as_ref().map(|f| f.pid == pid).unwrap_or(false) {
+                    let rest: Vec<_> = store::load_frozen()
+                        .into_iter()
+                        .filter(|f| f.pid != pid)
+                        .collect();
+                    store::save_frozen(&rest);
+                }
+                self.limiter.stop_for_closed_pid(pid);
+                self.monitor.refresh(&self.settings, true);
+                self.drain_limiter_toasts();
+                self.nav.reset_base();
+                let f = self.default_focus(Page::Fridge);
+                self.nav.focus(f);
+                self.toast(format!("已结束任务：{}", title), false);
+            }
+            Err(err) => {
+                self.toast(format!("结束任务失败：{}", err), true);
+            }
         }
         ctx.request_repaint();
     }
@@ -967,6 +1076,10 @@ impl App {
 
     /// 每帧轮询长按冻结：鼠标/触屏按住、手柄 A、键盘 Enter/Space 均支持（3 秒）。
     fn poll_freeze_hold(&mut self, ctx: &Context) {
+        if self.fridge_close_confirm.is_some() {
+            self.freeze_hold = None;
+            return;
+        }
         let now = Instant::now();
         if let Some(mut h) = self.freeze_hold.take() {
             let still_valid = self
@@ -1269,7 +1382,11 @@ impl App {
                 PadAction::Right => Some(InputAction::Dir(NavDir::Right)),
                 PadAction::A => Some(InputAction::Accept),
                 PadAction::B => Some(InputAction::Back),
-                PadAction::X => Some(InputAction::Refresh),
+                PadAction::X => Some(if self.page == Page::Fridge {
+                    InputAction::AuxX
+                } else {
+                    InputAction::Refresh
+                }),
                 PadAction::Y => Some(InputAction::AuxY),
                 PadAction::LB => Some(InputAction::PagePrev),
                 PadAction::RB => Some(InputAction::PageNext),
@@ -1285,6 +1402,15 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 冰箱页「结束任务」局部弹窗：A 确认 / B 取消，其它导航与页面切换按键全部屏蔽
+        if self.fridge_close_confirm.is_some() {
+            match ia {
+                InputAction::Accept => self.confirm_fridge_close(ctx),
+                InputAction::Back => self.cancel_fridge_close(ctx),
+                _ => {}
+            }
+            return;
+        }
         match ia {
             InputAction::Dir(d) => {
                 if self.nav.navigate(d) {
@@ -1314,6 +1440,7 @@ impl App {
             }
             InputAction::Back => self.handle_back(ctx),
             InputAction::Refresh => self.do_refresh(),
+            InputAction::AuxX => self.page_x(ctx),
             InputAction::AuxY => self.page_y(ctx),
             InputAction::PagePrev => self.cycle_page(-1),
             InputAction::PageNext => self.cycle_page(1),
@@ -1322,16 +1449,39 @@ impl App {
         }
     }
 
+    /// Esc / 手柄 B：按层级返回上一级；只有最外层（顶层页面）才收起工具箱。
     fn handle_back(&mut self, ctx: &Context) {
         if self.closing {
             return;
         }
-        // hotkey 录制中：Esc / B 只取消录制，不关闭工具箱
+        // 热键录制中：Esc / B 只取消录制，不关闭工具箱
         if self.recording.is_some() {
             self.cancel_recording(ctx);
             return;
         }
-        // Esc / 手柄 B：无论在哪个页面、弹窗还是磁贴编辑页，都直接收起工具箱（不再返回首页）
+        // 冰箱结束任务确认框：B 取消
+        if self.fridge_close_confirm.is_some() {
+            self.cancel_fridge_close(ctx);
+            return;
+        }
+        // 磁贴动作 / 延迟弹窗：B 关闭弹窗，回到动作行
+        if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
+            self.handle_macro_action(ids::MACRO_MODAL_CANCEL, ctx);
+            return;
+        }
+        // 磁贴编辑页：B 返回磁贴列表
+        if self.page == Page::Macros {
+            if self.macro_editing.is_some() {
+                self.handle_macro_action(ids::MACRO_EDIT_BACK, ctx);
+                return;
+            }
+            // 磁贴编辑模式：B 退出编辑模式（恢复普通磁贴）
+            if self.macro_edit_mode {
+                self.macro_exit_edit_mode(ctx);
+                return;
+            }
+        }
+        // 最外层：关闭工具箱面板
         if self.visible {
             self.hide_panel(ctx);
         }
@@ -1426,6 +1576,9 @@ impl App {
             }
             if k(Key::F5) {
                 actions.push(InputAction::Refresh);
+            }
+            if k(Key::X) {
+                actions.push(InputAction::AuxX);
             }
             if k(Key::Y) {
                 actions.push(InputAction::AuxY);
@@ -1618,6 +1771,17 @@ impl App {
         if self.sleep_active {
             return;
         }
+        // 冰箱结束任务确认框打开时：只响应确认 / 取消 / 右上角收起，屏蔽底层控件
+        if self.fridge_close_confirm.is_some() {
+            match id {
+                ids::FRIDGE_CLOSE_OK => self.confirm_fridge_close(ctx),
+                ids::FRIDGE_CLOSE_CANCEL => self.cancel_fridge_close(ctx),
+                ids::PANEL_HIDE => self.hide_panel(ctx),
+                _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
         if self.handle_macro_action(id, ctx) {
             ctx.request_repaint();
             return;
@@ -1644,8 +1808,11 @@ impl App {
             }
             ids::FRIDGE_AUTO => {
                 self.monitor.clear_manual(&self.settings);
-                self.toast("已恢复自动识别目标", false);
+                self.toast("已切换为自动识别目标", false);
             }
+            ids::FRIDGE_CLOSE_OK => self.confirm_fridge_close(ctx),
+            ids::FRIDGE_CLOSE_CANCEL => self.cancel_fridge_close(ctx),
+            ids::MACRO_EDIT_MODE => self.macro_toggle_edit_mode(ctx),
 
             ids::LIMIT_MINUS => {
                 let fps = self.limiter.target_fps - 5;
@@ -2250,6 +2417,8 @@ impl App {
             1
         } else if self.macro_delay_modal.is_some() {
             2
+        } else if self.fridge_close_confirm.is_some() {
+            3
         } else {
             0
         };
@@ -2306,6 +2475,7 @@ impl App {
             || self.recording.is_some()
             || self.macro_modal.is_some()
             || self.macro_delay_modal.is_some()
+            || self.fridge_close_confirm.is_some()
             || self
                 .status
                 .as_ref()

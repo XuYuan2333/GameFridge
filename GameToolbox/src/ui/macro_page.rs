@@ -118,6 +118,56 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 在磁贴列表页切换「编辑模式」：每个磁贴变成上方编辑 / 下方删除两个大按钮。
+    pub fn macro_toggle_edit_mode(&mut self, ctx: &Context) {
+        if self.macro_editing.is_some()
+            || self.macro_modal.is_some()
+            || self.macro_delay_modal.is_some()
+            || self.recording.is_some()
+        {
+            return;
+        }
+        if self.macro_edit_mode {
+            self.macro_exit_edit_mode(ctx);
+            return;
+        }
+        if self.macro_store.macros.is_empty() {
+            self.toast("还没有磁贴，请先点「添加快捷键」或「添加文件」", false);
+            return;
+        }
+        let cur_mid = self.nav.current().and_then(|id| {
+            ids::dyn_off(id, ids::MACRO_TILE_BASE)
+                .or_else(|| ids::dyn_off(id, ids::MACRO_EDIT_BASE))
+                .or_else(|| ids::dyn_off(id, ids::MACRO_DEL_BASE))
+                .map(|v| v as u64)
+        });
+        let mid = cur_mid
+            .filter(|mid| self.macro_store.get(*mid).is_some())
+            .unwrap_or_else(|| self.macro_store.macros[0].id);
+        self.macro_edit_mode = true;
+        self.nav.reset_base();
+        self.nav.focus(ids::macro_edit(mid));
+        self.toast("编辑模式：上方编辑 · 下方删除 · B 退出", false);
+        ctx.request_repaint();
+    }
+
+    /// 退出磁贴编辑模式，焦点回到刚才磁贴的普通整块按钮。
+    pub fn macro_exit_edit_mode(&mut self, ctx: &Context) {
+        let cur_mid = self.nav.current().and_then(|id| {
+            ids::dyn_off(id, ids::MACRO_EDIT_BASE)
+                .or_else(|| ids::dyn_off(id, ids::MACRO_DEL_BASE))
+                .map(|v| v as u64)
+        });
+        self.macro_edit_mode = false;
+        self.nav.reset_base();
+        let target = cur_mid
+            .filter(|mid| self.macro_store.get(*mid).is_some())
+            .map(ids::macro_tile)
+            .unwrap_or_else(|| self.default_focus(Page::Macros));
+        self.nav.focus(target);
+        ctx.request_repaint();
+    }
+
     /// 弹出系统文件选择框，新建一个「文件磁贴」：点击磁贴即用默认程序打开（等价于双击）。
     pub fn macro_add_file(&mut self, ctx: &Context) {
         let Some(path) = self.pick_file_guarded() else {
@@ -129,7 +179,12 @@ impl App {
         self.macro_delay_modal = None;
         self.save_macros(ctx);
         self.nav.reset_base();
-        self.nav.focus(ids::macro_tile(id));
+        let focus_id = if self.macro_edit_mode {
+            ids::macro_edit(id)
+        } else {
+            ids::macro_tile(id)
+        };
+        self.nav.focus(focus_id);
         let title = self
             .macro_store
             .get(id)
@@ -177,9 +232,8 @@ impl App {
             if let Some(idx) = self.macro_modal.take() {
                 self.focus_action_row(idx);
             }
-            if self.macro_delay_modal.take().is_some() {
-                self.nav.reset_base();
-                self.nav.focus(ids::macro_trig_type(0));
+            if let Some((idx, _)) = self.macro_delay_modal.take() {
+                self.focus_action_row(idx);
             }
             ctx.request_repaint();
             return true;
@@ -305,11 +359,20 @@ impl App {
             return true;
         }
         if id == ids::MACRO_EDIT_BACK {
-            self.macro_editing = None;
+            let prev_mid = self.macro_editing.take();
             self.macro_modal = None;
             self.macro_delay_modal = None;
             self.nav.reset_base();
-            let f = self.default_focus(Page::Macros);
+            let f = match prev_mid {
+                Some(mid) if self.macro_store.get(mid).is_some() => {
+                    if self.macro_edit_mode {
+                        ids::macro_edit(mid)
+                    } else {
+                        ids::macro_tile(mid)
+                    }
+                }
+                _ => self.default_focus(Page::Macros),
+            };
             self.nav.focus(f);
             ctx.request_repaint();
             return true;
@@ -375,12 +438,24 @@ impl App {
                 if self.macro_editing == Some(mid) {
                     self.macro_editing = None;
                 }
+                if self.macro_store.macros.is_empty() {
+                    self.macro_edit_mode = false;
+                }
                 self.save_macros(ctx);
-                let next = idx
-                    .map(|i| i.min(self.macro_store.macros.len().saturating_sub(1)))
-                    .and_then(|i| self.macro_store.macros.get(i))
-                    .map(|m| ids::macro_tile(m.id))
-                    .unwrap_or(ids::MACRO_ADD);
+                let next = if self.macro_store.macros.is_empty() {
+                    ids::MACRO_ADD
+                } else {
+                    let next_mid = idx
+                        .map(|i| i.min(self.macro_store.macros.len().saturating_sub(1)))
+                        .and_then(|i| self.macro_store.macros.get(i))
+                        .map(|m| m.id)
+                        .unwrap_or(self.macro_store.macros[0].id);
+                    if self.macro_edit_mode {
+                        ids::macro_edit(next_mid)
+                    } else {
+                        ids::macro_tile(next_mid)
+                    }
+                };
                 self.nav.reset_base();
                 self.nav.focus(next);
                 self.toast("已删除磁贴", false);
@@ -567,16 +642,35 @@ impl App {
             self.pending_actions.push(ids::MACRO_ADD_FILE);
         }
 
-        // 说明行
+        // 说明行 + 右侧「编辑 / 完成」入口（触摸/鼠标也能进入编辑模式；手柄 Y 同效）
         let hint_y = body.top() + 54.0;
+        let edit_mode = self.macro_edit_mode;
+        let mode_rect = Rect::from_min_size(Pos2::new(body.right() - 88.0, hint_y - 15.0), egui::vec2(88.0, 30.0));
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::MACRO_EDIT_MODE,
+            mode_rect,
+            !self.macro_store.macros.is_empty(),
+            if edit_mode { BtnKind::Amber } else { BtnKind::Ghost },
+            Some("tune"),
+            if edit_mode { "完成" } else { "编辑" },
+        ) {
+            self.pending_actions.push(ids::MACRO_EDIT_MODE);
+        }
         text_elided(
             &p,
             Pos2::new(body.left() + 2.0, hint_y),
             Align2::LEFT_CENTER,
-            "点磁贴立即执行 · 文件磁贴点击 = 双击打开 · 右下角编辑",
+            if edit_mode {
+                "编辑模式：上方编辑 · 下方删除 · B 退出"
+            } else {
+                "点磁贴立即执行 · Y 或右上「编辑」进入编辑"
+            },
             prop(9.0),
-            TEXT3,
-            cw - 4.0,
+            if edit_mode { AMBER } else { TEXT3 },
+            (cw - 98.0).max(60.0),
         );
 
         let tiles_top = body.top() + 74.0;
@@ -654,24 +748,83 @@ impl App {
                 let main_id = ids::macro_tile(m.id);
                 let del_id = ids::macro_del(m.id);
                 let edit_id = ids::macro_edit(m.id);
-                let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 34.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
-                let edit_rect = Rect::from_min_size(Pos2::new(rr.right() - 66.0, rr.bottom() - 34.0), egui::vec2(58.0, 28.0));
+                let is_file = macros::is_file_macro(m);
+                let title = macros::macro_title(m);
+
+                // 编辑模式：磁贴变成 上方「编辑」/ 下方「删除」两个大按钮，避免误触执行
+                if edit_mode {
+                    let child_focused = self
+                        .nav
+                        .current()
+                        .map(|c| c == edit_id || c == del_id)
+                        .unwrap_or(false);
+                    let border = if child_focused {
+                        FOCUS_BORDER
+                    } else if hover_in_view {
+                        BORDER_LIGHT
+                    } else {
+                        BORDER
+                    };
+                    clipped.rect(rr, Rounding::same(11.0), CARD2, Stroke::new(1.0_f32, border));
+
+                    // 顶部小标题，标明这个磁贴是哪个
+                    draw_icon(
+                        &clipped,
+                        if is_file { "folder" } else { "bolt" },
+                        Pos2::new(rr.left() + 16.0, rr.top() + 13.5),
+                        5.2,
+                        if is_file { PURPLE } else { BLUE },
+                        1.6,
+                    );
+                    text_elided(
+                        &clipped,
+                        Pos2::new(rr.left() + 27.0, rr.top() + 13.5),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        bold(10.3),
+                        TEXT2,
+                        (rr.width() - 39.0).max(30.0),
+                    );
+
+                    let bx = rr.left() + 6.0;
+                    let bw_tile = rr.width() - 12.0;
+                    let edit_rect = Rect::from_min_size(Pos2::new(bx, rr.top() + 25.0), egui::vec2(bw_tile, 40.0));
+                    let del_rect = Rect::from_min_size(Pos2::new(bx, rr.top() + 69.0), egui::vec2(bw_tile, 40.0));
+                    if button(
+                        ui,
+                        &clipped,
+                        &mut self.nav,
+                        edit_id,
+                        edit_rect,
+                        true,
+                        BtnKind::Soft,
+                        Some("tune"),
+                        "编辑",
+                    ) {
+                        self.pending_actions.push(edit_id);
+                    }
+                    if button(
+                        ui,
+                        &clipped,
+                        &mut self.nav,
+                        del_id,
+                        del_rect,
+                        true,
+                        BtnKind::Danger,
+                        Some("minus"),
+                        "删除",
+                    ) {
+                        self.pending_actions.push(del_id);
+                    }
+                    continue;
+                }
+
                 let resp = ui.interact(rr, Id::new(main_id), Sense::click());
                 let focused = self.nav.register(main_id, rr);
                 let hovered = hover_in_view && resp.hovered();
                 if resp.clicked() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if del_rect.contains(pos) {
-                            self.nav.focus(del_id);
-                            self.pending_actions.push(del_id);
-                        } else if edit_rect.contains(pos) {
-                            self.nav.focus(edit_id);
-                            self.pending_actions.push(edit_id);
-                        } else {
-                            self.nav.focus(main_id);
-                            self.pending_actions.push(main_id);
-                        }
-                    }
+                    self.nav.focus(main_id);
+                    self.pending_actions.push(main_id);
                 }
 
                 let fill = if hovered || focused { CARD_HOVER } else { CARD2 };
@@ -685,7 +838,6 @@ impl App {
                 clipped.rect(rr, Rounding::same(11.0), fill, Stroke::new(1.0_f32, border));
 
                 // 左上图标块 + 标题（文件磁贴显示文件名）
-                let is_file = macros::is_file_macro(m);
                 let it = Rect::from_min_size(Pos2::new(rr.left() + 12.0, rr.top() + 12.0), egui::vec2(34.0, 34.0));
                 clipped.rect_filled(it, Rounding::same(9.0), if is_file { PURPLE_BG } else { BLUE_BG });
                 draw_icon(
@@ -696,7 +848,6 @@ impl App {
                     if is_file { PURPLE } else { BLUE },
                     1.8,
                 );
-                let title = macros::macro_title(m);
                 text_elided(
                     &clipped,
                     Pos2::new(rr.left() + 54.0, rr.top() + 29.0),
@@ -704,7 +855,7 @@ impl App {
                     &title,
                     bold(13.0),
                     TEXT,
-                    rr.width() - 54.0 - 36.0,
+                    rr.width() - 54.0 - 12.0,
                 );
 
                 // 触发方式描述
@@ -746,43 +897,6 @@ impl App {
                         TEXT3,
                     );
                 }
-
-                // 右上角删除「−」
-                let dresp = ui.interact(del_rect, Id::new(del_id), Sense::click());
-                let dfocus = self.nav.register(del_id, del_rect);
-                let dhover = pointer.map(|pos| del_rect.contains(pos) && pos.y >= tiles_top && pos.y <= view_bottom).unwrap_or(false);
-                if dhover || dfocus {
-                    clipped.rect_filled(del_rect, Rounding::same(8.0), if dhover { RED_BG } else { CARD3 });
-                }
-                draw_icon(&clipped, "minus", del_rect.center(), 6.2, if dhover || dfocus { RED } else { TEXT3 }, 2.1);
-                if dresp.clicked() {
-                    self.nav.focus(del_id);
-                    self.pending_actions.push(del_id);
-                }
-                focus_ring(ui, &clipped, del_id, del_rect, 8.0, dfocus);
-
-                // 右下角编辑
-                let eresp = ui.interact(edit_rect, Id::new(edit_id), Sense::click());
-                let efocus = self.nav.register(edit_id, edit_rect);
-                let ehover = pointer.map(|pos| edit_rect.contains(pos) && pos.y >= tiles_top && pos.y <= view_bottom).unwrap_or(false);
-                clipped.rect(
-                    edit_rect,
-                    Rounding::same(8.0),
-                    if ehover || efocus { CARD3 } else { CARD },
-                    Stroke::new(1.0_f32, if efocus { FOCUS_BORDER } else { BORDER }),
-                );
-                clipped.text(
-                    edit_rect.center() + egui::vec2(0.0, 0.5),
-                    Align2::CENTER_CENTER,
-                    "编辑",
-                    prop(9.2),
-                    if ehover || efocus { TEXT } else { TEXT2 },
-                );
-                if eresp.clicked() {
-                    self.nav.focus(edit_id);
-                    self.pending_actions.push(edit_id);
-                }
-                focus_ring(ui, &clipped, edit_id, edit_rect, 8.0, efocus);
 
                 focus_ring(ui, &clipped, main_id, rr, 11.0, focused);
             }

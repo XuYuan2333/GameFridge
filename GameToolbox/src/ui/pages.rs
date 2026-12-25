@@ -49,6 +49,43 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
     clicked
 }
 
+/// 冰箱结束任务确认弹窗内的按钮（不参与焦点导航，键盘/手柄由 A 确认、B 取消直接处理）。
+fn modal_confirm_button(
+    ui: &Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    id: u64,
+    label: &str,
+    danger: bool,
+) -> bool {
+    let resp = ui.interact(rect, Id::new(id), Sense::click());
+    let hover = anim_bool(ui.ctx(), Id::new(("fridge_modal_hover", id)), resp.hovered(), 0.08);
+    let pressed = resp.is_pointer_button_down_on();
+    let dr = rect.shrink(if pressed { 1.2 } else { 0.0 });
+    let (fill, border, fg) = if danger {
+        (
+            mix(ROG_RED, Color32::WHITE, 0.14 * hover),
+            Color32::TRANSPARENT,
+            Color32::from_rgb(0xFF, 0xF6, 0xF7),
+        )
+    } else {
+        (
+            mix(CARD2, CARD_HOVER, hover),
+            BORDER_LIGHT,
+            TEXT,
+        )
+    };
+    p.rect(dr, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+    p.text(
+        Pos2::new(dr.center().x, dr.center().y + 0.5),
+        Align2::CENTER_CENTER,
+        label,
+        bold(13.2),
+        fg,
+    );
+    resp.clicked()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hotkey_row(
     ui: &Ui,
@@ -438,12 +475,29 @@ impl App {
             if button(ui, &p, &mut self.nav, ids::FRIDGE_AUTO, auto_btn, true, BtnKind::Ghost, None, "恢复自动") {
                 self.pending_actions.push(ids::FRIDGE_AUTO);
             }
+            text_elided(
+                &p,
+                Pos2::new(auto_btn.left() - 10.0, sec_y),
+                Align2::RIGHT_CENTER,
+                "X 切换自动 · Y 结束任务",
+                prop(9.2),
+                TEXT3,
+                (auto_btn.left() - 10.0 - body.left() - 2.0).max(40.0),
+            );
         } else {
             let rf = Rect::from_min_size(Pos2::new(body.right() - 78.0, sec_y - 16.0), egui::vec2(78.0, 30.0));
             if button(ui, &p, &mut self.nav, ids::FRIDGE_REFRESH, rf, true, BtnKind::Ghost, None, "刷新") {
                 self.pending_actions.push(ids::FRIDGE_REFRESH);
             }
-            p.text(Pos2::new(rf.left() - 10.0, sec_y), Align2::RIGHT_CENTER, "点按列表切换目标", prop(9.2), TEXT3);
+            text_elided(
+                &p,
+                Pos2::new(rf.left() - 10.0, sec_y),
+                Align2::RIGHT_CENTER,
+                "A 选目标 · X 自动 · Y 结束任务",
+                prop(9.2),
+                TEXT3,
+                (rf.left() - 10.0 - body.left() - 2.0).max(40.0),
+            );
         }
 
         // 列表
@@ -577,6 +631,118 @@ impl App {
                 view_h,
                 total_h,
             );
+        }
+
+        if self.fridge_close_confirm.is_some() {
+            self.freeze_rect = None;
+            self.draw_fridge_close_modal(ui, body);
+        }
+    }
+
+    /// 冰箱页「结束任务」局部确认弹窗：A 确认强制结束进程，B 取消。
+    fn draw_fridge_close_modal(&mut self, ui: &mut Ui, area: Rect) {
+        let Some(target) = self.fridge_close_confirm.clone() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let cw = (area.width() - 24.0).max(300.0);
+        let card_h = 268.0;
+        let t = if animations_enabled() && self.modal_kind == 3 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
+        let frozen = self
+            .monitor
+            .frozen
+            .as_ref()
+            .map(|f| f.pid == target.pid)
+            .unwrap_or(false);
+        let title = target.display_title();
+        let name = if target.name.is_empty() {
+            "未知进程".to_string()
+        } else {
+            target.name.clone()
+        };
+        let mut clicks: Vec<u64> = Vec::new();
+        egui::Area::new(egui::Id::new("fridge_close_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(area.min)
+            .show(&ctx, |ui| {
+                ui.set_min_size(area.size());
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    area,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
+                );
+                // 吃掉底层点击
+                let _ = ui.interact(area, egui::Id::new(0x24FF_FFF0u64), Sense::click());
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(RED, 190)));
+
+                let it = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 18.0), egui::vec2(44.0, 44.0));
+                p.rect_filled(it, Rounding::same(10.0), RED_BG);
+                draw_icon(&p, "exit", it.center(), 10.5, RED, 2.0);
+                p.text(Pos2::new(card.left() + 74.0, card.top() + 32.0), Align2::LEFT_CENTER, "结束任务？", bold(16.0), TEXT);
+                p.text(Pos2::new(card.right() - 18.0, card.top() + 32.0), Align2::RIGHT_CENTER, "A 确认 · B 取消", prop(9.2), TEXT3);
+                p.text(Pos2::new(card.left() + 74.0, card.top() + 52.0), Align2::LEFT_CENTER, "将强制结束该应用的进程", prop(9.4), TEXT3);
+
+                let info = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 80.0), egui::vec2(cw - 36.0, 66.0));
+                p.rect(info, Rounding::same(9.0), CARD2, Stroke::new(1.0_f32, BORDER));
+                text_elided(
+                    &p,
+                    Pos2::new(info.left() + 12.0, info.top() + 23.0),
+                    Align2::LEFT_CENTER,
+                    &title,
+                    bold(12.8),
+                    TEXT,
+                    info.width() - 24.0,
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(info.left() + 12.0, info.top() + 46.0),
+                    Align2::LEFT_CENTER,
+                    &format!("{} · PID {}", name, target.pid),
+                    prop(9.6),
+                    TEXT2,
+                    info.width() - 24.0,
+                );
+
+                let warning = if frozen {
+                    "该应用当前在冰箱中冻结，结束任务会直接终止它且无法恢复。"
+                } else {
+                    "未保存的内容会丢失，操作不可撤销。"
+                };
+                text_elided(
+                    &p,
+                    Pos2::new(card.left() + 18.0, card.top() + 169.0),
+                    Align2::LEFT_CENTER,
+                    warning,
+                    prop(9.6),
+                    AMBER,
+                    cw - 36.0,
+                );
+
+                let bw = (cw - 36.0 - 8.0) / 2.0;
+                let btn_y = card.top() + 204.0;
+                let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, btn_y), egui::vec2(bw, 44.0));
+                let ok = Rect::from_min_size(Pos2::new(cancel.right() + 8.0, btn_y), egui::vec2(bw, 44.0));
+                if modal_confirm_button(ui, &p, cancel, ids::FRIDGE_CLOSE_CANCEL, "B  取消", false) {
+                    clicks.push(ids::FRIDGE_CLOSE_CANCEL);
+                }
+                if modal_confirm_button(ui, &p, ok, ids::FRIDGE_CLOSE_OK, "A  确认结束", true) {
+                    clicks.push(ids::FRIDGE_CLOSE_OK);
+                }
+            });
+        for cid in clicks {
+            self.pending_actions.push(cid);
         }
     }
 
@@ -922,8 +1088,8 @@ impl App {
         panel_card(&p, tips_card, CARD2, BORDER);
         p.text(Pos2::new(tips_card.left() + 14.0, tips_card.top() + 20.0), Align2::LEFT_CENTER, "掌机操作提示", bold(10.8), TEXT3);
         let tips = [
-            "十字键 移动焦点 · A 确认 · B / Esc / 点面板外 直接关闭".to_string(),
-            "LB / RB 切页 · Y 快捷操作 · 开始键 进设置".to_string(),
+            "十字键 移动焦点 · A 确认 · B 返回上一级（最外层才关闭）".to_string(),
+            "冰箱：X 切换自动 · Y 结束任务 · 磁贴：Y 编辑 / B 退出".to_string(),
             format!(
                 "呼出：{} / 手柄 {}（也可点托盘）",
                 self.settings.panel_hotkey_text(),

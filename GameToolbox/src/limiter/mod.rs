@@ -294,6 +294,18 @@ impl FrameLimiter {
         }
     }
 
+    /// 冰箱页「结束任务」关闭了正在锁帧的游戏：先恢复锁帧运行时，避免内置引擎报“不再响应”。
+    pub fn stop_for_closed_pid(&mut self, pid: u32) {
+        if !self.active || self.active_pid != pid {
+            return;
+        }
+        let title = self.active_title.clone();
+        self.stop_runtime();
+        if !title.is_empty() {
+            self.notify(format!("「{}」已关闭，锁帧已停止", title), false);
+        }
+    }
+
     // ------------------------------------------------------------ 启动流程
 
     fn begin_start(&mut self, target: WindowEntry, auto: bool, settings: &mut Settings) {

@@ -16,6 +16,7 @@ pub type LRESULT = isize;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 // ---------------- 权限位 ----------------
+pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 pub const PROCESS_SET_QUOTA: u32 = 0x0100;
 pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -209,6 +210,7 @@ pub struct MSG {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    pub fn TerminateProcess(h: HANDLE, exit_code: u32) -> BOOL;
     pub fn GetCurrentThreadId() -> u32;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, size: *mut u32) -> BOOL;
@@ -501,6 +503,41 @@ pub fn process_start_ticks(pid: u32) -> Option<i64> {
             None
         } else {
             c.value().checked_add(EPOCH_DIFF as u64).map(|v| v as i64)
+        }
+    }
+}
+
+/// 结束任务（等价任务管理器「结束任务」）：TerminateProcess 并短暂等待进程退出。
+pub fn terminate_process(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("无效的进程 PID。".into());
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            let e = GetLastError();
+            // Win32 87 = ERROR_INVALID_PARAMETER：进程已经不存在，按已结束处理
+            if e == 87 {
+                return Ok(());
+            }
+            return Err(format!(
+                "无法获取进程句柄（Win32={}），可能需要管理员权限。",
+                e
+            ));
+        }
+        let ok = TerminateProcess(h, 1);
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        if ok != 0 {
+            WaitForSingleObject(h, 1500);
+        }
+        CloseHandle(h);
+        if ok == 0 {
+            Err(format!(
+                "结束任务失败（Win32={}），可能需要管理员权限。",
+                err
+            ))
+        } else {
+            Ok(())
         }
     }
 }

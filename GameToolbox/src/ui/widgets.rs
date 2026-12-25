@@ -10,6 +10,7 @@ pub enum BtnKind {
     Soft,
     Ghost,
     Amber,
+    Danger,
 }
 
 /// 圆角按钮（自绘背景 + 图标 + 文字 + 焦点环）。返回是否被点击。
@@ -43,6 +44,11 @@ pub fn button(
         BtnKind::Soft => (CARD3, TEXT, BORDER_LIGHT),
         BtnKind::Ghost => (CARD2, TEXT, BORDER),
         BtnKind::Amber => (AMBER, Color32::from_rgb(0x1B, 0x12, 0x02), Color32::TRANSPARENT),
+        BtnKind::Danger => (
+            mix(CARD2, ROG_RED, 0.28),
+            Color32::from_rgb(0xFF, 0xF1, 0xF2),
+            alpha(ROG_RED, 175),
+        ),
     };
     let hover_t = anim_bool(ui.ctx(), Id::new(("btn_hover", id)), hovered, 0.10);
     let press_t = anim_bool(
