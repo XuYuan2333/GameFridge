@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 
-namespace GameFridge;
+namespace GameToolbox;
+
+internal enum PadAction { Up, Down, Left, Right, A, B, X, Y, Start, Back, LB, RB }
 
 internal struct PadState
 {

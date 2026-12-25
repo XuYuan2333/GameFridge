@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace GameFridge;
+namespace GameToolbox;
 
 /// <summary>扫描得到的一个"可冻结的窗口进程"。</summary>
 internal sealed class WindowEntry

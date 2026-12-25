@@ -3,7 +3,7 @@ using System.Linq;
 using System.IO;
 using System.Diagnostics;
 
-namespace GameFridge;
+namespace GameToolbox;
 
 internal static class Fridge
 {

@@ -1,8 +1,9 @@
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using GameToolbox.UI;
 
-namespace GameFridge;
+namespace GameToolbox;
 
 internal static class Program
 {
@@ -12,17 +13,16 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        using (var mutex = new Mutex(true, "GameFridge_SingleInstance_9F2A31", out bool created))
+        using (var mutex = new Mutex(true, "GameToolbox_SingleInstance_9F2A31", out bool created))
         {
             if (!created)
             {
-                MessageBox.Show("GameFridge 已经在运行了，请在任务栏中找到它的窗口。", "GameFridge",
+                MessageBox.Show("游戏工具箱已经在运行了，请在任务栏中找到它的窗口。", "游戏工具箱",
                     MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
             try { SetProcessDPIAware(); } catch { }
-            try { System.Windows.Forms.Application.EnableVisualStyles(); } catch { }
 
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
             var window = new MainWindow();

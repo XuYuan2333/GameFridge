@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace GameFridge;
+namespace GameToolbox;
 
 /// <summary>
 /// 极简 WASAPI（Core Audio）按进程会话静音。只作用于默认播放设备上的该 PID 会话，

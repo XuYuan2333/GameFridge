@@ -5,14 +5,16 @@
     <TargetFramework>net48</TargetFramework>
     <LangVersion>10.0</LangVersion>
     <Nullable>annotations</Nullable>
-    <AssemblyName>GameFridge</AssemblyName>
-    <RootNamespace>GameFridge</RootNamespace>
+    <AssemblyName>GameToolbox</AssemblyName>
+    <RootNamespace>GameToolbox</RootNamespace>
     <DebugType>none</DebugType>
     <Optimize>true</Optimize>
-    <Version>2.1.0</Version>
-    <AssemblyVersion>2.1.0.0</AssemblyVersion>
-    <FileVersion>2.1.0.0</FileVersion>
-    <Product>GameFridge</Product>
+    <Version>3.0.0</Version>
+    <AssemblyVersion>3.0.0.0</AssemblyVersion>
+    <FileVersion>3.0.0.0</FileVersion>
+    <Product>GameToolbox 游戏工具箱</Product>
+    <Company>GameToolbox</Company>
+    <Description>面向 Windows 掌机的游戏工具箱：游戏冰箱 + 帧率锁定</Description>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
     <GenerateSupportedRuntime>false</GenerateSupportedRuntime>
@@ -30,6 +32,11 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\gtlimiter_x64.dll" LogicalName="GameToolbox.Resources.gtlimiter_x64.dll" />
+    <EmbeddedResource Include="Resources\gtlimiter_x86.dll" LogicalName="GameToolbox.Resources.gtlimiter_x86.dll" />
   </ItemGroup>
 
 </Project>
