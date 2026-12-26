@@ -922,6 +922,8 @@ impl App {
         let mut show_mhz = self.cpu_freq_drag.unwrap_or(sel_mhz);
         let all_cores = self.cpu_tune.all_cores();
         let running = self.cpu_tune.is_tuning();
+        let live = self.cpu_tune.live_view();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(420));
 
         // ---------- 当前目标 / 状态卡片 ----------
         let card = Rect::from_min_size(body.min, egui::vec2(cw, 106.0));
@@ -1216,7 +1218,7 @@ impl App {
             self.pending_actions.push(ids::CPU_RETUNE);
         }
 
-        // ---------- 当前数值卡片 ----------
+        // ---------- 实时生效卡片（读取系统当前实际参数） ----------
         let st_top = retune_rect.bottom() + 10.0;
         let st_card = Rect::from_min_size(Pos2::new(body.left(), st_top), egui::vec2(cw, (body.bottom() - st_top).max(116.0)));
         panel_card(
@@ -1232,52 +1234,112 @@ impl App {
             crate::cpu_tune::CpuMode::Unavailable => RED,
             _ => TEXT3,
         };
-        let y0 = st_card.top() + ((st_card.height() - 100.0) / 2.0).max(8.0);
-        p.circle_filled(Pos2::new(st_card.left() + 18.0, y0 + 16.0), 4.5, st_color);
+        let top_y = st_card.top() + 18.0;
+        p.circle_filled(Pos2::new(st_card.left() + 18.0, top_y), 4.5, st_color);
         text_elided(
             &p,
-            Pos2::new(st_card.left() + 31.0, y0 + 16.0),
+            Pos2::new(st_card.left() + 31.0, top_y),
             Align2::LEFT_CENTER,
             &status,
             bold(12.0),
             if mode == crate::cpu_tune::CpuMode::Unavailable { RED } else { TEXT },
-            st_card.width() - 46.0,
+            st_card.width() - 140.0,
         );
-        let mid_y = y0 + 60.0;
-        let half = st_card.width() / 2.0;
-        p.text(
-            Pos2::new(st_card.left() + 18.0, mid_y),
-            Align2::LEFT_CENTER,
-            format!("{} 核", sel_cores),
-            bold(24.0),
-            if has_target { TEXT } else { TEXT3 },
-        );
-        let card_freq_txt = if show_mhz == 0 {
-            "不限".to_string()
+        // 右侧实时状态标签：优先提示核心未生效，其次限频是否生效
+        let core_bad = has_target
+            && sel_cores < all_cores
+            && live.cores > 0
+            && live.cores != sel_cores;
+        let (tag_txt, tag_bg, tag_fg): (&str, Color32, Color32) = if !has_target {
+            ("待机", CARD3, TEXT2)
+        } else if core_bad {
+            ("核心未生效", RED_BG, RED)
+        } else if live.target_mhz == 0 {
+            ("不限频", CARD3, TEXT2)
+        } else if live.limit_ok {
+            ("限频生效", GREEN_BG, GREEN)
         } else {
-            format!("{:.1} GHz", show_mhz as f64 / 1000.0)
+            ("限频未生效", RED_BG, RED)
         };
-        p.text(
-            Pos2::new(st_card.left() + half + 6.0, mid_y),
-            Align2::LEFT_CENTER,
-            &card_freq_txt,
-            bold(24.0),
-            if has_target { TEXT } else { TEXT3 },
+        pill(
+            &p,
+            Pos2::new(st_card.right() - 14.0, top_y),
+            Align2::RIGHT_CENTER,
+            tag_txt,
+            tag_bg,
+            tag_fg,
+            9.2,
         );
-        p.text(
-            Pos2::new(st_card.left() + 18.0, mid_y + 25.0),
+
+        let big_y = st_card.top() + 54.0;
+        let lab_y = big_y + 24.0;
+        let col_l = st_card.left() + 16.0;
+        let col_m = st_card.center().x;
+        let col_r = st_card.right() - 16.0;
+        let ghz = |mhz: u32| -> String {
+            if mhz == 0 { "--".to_string() } else { format!("{:.2} GHz", mhz as f64 / 1000.0) }
+        };
+        // 生效核心
+        let cores_txt = if has_target && live.cores > 0 {
+            format!("{} 核", live.cores)
+        } else {
+            "--".to_string()
+        };
+        p.text(Pos2::new(col_l, big_y), Align2::LEFT_CENTER, &cores_txt, bold(20.0), if has_target { TEXT } else { TEXT3 });
+        p.text(Pos2::new(col_l, lab_y), Align2::LEFT_CENTER, "生效核心", prop(9.8), TEXT3);
+        // 实时最高频率
+        let cur_txt = if live.current_max_mhz > 0 { ghz(live.current_max_mhz) } else { "--".to_string() };
+        let cur_color = if has_target && live.target_mhz > 0 && !live.limit_ok { RED } else if has_target { TEXT } else { TEXT3 };
+        p.text(Pos2::new(col_m, big_y), Align2::CENTER_CENTER, &cur_txt, bold(20.0), cur_color);
+        p.text(Pos2::new(col_m, lab_y), Align2::CENTER_CENTER, "实时最高", prop(9.8), TEXT3);
+        // Windows 当前生效的频率上限
+        let lim_txt = if live.limit_mhz > 0 { ghz(live.limit_mhz) } else { "--".to_string() };
+        p.text(Pos2::new(col_r, big_y), Align2::RIGHT_CENTER, &lim_txt, bold(20.0), if has_target { TEXT } else { TEXT3 });
+        p.text(Pos2::new(col_r, lab_y), Align2::RIGHT_CENTER, "当前上限", prop(9.8), TEXT3);
+
+        // 底部一行：实际 CPU 列表 + 目标/未生效原因
+        let foot_y = st_card.bottom() - 16.0;
+        let cpu_txt = if has_target && !live.cpu_list.is_empty() {
+            live.cpu_list.clone()
+        } else {
+            "--".to_string()
+        };
+        text_elided(
+            &p,
+            Pos2::new(col_l, foot_y),
             Align2::LEFT_CENTER,
-            "核心",
+            &cpu_txt,
             prop(10.0),
-            TEXT3,
+            TEXT2,
+            st_card.width() * 0.5 - 20.0,
         );
-        p.text(
-            Pos2::new(st_card.left() + half + 6.0, mid_y + 25.0),
-            Align2::LEFT_CENTER,
-            "最高频率",
-            prop(10.0),
-            TEXT3,
-        );
+        let foot_right = if !has_target {
+            String::new()
+        } else if live.target_mhz == 0 {
+            "目标 不限".to_string()
+        } else if !live.limit_ok {
+            let why = if !live.overlay_ok {
+                "电源模式覆盖"
+            } else if !live.plan_ok {
+                "方案被切走"
+            } else {
+                "系统未接受"
+            };
+            format!("目标 {:.1} GHz · {}", live.target_mhz as f64 / 1000.0, why)
+        } else {
+            format!("目标 {:.1} GHz", live.target_mhz as f64 / 1000.0)
+        };
+        if !foot_right.is_empty() {
+            text_elided(
+                &p,
+                Pos2::new(col_r, foot_y),
+                Align2::RIGHT_CENTER,
+                &foot_right,
+                prop(10.0),
+                if !live.limit_ok && live.target_mhz > 0 { RED } else { TEXT2 },
+                st_card.width() * 0.58,
+            );
+        }
     }
 
     // ============================================================ 设置

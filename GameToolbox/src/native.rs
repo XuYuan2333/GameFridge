@@ -287,6 +287,8 @@ extern "system" {
     pub fn GetTickCount() -> u32;
     pub fn GetCurrentProcessId() -> u32;
     pub fn GetCurrentProcess() -> HANDLE;
+    pub fn GetActiveProcessorCount(group: u16) -> u32;
+    fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> BOOL;
     pub fn LoadLibraryW(path: *const u16) -> HANDLE;
     pub fn GetModuleHandleW(name: *const u16) -> HANDLE;
     pub fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut c_void;
@@ -302,6 +304,13 @@ extern "system" {
         info: *mut c_void,
         len: u32,
         ret: *mut u32,
+    ) -> i32;
+    pub fn NtPowerInformation(
+        information_level: u32,
+        input_buffer: *mut c_void,
+        input_length: u32,
+        output_buffer: *mut c_void,
+        output_length: u32,
     ) -> i32;
 }
 
@@ -1111,6 +1120,28 @@ pub fn reg_read_hklm(subkey: &str, value_name: &str) -> Option<String> {
     reg_read(HKEY_LOCAL_MACHINE, subkey, value_name)
 }
 
+pub fn reg_read_hklm_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    unsafe {
+        let mut val: u32 = 0;
+        let mut size = 4u32;
+        let rc = RegGetValueW(
+            HKEY_LOCAL_MACHINE as HANDLE,
+            wide(subkey).as_ptr(),
+            wide(value_name).as_ptr(),
+            0x0000_0010, // RRF_RT_REG_DWORD
+            std::ptr::null_mut(),
+            &mut val as *mut u32 as *mut c_void,
+            &mut size,
+        );
+        if rc == 0 && val > 0 { Some(val) } else { None }
+    }
+}
+
+/// CPU 标称频率（MHz），来自注册表 ~MHz（Z1 Extreme 约 3300）。
+pub fn nominal_cpu_mhz() -> Option<u32> {
+    reg_read_hklm_dword("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz")
+}
+
 pub fn reg_read_hkcu(subkey: &str, value_name: &str) -> Option<String> {
     reg_read(HKEY_CURRENT_USER, subkey, value_name)
 }
@@ -1707,6 +1738,7 @@ extern "system" {
         system_mask: *mut usize,
     ) -> BOOL;
     fn SetProcessAffinityMask(h_process: HANDLE, process_mask: usize) -> BOOL;
+    fn SetThreadAffinityMask(h_thread: HANDLE, thread_mask: usize) -> usize;
     fn GetLogicalProcessorInformationEx(
         relationship_type: u32,
         buffer: *mut c_void,
@@ -1781,6 +1813,7 @@ pub fn physical_core_masks() -> Vec<u64> {
             }
         }
     }
+    masks.sort_unstable_by_key(|m| m.trailing_zeros());
     masks
 }
 
@@ -1802,6 +1835,276 @@ pub fn get_process_affinity(pid: u32) -> Option<usize> {
         let ok = GetProcessAffinityMask(h, &mut pm, &mut sm);
         CloseHandle(h);
         if ok != 0 { Some(pm) } else { None }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPowerInformation {
+    number: u32,
+    max_mhz: u32,
+    current_mhz: u32,
+    mhz_limit: u32,
+    max_idle_state: u32,
+    current_idle_state: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuPowerSnapshot {
+    pub logical: usize,
+    pub avg_current_mhz: u32,
+    pub max_current_mhz: u32,
+    pub max_limit_mhz: u32,
+    pub max_clock_mhz: u32,
+}
+
+/// 读取 Windows 电源管理器当前各逻辑处理器的实时频率与当前生效频率上限（NtPowerInformation ProcessorInformation）。
+pub fn cpu_power_info() -> Option<CpuPowerSnapshot> {
+    unsafe {
+        let mut n = GetActiveProcessorCount(0xFFFF) as usize;
+        if n == 0 || n > 512 {
+            n = 64;
+        }
+        let mut buf = vec![ProcessorPowerInformation::default(); n];
+        let bytes = (n * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
+        let st = NtPowerInformation(
+            11, // ProcessorInformation
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            bytes,
+        );
+        if st < 0 {
+            return None;
+        }
+        let mut sum: u64 = 0;
+        let mut max_cur = 0u32;
+        let mut max_lim = 0u32;
+        let mut max_clk = 0u32;
+        let mut got = 0usize;
+        for p in &buf {
+            if p.max_mhz == 0 && p.current_mhz == 0 && p.mhz_limit == 0 {
+                continue;
+            }
+            got += 1;
+            sum += p.current_mhz as u64;
+            max_cur = max_cur.max(p.current_mhz);
+            max_lim = max_lim.max(p.mhz_limit);
+            max_clk = max_clk.max(p.max_mhz);
+        }
+        if got == 0 {
+            return None;
+        }
+        Some(CpuPowerSnapshot {
+            logical: got,
+            avg_current_mhz: (sum / got as u64) as u32,
+            max_current_mhz: max_cur,
+            max_limit_mhz: max_lim,
+            max_clock_mhz: max_clk,
+        })
+    }
+}
+
+/// 把进程里所有已存在线程的亲和性一并改掉（游戏引擎常会给渲染/工作线程单独设亲和性，覆盖进程级掩码）。
+/// 返回成功设置的线程数；失败的线程（正在退出等）直接忽略。
+pub fn set_process_affinity_all_threads(pid: u32, mask: usize) -> Result<usize, String> {
+    if pid == 0 || mask == 0 {
+        return Err("无效的进程或亲和性掩码".into());
+    }
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            let e = GetLastError();
+            return Err(format!(
+                "无法打开游戏进程（Win32={}）{}",
+                e,
+                if e == 5 { "，请以管理员身份运行工具箱" } else { "" }
+            ));
+        }
+        let ok = SetProcessAffinityMask(h, mask);
+        let err = if ok == 0 { Some(GetLastError()) } else { None };
+        CloseHandle(h);
+        if let Some(e) = err {
+            return Err(format!("设置核心亲和性失败（Win32={}）", e));
+        }
+        let mut done = 0usize;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut e = THREADENTRY32::default();
+            if Thread32First(snap, &mut e) != 0 {
+                loop {
+                    if e.th32_owner_process_id == pid {
+                        let th = OpenThread(0x0020 | 0x0040, 0, e.th32_thread_id); // THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION
+                        if !th.is_null() {
+                            if SetThreadAffinityMask(th, mask) != 0 {
+                                done += 1;
+                            }
+                            CloseHandle(th);
+                        }
+                    }
+                    if Thread32Next(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        Ok(done)
+    }
+}
+
+// ------------------------------------------------------------ 电源模式 Overlay（Win11 电源模式滑块）
+// 奥创等程序会把电源模式滑块切到「最佳性能」，对应的隐藏 overlay 方案会覆盖基础电源方案里的
+// PROCFREQMAX / PROCTHROTTLEMAX，导致限频完全不生效。限频期间需要把 overlay 清回「平衡」，
+// 结束时再恢复用户原来的电源模式。优先用文档化的 PowerSetUserConfiguredAC/DC PowerMode，
+// 旧系统退回 powrprof 的 PowerSetActiveOverlayScheme。
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+fn system_on_ac() -> bool {
+    unsafe {
+        let mut st = SystemPowerStatus::default();
+        GetSystemPowerStatus(&mut st) != 0 && st.ac_line_status == 1
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PowerGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+fn parse_power_guid(s: &str) -> Option<PowerGuid> {
+    let h: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if h.len() != 32 {
+        return None;
+    }
+    let data1 = u32::from_str_radix(&h[0..8], 16).ok()?;
+    let data2 = u16::from_str_radix(&h[8..12], 16).ok()?;
+    let data3 = u16::from_str_radix(&h[12..16], 16).ok()?;
+    let mut data4 = [0u8; 8];
+    for i in 0..8 {
+        data4[i] = u8::from_str_radix(&h[16 + i * 2..18 + i * 2], 16).ok()?;
+    }
+    Some(PowerGuid { data1, data2, data3, data4 })
+}
+
+fn normalize_guid(s: &str) -> String {
+    s.trim().trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase()
+}
+
+/// 当前注册表记录的 AC / DC 电源模式 overlay GUID；空字符串表示「平衡 / 无 overlay」。
+pub fn current_power_overlay() -> String {
+    let (ac, dc) = active_power_overlays();
+    if system_on_ac() { ac } else { dc }
+}
+
+pub fn active_power_overlays() -> (String, String) {
+    let key = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes";
+    let one = |name: &str| -> String {
+        match reg_read_hklm(key, name) {
+            Some(v) => {
+                let g = normalize_guid(&v);
+                if g.is_empty() || g.chars().all(|c| c == '0' || c == '-') {
+                    String::new()
+                } else {
+                    g
+                }
+            }
+            None => String::new(),
+        }
+    };
+    (one("ActiveOverlayAcPowerScheme"), one("ActiveOverlayDcPowerScheme"))
+}
+
+/// 当前系统活动的基础电源方案 GUID（注册表读取，低成本，用于每秒自检是否被奥创等切走）。
+pub fn active_power_scheme_guid() -> Option<String> {
+    let key = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes";
+    reg_read_hklm(key, "ActivePowerScheme").and_then(|s| {
+        let g = normalize_guid(&s);
+        if g.is_empty() { None } else { Some(g) }
+    })
+}
+
+fn set_overlay_single(guid: &str) -> bool {
+    let g = if guid.is_empty() { PowerGuid::default() } else { match parse_power_guid(guid) { Some(g) => g, None => return false } };
+    unsafe {
+        let Some(p) = dynamic_fn("powrprof.dll", "PowerSetActiveOverlayScheme") else {
+            return false;
+        };
+        let f: unsafe extern "system" fn(PowerGuid) -> u32 = std::mem::transmute(p);
+        f(g) == 0
+    }
+}
+
+/// 把 AC / DC 电源模式 overlay 都清为「平衡」（0 GUID），让基础电源方案的限频设置生效。
+pub fn clear_power_overlays() {
+    unsafe {
+        let zero = PowerGuid::default();
+        let mut done_any = false;
+        let fac = dynamic_fn("powrprof.dll", "PowerSetUserConfiguredACPowerMode");
+        if let Some(p) = fac {
+            let f: unsafe extern "system" fn(*const PowerGuid) -> u32 = std::mem::transmute(p);
+            if f(&zero) == 0 {
+                done_any = true;
+            }
+        }
+        let fdc = dynamic_fn("powrprof.dll", "PowerSetUserConfiguredDCPowerMode");
+        if let Some(p) = fdc {
+            let f: unsafe extern "system" fn(*const PowerGuid) -> u32 = std::mem::transmute(p);
+            if f(&zero) == 0 {
+                done_any = true;
+            }
+        }
+        // 旧版系统没有上述按 AC/DC 区分的接口，或者调用后仍有 overlay：用旧接口再清一次。
+        let cur = current_power_overlay();
+        if !done_any || !cur.is_empty() {
+            let _ = set_overlay_single("");
+        }
+    }
+}
+
+/// 还原用户原来的 AC / DC 电源模式 overlay（空字符串 = 平衡）。
+pub fn restore_power_overlays(ac: &str, dc: &str) {
+    unsafe {
+        let parse = |s: &str| -> PowerGuid {
+            if s.is_empty() { PowerGuid::default() } else { parse_power_guid(s).unwrap_or_default() }
+        };
+        let mut done_ac = false;
+        let mut done_dc = false;
+        let gac = parse(ac);
+        let gdc = parse(dc);
+        if let Some(p) = dynamic_fn("powrprof.dll", "PowerSetUserConfiguredACPowerMode") {
+            let f: unsafe extern "system" fn(*const PowerGuid) -> u32 = std::mem::transmute(p);
+            done_ac = f(&gac) == 0;
+        }
+        if let Some(p) = dynamic_fn("powrprof.dll", "PowerSetUserConfiguredDCPowerMode") {
+            let f: unsafe extern "system" fn(*const PowerGuid) -> u32 = std::mem::transmute(p);
+            done_dc = f(&gdc) == 0;
+        }
+        let expected = if system_on_ac() { ac } else { dc };
+        let actual = current_power_overlay();
+        if actual != expected {
+            // 文档化接口没落到当前 overlay（或系统只有旧接口）：再用旧接口恢复/补一次
+            let _ = set_overlay_single(expected);
+        }
+        let _ = (done_ac, done_dc);
     }
 }
 

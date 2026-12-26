@@ -30,6 +30,8 @@ pub const MAX_CORE_SELECT: u8 = 8;
 
 const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 const SETTING_PROCFREQMAX: &str = "75b0ae3f-bce0-45a7-8c89-c9611c25e100";
+/// 最高处理器状态（百分比）：很多 AMD 机型上 PROCFREQMAX 单独不生效，需要与百分比上限配合。
+const SETTING_PROCTHROTTLEMAX: &str = "bc5038f7-23e0-4960-96da-33abaf5935ec";
 
 const WARMUP_STABLE_SECS: f32 = 5.0;
 const BASELINE_SECS: f32 = 5.0;
@@ -110,6 +112,24 @@ pub enum CpuMode {
     Unavailable,
 }
 
+/// CPU 页面实时显示：实际生效的核心 / 频率 / 系统上限 / 电源方案状态。
+#[derive(Clone, Debug, Default)]
+pub struct CpuLiveView {
+    pub current_max_mhz: u32,
+    pub current_avg_mhz: u32,
+    /// Windows 当前实际生效的频率上限（MhzLimit）；未限频时约等于最高频率。
+    pub limit_mhz: u32,
+    pub max_clock_mhz: u32,
+    pub cores: u8,
+    pub logical: u8,
+    pub cpu_list: String,
+    pub target_cores: u8,
+    pub target_mhz: u32,
+    pub plan_ok: bool,
+    pub overlay_ok: bool,
+    pub limit_ok: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Idle,
@@ -168,6 +188,22 @@ pub struct CpuTune {
     ring_start: i32,
     last_fw: i32,
 
+    // ---- 实时生效状态 ----
+    live_snap: native::CpuPowerSnapshot,
+    live_mask: usize,
+    live_cores: u8,
+    live_logical: u8,
+    live_cpus: String,
+    plan_ok: bool,
+    overlay_ok: bool,
+    last_live_at: Instant,
+    last_enforce_at: Instant,
+    reassert_noticed: bool,
+    // 限频前的 Windows 电源模式（overlay）原值，退出/关闭限频时恢复
+    overlay_saved: bool,
+    orig_overlay_ac: String,
+    orig_overlay_dc: String,
+
     toasts: Vec<(String, bool)>,
 }
 
@@ -217,6 +253,19 @@ impl CpuTune {
             skip_sample: true,
             ring_start: 0,
             last_fw: 0,
+            live_snap: native::CpuPowerSnapshot::default(),
+            live_mask: 0,
+            live_cores: 0,
+            live_logical: 0,
+            live_cpus: String::new(),
+            plan_ok: true,
+            overlay_ok: true,
+            last_live_at: Instant::now() - Duration::from_secs(2),
+            last_enforce_at: Instant::now() - Duration::from_secs(5),
+            reassert_noticed: false,
+            overlay_saved: false,
+            orig_overlay_ac: String::new(),
+            orig_overlay_dc: String::new(),
             toasts: Vec::new(),
         };
         if tune.physical.len() > 64 {
@@ -319,6 +368,137 @@ impl CpuTune {
         self.session_cores >= self.all_cores() && self.session_mhz == 0
     }
 
+    /// 当前 CPU 页实时显示数据（最近一次 tick 采样）。
+    pub fn live_view(&self) -> CpuLiveView {
+        let target_mhz = self.session_mhz;
+        let tol = (target_mhz as f64 * 0.08).max(100.0) as u32;
+        let lim_ok = target_mhz == 0
+            || (self.live_snap.max_limit_mhz > 0 && self.live_snap.max_limit_mhz <= target_mhz + tol);
+        let cur_ok = target_mhz == 0 || self.live_snap.max_current_mhz == 0 || self.live_snap.max_current_mhz <= target_mhz + tol;
+        CpuLiveView {
+            current_max_mhz: self.live_snap.max_current_mhz,
+            current_avg_mhz: self.live_snap.avg_current_mhz,
+            limit_mhz: self.live_snap.max_limit_mhz,
+            max_clock_mhz: self.live_snap.max_clock_mhz,
+            cores: self.live_cores,
+            logical: self.live_logical,
+            cpu_list: self.live_cpus.clone(),
+            target_cores: self.session_cores,
+            target_mhz,
+            plan_ok: self.plan_ok,
+            overlay_ok: self.overlay_ok,
+            limit_ok: lim_ok && cur_ok && (target_mhz == 0 || (self.plan_ok && self.overlay_ok)),
+        }
+    }
+
+    fn compute_mask_summary(&self, mask: usize) -> (u8, u8, String) {
+        if mask == 0 {
+            return (0, 0, String::new());
+        }
+        let logical = mask.count_ones() as u8;
+        let cores = self
+            .physical
+            .iter()
+            .filter(|m| (**m as usize & mask) != 0)
+            .count() as u8;
+        // 连续区间写法：CPU 0-7 / CPU 4-11；零散时写 CPU 0,2,4
+        let mut ids: Vec<u32> = (0..64u32).filter(|b| mask & (1usize << b) != 0).collect();
+        ids.sort_unstable();
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < ids.len() {
+            let start = ids[i];
+            let mut end = start;
+            while i + 1 < ids.len() && ids[i + 1] == end + 1 {
+                i += 1;
+                end = ids[i];
+            }
+            if end > start {
+                parts.push(format!("{}-{}", start, end));
+            } else {
+                parts.push(format!("{}", start));
+            }
+            i += 1;
+        }
+        (cores, logical, format!("CPU {}", parts.join(",")))
+    }
+
+    fn refresh_live(&mut self) {
+        self.live_snap = native::cpu_power_info().unwrap_or_default();
+        if self.target_pid != 0 {
+            self.live_mask = native::get_process_affinity(self.target_pid).unwrap_or(0);
+        } else {
+            self.live_mask = 0;
+        }
+        let (c, l, list) = self.compute_mask_summary(self.live_mask);
+        self.live_cores = c;
+        self.live_logical = l;
+        self.live_cpus = list;
+        let active = native::active_power_scheme_guid().unwrap_or_default();
+        self.plan_ok = self.session_mhz == 0
+            || self.store.limit_scheme.is_empty()
+            || active.eq_ignore_ascii_case(&self.store.limit_scheme);
+        self.overlay_ok = self.session_mhz == 0 || native::current_power_overlay().is_empty();
+        self.last_live_at = Instant::now();
+    }
+
+    /// 限频期间低频自检：奥创等软件切走电源方案 / 把 Windows 电源模式切到「最佳性能」时立刻拉回来；
+    /// 游戏或引擎改写线程亲和性时，把进程 + 所有线程重新压回目标核心。
+    fn maintain_controls(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_live_at) >= Duration::from_millis(350) {
+            self.refresh_live();
+        }
+        if now.duration_since(self.last_enforce_at) < Duration::from_millis(1400) {
+            return;
+        }
+        self.last_enforce_at = now;
+        if self.target_pid == 0 {
+            return;
+        }
+        let mut fixed = false;
+        if self.plan_active && self.session_mhz != 0 {
+            let active = native::active_power_scheme_guid().unwrap_or_default();
+            let scheme_bad = !self.store.limit_scheme.is_empty()
+                && !active.eq_ignore_ascii_case(&self.store.limit_scheme);
+            let overlay_bad = !native::current_power_overlay().is_empty();
+            if scheme_bad || overlay_bad {
+                if scheme_bad && !self.store.limit_scheme.is_empty() {
+                    let _ = run_powercfg(&["/setactive", self.store.limit_scheme.as_str()]);
+                }
+                if overlay_bad {
+                    native::clear_power_overlays();
+                }
+                fixed = true;
+            }
+        }
+        if self.session_cores < self.all_cores() && self.session_cores >= 1 {
+            let desired = self.core_mask(self.session_cores);
+            let actual = native::get_process_affinity(self.target_pid).unwrap_or(0);
+            // 每轮都重设一次线程亲和性：新创建的线程和引擎自行改写的线程也能被拉回
+            let _ = native::set_process_affinity_all_threads(self.target_pid, desired);
+            if actual != desired {
+                fixed = true;
+            }
+        }
+        if fixed {
+            self.refresh_live();
+            if !self.reassert_noticed {
+                self.reassert_noticed = true;
+                self.notify("检测到电源方案或核心亲和性被改写，已重新应用 CPU 限制", false);
+            }
+        }
+    }
+
+    fn core_mask(&self, cores: u8) -> usize {
+        let c = cores.clamp(1, self.physical.len().max(1) as u8) as usize;
+        let mut mask: u64 = 0;
+        for m in self.physical.iter().take(c) {
+            mask |= *m;
+        }
+        mask as usize
+    }
+
     // ------------------------------------------------------------ 生命周期
 
     fn reset_sampling_clock(&mut self) {
@@ -360,6 +540,10 @@ impl CpuTune {
                 self.mode = CpuMode::Idle;
                 self.phase = Phase::Idle;
             }
+            // 无目标时也低频刷新系统实时频率，CPU 页不显示死数据
+            if self.last_live_at.elapsed() >= Duration::from_millis(350) {
+                self.refresh_live();
+            }
             return;
         };
 
@@ -384,6 +568,8 @@ impl CpuTune {
         if self.target_pid == 0 {
             return;
         }
+        // 无论游戏是否在前台（面板打开时前台是工具箱）都持续更新实时数据并维持限制
+        self.maintain_controls();
 
         // 工具箱面板打开 / 切到桌面：暂停调优计时，不改变已应用的设置。
         if foreground_pid != t.pid {
@@ -566,6 +752,13 @@ impl CpuTune {
         self.session_cores = self.all_cores();
         self.session_mhz = 0;
         self.unavailable_reason.clear();
+        self.plan_ok = true;
+        self.overlay_ok = true;
+        self.reassert_noticed = false;
+        self.live_mask = 0;
+        self.live_cores = 0;
+        self.live_logical = 0;
+        self.live_cpus.clear();
         let _ = pid;
     }
 
@@ -601,8 +794,8 @@ impl CpuTune {
     fn restore_defaults(&mut self) {
         self.restore_frequency();
         if let Some(orig) = self.orig_affinity.take() {
-            if self.target_pid != 0 {
-                let _ = native::set_process_affinity(self.target_pid, orig);
+            if self.target_pid != 0 && orig != 0 {
+                let _ = native::set_process_affinity_all_threads(self.target_pid, orig);
             }
         }
         self.session_cores = self.all_cores();
@@ -612,18 +805,59 @@ impl CpuTune {
         if self.physical.is_empty() {
             return Err("无法获取物理核心信息".into());
         }
-        let c = cores.clamp(1, self.physical.len() as u8) as usize;
-        let mut mask: u64 = 0;
-        for m in self.physical.iter().take(c) {
-            mask |= *m;
-        }
+        let mask = self.core_mask(cores);
         if mask == 0 {
             return Err("无效的核心掩码".into());
         }
         if self.orig_affinity.is_none() {
             self.orig_affinity = native::get_process_affinity(self.target_pid);
         }
-        native::set_process_affinity(self.target_pid, mask as usize)
+        native::set_process_affinity_all_threads(self.target_pid, mask).map(|_| ())?;
+        self.refresh_live();
+        Ok(())
+    }
+
+    fn set_power_value(&self, scheme: &str, setting: &str, value: u32) -> Result<(), String> {
+        let v = value.to_string();
+        run_powercfg(&["/setacvalueindex", scheme, SUB_PROCESSOR, setting, v.as_str()])?;
+        run_powercfg(&["/setdcvalueindex", scheme, SUB_PROCESSOR, setting, v.as_str()])?;
+        Ok(())
+    }
+
+    /// 设置限频方案里的一对上限：MHz（PROCFREQMAX）与百分比（PROCTHROTTLEMAX），再激活并清掉电源模式 overlay。
+    fn write_and_activate(&self, scheme: &str, mhz: u32, pct: u32) -> Result<(), String> {
+        self.set_power_value(scheme, SETTING_PROCFREQMAX, mhz)?;
+        self.set_power_value(scheme, SETTING_PROCTHROTTLEMAX, pct)?;
+        run_powercfg(&["/setactive", scheme])?;
+        // 清掉 Windows 电源模式（最佳性能 / 最佳效率）overlay，否则它会覆盖基础方案的限频设置
+        native::clear_power_overlays();
+        Ok(())
+    }
+
+    fn read_limit_mhz(&self) -> u32 {
+        native::cpu_power_info().map(|s| s.max_limit_mhz).unwrap_or(0)
+    }
+
+    /// 写完后等 Windows 电源管理器把新的 MhzLimit 生效（通常几十毫秒，异步策略应用）；
+    /// 若一直等于旧值也最多等到 260ms，避免把陈旧读数当成新值反复校准。
+    fn wait_limit_after_write(&self, prev: u32, expect_change: bool) -> u32 {
+        let start = Instant::now();
+        let mut last = prev;
+        loop {
+            std::thread::sleep(Duration::from_millis(35));
+            let v = self.read_limit_mhz();
+            if v > 0 {
+                last = v;
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if expect_change && last != prev && last > 0 {
+                break;
+            }
+            if elapsed >= if expect_change { 520 } else { 210 } {
+                break;
+            }
+        }
+        last
     }
 
     fn apply_frequency(&mut self, mhz: u32) -> Result<(), String> {
@@ -636,30 +870,59 @@ impl CpuTune {
         if scheme.is_empty() {
             return Err("无法创建限频电源方案".into());
         }
-        let mhz_s = mhz.to_string();
-        run_powercfg(&[
-            "/setacvalueindex",
-            scheme.as_str(),
-            SUB_PROCESSOR,
-            SETTING_PROCFREQMAX,
-            mhz_s.as_str(),
-        ])?;
-        run_powercfg(&[
-            "/setdcvalueindex",
-            scheme.as_str(),
-            SUB_PROCESSOR,
-            SETTING_PROCFREQMAX,
-            mhz_s.as_str(),
-        ])?;
-        run_powercfg(&["/setactive", scheme.as_str()])?;
+        // 第一次进入限频：记下用户原本的 AC / DC 电源模式，结束时恢复
+        if !self.overlay_saved {
+            let (ac, dc) = native::active_power_overlays();
+            self.orig_overlay_ac = ac;
+            self.orig_overlay_dc = dc;
+            self.overlay_saved = true;
+        }
+        let snap0 = native::cpu_power_info();
+        let prev_lim = snap0.as_ref().map(|s| s.max_limit_mhz).unwrap_or(0);
+        let tol = (mhz as f64 * 0.06).max(90.0) as u32;
+        // 第一步：只写 PROCFREQMAX（MHz 上限），最高处理器状态保持 100%，避免百分比语义把频率压到基频。
+        // 同时激活克隆方案并清掉 Windows 电源模式 overlay（最佳性能 / 最佳效率会覆盖限频）。
+        self.write_and_activate(&scheme, mhz, 100)?;
         self.plan_active = true;
+        let mut cur_lim = self.wait_limit_after_write(prev_lim, prev_lim != mhz);
+        if cur_lim > mhz + tol {
+            // PROCFREQMAX 单独没被系统接受（部分 AMD 机型），改用 PROCTHROTTLEMAX（%）校准。
+            // 高于标称频率的目标若仅靠百分比无法线性表达，就不强压（避免掉到基频），由界面如实显示未生效。
+            let nominal = native::nominal_cpu_mhz().unwrap_or(0);
+            if nominal == 0 || mhz <= nominal + 100 {
+                let mut pct: u32 = (((mhz as u64 * 100 + (cur_lim as u64) / 2)
+                    / (cur_lim.max(1) as u64)) as u32)
+                    .clamp(5, 99);
+                let mut prev_written = cur_lim;
+                for _ in 0..4 {
+                    self.write_and_activate(&scheme, mhz, pct)?;
+                    let next_lim = self.wait_limit_after_write(prev_written, true);
+                    cur_lim = next_lim;
+                    if cur_lim <= mhz + tol && cur_lim + tol >= mhz {
+                        break;
+                    }
+                    let next_pct = if cur_lim > mhz {
+                        ((pct as f64) * (mhz as f64) / (cur_lim as f64)).floor() as u32
+                    } else {
+                        ((pct as f64) * (mhz as f64) / (cur_lim as f64)).ceil() as u32
+                    }
+                    .clamp(5, 100);
+                    if next_pct == pct {
+                        break;
+                    }
+                    prev_written = cur_lim;
+                    pct = next_pct;
+                }
+            }
+        }
+        self.refresh_live();
         Ok(())
     }
 
     fn ensure_plan(&mut self) -> Result<(), String> {
         let active = active_scheme()?;
         if self.store.original_scheme.is_empty()
-            || (!self.plan_active && active != self.store.limit_scheme)
+            || (!self.plan_active && !active.eq_ignore_ascii_case(&self.store.limit_scheme))
         {
             self.store.original_scheme = active.clone();
         }
@@ -667,6 +930,7 @@ impl CpuTune {
             let orig = self.store.original_scheme.clone();
             let new_guid = duplicate_scheme(&orig)?;
             let _ = run_powercfg(&["/changename", new_guid.as_str(), "GameToolbox 限频"]);
+            // 新克隆的方案继承原方案的设置；先清掉限频项，避免残留旧值
             self.store.limit_scheme = new_guid;
         }
         self.store.save();
@@ -674,20 +938,33 @@ impl CpuTune {
     }
 
     fn restore_original_plan(&mut self) -> Result<(), String> {
-        if self.store.original_scheme.is_empty() {
-            self.plan_active = false;
-            return Ok(());
+        let mut err = None;
+        if !self.store.original_scheme.is_empty() {
+            let active = active_scheme().unwrap_or_default();
+            if !(active.eq_ignore_ascii_case(&self.store.original_scheme) && !self.plan_active) {
+                if !self.store.limit_scheme.is_empty()
+                    && active.eq_ignore_ascii_case(&self.store.limit_scheme)
+                {
+                    if let Err(e) = run_powercfg(&["/setactive", self.store.original_scheme.as_str()]) {
+                        err = Some(e);
+                    }
+                }
+            }
         }
-        // 只在当前活动方案就是我们克隆的方案（或正由我们切换中）时才切回，避免覆盖用户手动切换。
-        let active = active_scheme().unwrap_or_default();
-        if active == self.store.original_scheme && !self.plan_active {
-            return Ok(());
-        }
-        if !self.store.limit_scheme.is_empty() && active == self.store.limit_scheme {
-            run_powercfg(&["/setactive", self.store.original_scheme.as_str()])?;
+        if self.overlay_saved {
+            native::restore_power_overlays(&self.orig_overlay_ac, &self.orig_overlay_dc);
+            self.overlay_saved = false;
+            self.orig_overlay_ac.clear();
+            self.orig_overlay_dc.clear();
         }
         self.plan_active = false;
-        Ok(())
+        self.session_mhz = 0;
+        self.reassert_noticed = false;
+        self.refresh_live();
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     // ------------------------------------------------------------ 遥测
