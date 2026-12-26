@@ -168,15 +168,22 @@ fn hotkey_row(
     combo: &str,
     btn_id: u64,
     enabled: bool,
-) -> bool {
+    vk_btn_id: Option<u64>,
+) -> (bool, bool) {
     p.rect(r, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
     let it = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 9.0), egui::vec2(30.0, 30.0));
     p.rect_filled(it, Rounding::same(8.0), icon_bg);
     draw_icon(p, icon, it.center(), 7.3, icon_color, 1.8);
 
-    let btn_w = 56.0;
-    let chip_w = 112.0;
-    let btn_rect = Rect::from_min_size(Pos2::new(r.right() - 8.0 - btn_w, r.top() + 8.0), egui::vec2(btn_w, 32.0));
+    let has_vk = vk_btn_id.is_some();
+    let vk_w = if has_vk { 44.0 } else { 0.0 };
+    let vk_gap = if has_vk { 5.0 } else { 0.0 };
+    let btn_w = if has_vk { 48.0 } else { 56.0 };
+    let chip_w = if has_vk { 90.0 } else { 112.0 };
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(r.right() - 8.0 - vk_w - vk_gap - btn_w, r.top() + 8.0),
+        egui::vec2(btn_w, 32.0),
+    );
     let chip_rect = Rect::from_min_size(
         Pos2::new(btn_rect.left() - 6.0 - chip_w, r.top() + 10.0),
         egui::vec2(chip_w, 28.0),
@@ -196,7 +203,16 @@ fn hotkey_row(
         TEXT,
         chip_w - 8.0,
     );
-    button(ui, p, nav, btn_id, btn_rect, enabled, BtnKind::Ghost, None, "重录")
+    let rec_clicked = button(ui, p, nav, btn_id, btn_rect, enabled, BtnKind::Ghost, None, "重录");
+    let mut vk_clicked = false;
+    if let Some(vid) = vk_btn_id {
+        let vk_rect = Rect::from_min_size(
+            Pos2::new(r.right() - 8.0 - vk_w, r.top() + 8.0),
+            egui::vec2(vk_w, 32.0),
+        );
+        vk_clicked = button(ui, p, nav, vid, vk_rect, enabled, BtnKind::Ghost, None, "键盘");
+    }
+    (rec_clicked, vk_clicked)
 }
 
 impl App {
@@ -1271,6 +1287,7 @@ impl App {
         // 不画顶部标题行：直接就是主体内容
         let body = area;
         let cw = body.width();
+        let ctx = ui.ctx().clone();
         let rec_ok = self.recording.is_none();
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键（手柄只保留一套） ----------
@@ -1278,7 +1295,7 @@ impl App {
         panel_card(&p, open_card, CARD2, BORDER);
         let r1 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 6.0), egui::vec2(cw - 16.0, 50.0));
         let r2 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 58.0), egui::vec2(cw - 16.0, 50.0));
-        if hotkey_row(
+        let (rec1, vk1) = hotkey_row(
             ui,
             &p,
             &mut self.nav,
@@ -1290,10 +1307,15 @@ impl App {
             &self.settings.panel_hotkey_text(),
             ids::SET_HOTKEY_PANEL_KEY,
             rec_ok,
-        ) {
+            Some(ids::SET_HOTKEY_PANEL_VK),
+        );
+        if rec1 {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_KEY);
         }
-        if hotkey_row(
+        if vk1 {
+            self.open_vk_modal(RecordTarget::PanelKey, &ctx);
+        }
+        let (rec2, _) = hotkey_row(
             ui,
             &p,
             &mut self.nav,
@@ -1305,7 +1327,9 @@ impl App {
             &self.settings.panel_pad_text(),
             ids::SET_HOTKEY_PANEL_PAD,
             rec_ok,
-        ) {
+            None,
+        );
+        if rec2 {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_PAD);
         }
 
@@ -1357,6 +1381,9 @@ impl App {
         }
         if button(ui, &p, &mut self.nav, ids::SET_EXIT, exit_b, true, BtnKind::Ghost, Some("exit"), "退出工具箱") {
             self.pending_actions.push(ids::SET_EXIT);
+        }
+        if self.vk_modal.is_some() {
+            self.draw_vk_modal(ui, &ctx, area);
         }
     }
 }

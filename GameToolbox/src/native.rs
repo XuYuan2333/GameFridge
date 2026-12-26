@@ -13,6 +13,7 @@ pub type DWORD = u32;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
+pub type HOOKPROC = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 // ---------------- 权限位 ----------------
@@ -352,6 +353,10 @@ extern "system" {
     pub fn DefWindowProcW(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
     pub fn RegisterHotKey(h: HWND, id: i32, mods: u32, vk: u32) -> BOOL;
     pub fn UnregisterHotKey(h: HWND, id: i32) -> BOOL;
+    pub fn GetAsyncKeyState(v_key: i32) -> i16;
+    pub fn SetWindowsHookExW(id_hook: i32, lpfn: HOOKPROC, h_mod: HANDLE, thread_id: u32) -> HANDLE;
+    pub fn UnhookWindowsHookEx(hhk: HANDLE) -> BOOL;
+    pub fn CallNextHookEx(hhk: HANDLE, n_code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT;
     pub fn GetMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32) -> BOOL;
     pub fn TranslateMessage(msg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;

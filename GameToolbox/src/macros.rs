@@ -255,8 +255,9 @@ pub fn pad_combo_valid(mask: u32) -> bool {
     m.count_ones() >= 2 || m == PAD_L3 || m == PAD_R3
 }
 
-pub fn key_trigger_valid(mods: u32, vk: u32) -> bool {
-    vk != 0 && (mods != 0 || (0x70..=0x87).contains(&vk))
+/// 任意单键或修饰键组合都可作为快捷键：组合键交给 RegisterHotKey，无修饰键的按键交给低级键盘钩子。
+pub fn key_trigger_valid(_mods: u32, vk: u32) -> bool {
+    vk != 0
 }
 
 pub fn pad_combo_text(mask: u32) -> String {

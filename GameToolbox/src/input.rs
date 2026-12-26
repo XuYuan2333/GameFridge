@@ -1,7 +1,7 @@
 //! 输入线程：XInput 手柄轮询（带方向键长按连发 + 全局呼出组合键）+ 全局热键隐藏消息窗口。
 //! 两个线程都在后台跑，只在有事件时通过 channel 唤醒 UI 重绘 —— 界面空闲时不占 CPU。
 use crate::native;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -301,6 +301,139 @@ static HOTKEY_GLOBALS: OnceLock<HotkeyGlobals> = OnceLock::new();
 const HOTKEY_ID_PANEL: i32 = 3;
 const HOTKEY_ID_MACRO_BASE: i32 = 100;
 
+// ---- 无修饰键的单一快捷键（Insert / Delete / 方向键 / F12 等）----
+// Windows RegisterHotKey 只允许「修饰键组合」或裸 F1–F24（F12 还被调试器保留），
+// 因此无修饰键统一走低级键盘钩子：按键事件驱动、不轮询，同样只匹配精确的修饰键状态。
+const WH_KEYBOARD_LL: i32 = 13;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const LLKHF_LOWER_IL_INJECTED: u32 = 0x0002;
+const LLKHF_INJECTED: u32 = 0x0010;
+
+#[repr(C)]
+struct KbdLlHookStruct {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOOK_READY: AtomicBool = AtomicBool::new(false);
+/// 每个 VK 的按下状态位：命中并吞掉的按键在 keyup 时清掉，同时吞掉 keyup 和长按重复。
+static HOOK_SWALLOWED: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn hook_bit(vk: u32) -> Option<(usize, u64)> {
+    if vk < 256 {
+        Some(((vk / 64) as usize, 1u64 << (vk % 64)))
+    } else {
+        None
+    }
+}
+
+fn current_mods_down() -> u32 {
+    let down = |vk: i32| (unsafe { native::GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+    let mut m = 0u32;
+    if down(0x11) {
+        m |= crate::store::MOD_CONTROL;
+    }
+    if down(0x12) {
+        m |= crate::store::MOD_ALT;
+    }
+    if down(0x10) {
+        m |= crate::store::MOD_SHIFT;
+    }
+    if down(0x5B) || down(0x5C) {
+        m |= crate::store::MOD_WIN;
+    }
+    m
+}
+
+fn bare_hotkey_event(cfg: &HotkeyCfg, vk: u32) -> Option<HotkeyEvent> {
+    if cfg.panel_key != 0 && cfg.panel_key == vk && cfg.panel_mods == 0 {
+        return Some(HotkeyEvent::TogglePanel);
+    }
+    cfg.macros
+        .iter()
+        .find(|(_, mods, key)| *mods == 0 && *key == vk)
+        .map(|(mid, _, _)| HotkeyEvent::Macro(*mid))
+}
+
+fn pass_through(code: i32, wp: native::WPARAM, lp: native::LPARAM) -> native::LRESULT {
+    let hhk = HOOK_HANDLE.load(Ordering::Relaxed) as native::HANDLE;
+    unsafe { native::CallNextHookEx(hhk, code, wp, lp) }
+}
+
+unsafe extern "system" fn keyboard_hook_proc(
+    code: i32,
+    wp: native::WPARAM,
+    lp: native::LPARAM,
+) -> native::LRESULT {
+    if code < 0 || lp == 0 {
+        return pass_through(code, wp, lp);
+    }
+    let kb = &*(lp as *const KbdLlHookStruct);
+    // 忽略驱动/宏动作 SendInput 注入的按键，避免宏动作再次触发快捷键
+    if kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0 {
+        return pass_through(code, wp, lp);
+    }
+    let Some((word, bit)) = hook_bit(kb.vk_code) else {
+        return pass_through(code, wp, lp);
+    };
+    let msg = wp as u32;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if is_up {
+        if HOOK_SWALLOWED[word].fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+            return 1;
+        }
+        return pass_through(code, wp, lp);
+    }
+    if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
+        return pass_through(code, wp, lp);
+    }
+    // 长按自动重复：按下状态已置位则继续吞掉，不重复触发
+    if HOOK_SWALLOWED[word].load(Ordering::Relaxed) & bit != 0 {
+        return 1;
+    }
+    let Some(g) = HOTKEY_GLOBALS.get() else {
+        return pass_through(code, wp, lp);
+    };
+    // 无修饰键快捷键：仅当没有任何 Ctrl / Alt / Shift / Win 时匹配
+    if current_mods_down() != 0 {
+        return pass_through(code, wp, lp);
+    }
+    let ev = {
+        let Ok(cfg) = g.cfg.lock() else {
+            return pass_through(code, wp, lp);
+        };
+        if cfg.suspended {
+            None
+        } else {
+            bare_hotkey_event(&cfg, kb.vk_code)
+        }
+    };
+    if let Some(ev) = ev {
+        HOOK_SWALLOWED[word].fetch_or(bit, Ordering::Relaxed);
+        let _ = g.tx.send(ev);
+        let _ = g.ctx.request_repaint();
+        1
+    } else {
+        pass_through(code, wp, lp)
+    }
+}
+
+fn is_fkey(vk: u32) -> bool {
+    (0x70..=0x87).contains(&vk)
+}
+
 unsafe fn apply_hotkeys(hwnd: native::HWND) {
     let Some(g) = HOTKEY_GLOBALS.get() else { return };
     native::UnregisterHotKey(hwnd, HOTKEY_ID_PANEL);
@@ -311,14 +444,23 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
     if cfg.suspended {
         return;
     }
+    let hook_ok = HOOK_READY.load(Ordering::Relaxed);
+    // 有修饰键的组合键用 RegisterHotKey；无修饰键的按键在低级钩子可用时交给钩子，
+    // 只有钩子安装失败时才退回 RegisterHotKey 的裸 F1–F24 能力。
+    let native_eligible = |mods: u32, vk: u32| mods != 0 || (!hook_ok && is_fkey(vk));
     if cfg.panel_key != 0 {
-        let ok_p = native::RegisterHotKey(
-            hwnd,
-            HOTKEY_ID_PANEL,
-            cfg.panel_mods | native::MOD_NOREPEAT,
-            cfg.panel_key,
-        ) != 0;
-        if !ok_p {
+        if native_eligible(cfg.panel_mods, cfg.panel_key) {
+            let ok_p = native::RegisterHotKey(
+                hwnd,
+                HOTKEY_ID_PANEL,
+                cfg.panel_mods | native::MOD_NOREPEAT,
+                cfg.panel_key,
+            ) != 0;
+            if !ok_p {
+                let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Panel));
+                let _ = g.ctx.request_repaint();
+            }
+        } else if cfg.panel_mods == 0 && !hook_ok {
             let _ = g.tx.send(HotkeyEvent::RegisterFailed(HotkeyKind::Panel));
             let _ = g.ctx.request_repaint();
         }
@@ -327,13 +469,18 @@ unsafe fn apply_hotkeys(hwnd: native::HWND) {
         if *vk == 0 {
             continue;
         }
-        let ok = native::RegisterHotKey(
-            hwnd,
-            HOTKEY_ID_MACRO_BASE + slot as i32,
-            *mods | native::MOD_NOREPEAT,
-            *vk,
-        ) != 0;
-        if !ok {
+        if native_eligible(*mods, *vk) {
+            let ok = native::RegisterHotKey(
+                hwnd,
+                HOTKEY_ID_MACRO_BASE + slot as i32,
+                *mods | native::MOD_NOREPEAT,
+                *vk,
+            ) != 0;
+            if !ok {
+                let _ = g.tx.send(HotkeyEvent::MacroRegisterFailed { id: *mid });
+                let _ = g.ctx.request_repaint();
+            }
+        } else if *mods == 0 && !hook_ok {
             let _ = g.tx.send(HotkeyEvent::MacroRegisterFailed { id: *mid });
             let _ = g.ctx.request_repaint();
         }
@@ -450,6 +597,9 @@ pub fn spawn_hotkey_thread(
             return;
         }
         slot.store(hwnd as isize, Ordering::SeqCst);
+        let hook = native::SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook_proc, hinst, 0);
+        HOOK_HANDLE.store(hook as isize, Ordering::SeqCst);
+        HOOK_READY.store(!hook.is_null(), Ordering::SeqCst);
         apply_hotkeys(hwnd);
 
         // ---- 托盘图标 ----

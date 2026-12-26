@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.8.2";
+pub const APP_VERSION: &str = "0.8.3";
 /// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合
 const HOTKEY_REV: u32 = 2;
 pub const MIN_FPS: i32 = 10;
@@ -310,20 +310,51 @@ pub fn key_name(vk: u32) -> String {
         return format!("Num{}", vk - 0x60);
     }
     match vk {
-        0x20 => "Space".into(),
-        0x0D => "Enter".into(),
+        0x08 => "Backspace".into(),
         0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x13 => "Pause".into(),
+        0x14 => "CapsLock".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
         0x25 => "Left".into(),
         0x26 => "Up".into(),
         0x27 => "Right".into(),
         0x28 => "Down".into(),
-        0x24 => "Home".into(),
-        0x23 => "End".into(),
-        0x21 => "PgUp".into(),
-        0x22 => "PgDn".into(),
+        0x2C => "PrintScreen".into(),
         0x2D => "Insert".into(),
         0x2E => "Delete".into(),
-        0x08 => "Backspace".into(),
+        0x5B => "LWin".into(),
+        0x5C => "RWin".into(),
+        0x90 => "NumLock".into(),
+        0x91 => "ScrollLock".into(),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0xAD => "Mute".into(),
+        0xAE => "Vol-".into(),
+        0xAF => "Vol+".into(),
+        0xB0 => "NextTrack".into(),
+        0xB1 => "PrevTrack".into(),
+        0xB2 => "Stop".into(),
+        0xB3 => "PlayPause".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
         _ => format!("0x{:02X}", vk),
     }
 }

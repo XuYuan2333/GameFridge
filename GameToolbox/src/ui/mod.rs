@@ -83,6 +83,7 @@ pub mod ids {
     pub const CPU_FREQ_PLUS: u64 = 71;
     pub const CPU_FREQ_UNLIMITED: u64 = 72;
     pub const CPU_FREQ_SLIDER: u64 = 73;
+    pub const SET_HOTKEY_PANEL_VK: u64 = 74;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
     pub const CPU_FREQ_BASE: u64 = 0x3F00_0000;
@@ -1527,16 +1528,16 @@ impl App {
             self.cancel_fridge_close(ctx);
             return;
         }
-        // 虚拟键盘弹窗：B 返回上一层（动作弹窗 / 磁贴编辑页）
-        if self.vk_modal.is_some() {
-            self.vk_modal = None;
+        // 虚拟键盘弹窗：B 返回上一层（设置页 / 动作弹窗 / 磁贴编辑页）
+        if let Some(target) = self.vk_modal.take() {
             self.vk_mods = 0;
             self.nav.reset_base();
-            if self.macro_modal.is_some() {
-                self.nav.focus(ids::MACRO_MODAL_VK);
-            } else {
-                self.nav.focus(ids::MACRO_TRIG_VK);
-            }
+            let fid = match target {
+                RecordTarget::PanelKey => ids::SET_HOTKEY_PANEL_VK,
+                RecordTarget::MacroKey(_) if self.macro_modal.is_some() => ids::MACRO_MODAL_VK,
+                _ => ids::MACRO_TRIG_VK,
+            };
+            self.nav.focus(fid);
             ctx.request_repaint();
             return;
         }
@@ -1602,20 +1603,11 @@ impl App {
                 if macros::win_modifier_down() {
                     m |= store::MOD_WIN;
                 }
-                match target {
-                    RecordTarget::PanelKey => {
-                        if !macros::key_trigger_valid(m, vk) {
-                            self.toast("呼出快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
-                            continue;
-                        }
-                    }
-                    RecordTarget::MacroTrigger => {
-                        if !macros::key_trigger_valid(m, vk) {
-                            self.toast("磁贴快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F24", true);
-                            continue;
-                        }
-                    }
-                    RecordTarget::MacroKey(_) | RecordTarget::PanelPad => {}
+                // 所有按键都支持：带修饰键的组合走 RegisterHotKey，无修饰键走低级键盘钩子
+                if matches!(target, RecordTarget::PanelKey | RecordTarget::MacroTrigger)
+                    && !macros::key_trigger_valid(m, vk)
+                {
+                    continue;
                 }
                 self.apply_recording(target, m, vk, ctx);
                 break;
@@ -1707,8 +1699,9 @@ impl App {
         }
         let tip = match target {
             RecordTarget::PanelPad => "同时按下新的手柄组合键（2 个键以上），松开自动保存，Esc 取消",
-            RecordTarget::PanelKey => "按下新的键盘呼出快捷键，Esc 取消",
-            _ => "按下新的组合键（需含 Ctrl / Alt / Shift），Esc 取消",
+            RecordTarget::PanelKey | RecordTarget::MacroTrigger | RecordTarget::MacroKey(_) => {
+                "按下新的快捷键，Esc 取消"
+            }
         };
         self.toast(tip, false);
         ctx.request_repaint();
@@ -2383,7 +2376,8 @@ fn mods_to_mask(m: Modifiers) -> u32 {
 }
 
 fn key_to_vk(key: Key) -> Option<u32> {
-    let n = key.name();
+    // symbol_or_name：字母数字返回本身，标点返回符号（如 ";" / "[" / "\\"），其余返回名称
+    let n = key.symbol_or_name();
     let bytes = n.as_bytes();
     if bytes.len() == 1 {
         let c = bytes[0] as char;
@@ -2406,37 +2400,38 @@ fn key_to_vk(key: Key) -> Option<u32> {
         }
     }
     Some(match n {
-        "Space" => 0x20,
-        "Enter" => 0x0D,
+        " " | "Space" => 0x20,
+        "Enter" | "Return" => 0x0D,
         "Tab" => 0x09,
         "Backspace" => 0x08,
-        "Delete" => 0x2E,
-        "Insert" => 0x2D,
+        "Delete" | "Del" => 0x2E,
+        "Insert" | "Ins" => 0x2D,
         "Home" => 0x24,
         "End" => 0x23,
-        "PageUp" => 0x21,
-        "PageDown" => 0x22,
-        ":" => 0xBA,
-        ";" => 0xBA,
-        "=" => 0xBB,
-        "+" => 0xBB,
-        "," => 0xBC,
+        "PageUp" | "PgUp" => 0x21,
+        "PageDown" | "PgDn" => 0x22,
+        "Esc" | "Escape" => 0x1B,
+        ":" | "Colon" => 0xBA,
+        ";" | "Semicolon" => 0xBA,
+        "=" | "Equal" | "Equals" => 0xBB,
+        "+" | "Plus" => 0xBB,
+        "," | "Comma" => 0xBC,
         "<" => 0xBC,
-        "-" => 0xBD,
+        "-" | "−" | "Minus" => 0xBD,
         "_" => 0xBD,
-        "." => 0xBE,
+        "." | "Period" => 0xBE,
         ">" => 0xBE,
-        "/" => 0xBF,
-        "?" => 0xBF,
-        "`" => 0xC0,
+        "/" | "Slash" => 0xBF,
+        "?" | "Questionmark" => 0xBF,
+        "`" | "Backtick" => 0xC0,
         "~" => 0xC0,
-        "[" => 0xDB,
+        "[" | "OpenBracket" => 0xDB,
         "{" => 0xDB,
-        "\\" => 0xDC,
-        "|" => 0xDC,
-        "]" => 0xDD,
+        "\\" | "Backslash" => 0xDC,
+        "|" | "Pipe" => 0xDC,
+        "]" | "CloseBracket" => 0xDD,
         "}" => 0xDD,
-        "'" => 0xDE,
+        "'" | "Quote" => 0xDE,
         "\"" => 0xDE,
         "!" => 0x31,
         "@" => 0x32,
@@ -2448,10 +2443,10 @@ fn key_to_vk(key: Key) -> Option<u32> {
         "*" => 0x38,
         "(" => 0x39,
         ")" => 0x30,
-        "Left" => 0x25,
-        "Up" => 0x26,
-        "Right" => 0x27,
-        "Down" => 0x28,
+        "Left" | "ArrowLeft" | "⏴" => 0x25,
+        "Up" | "ArrowUp" | "⏶" => 0x26,
+        "Right" | "ArrowRight" | "⏵" => 0x27,
+        "Down" | "ArrowDown" | "⏷" => 0x28,
         _ => return None,
     })
 }

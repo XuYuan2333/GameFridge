@@ -70,7 +70,7 @@ const VK_QWERTY: [(&str, u32); 12] = [
     ("[", 0xDB),
     ("]", 0xDD),
 ];
-const VK_ASDF: [(&str, u32); 11] = [
+const VK_ASDF: [(&str, u32); 12] = [
     ("A", 0x41),
     ("S", 0x53),
     ("D", 0x44),
@@ -82,8 +82,9 @@ const VK_ASDF: [(&str, u32); 11] = [
     ("L", 0x4C),
     (";", 0xBA),
     ("'", 0xDE),
+    ("`", 0xC0),
 ];
-const VK_ZXCV: [(&str, u32); 10] = [
+const VK_ZXCV: [(&str, u32); 11] = [
     ("Z", 0x5A),
     ("X", 0x58),
     ("C", 0x43),
@@ -94,6 +95,7 @@ const VK_ZXCV: [(&str, u32); 10] = [
     (",", 0xBC),
     (".", 0xBE),
     ("/", 0xBF),
+    ("\\", 0xDC),
 ];
 const VK_BOTTOM: [(&str, u32); 7] = [
     ("Esc", 0x1B),
@@ -215,8 +217,9 @@ fn is_action_modal(id: u64) -> bool {
 impl App {
     // ============================================================ 数据与动作
 
-    fn open_vk_modal(&mut self, target: RecordTarget, ctx: &Context) {
+    pub(super) fn open_vk_modal(&mut self, target: RecordTarget, ctx: &Context) {
         let prefill = match target {
+            RecordTarget::PanelKey => Some(self.settings.panel_mods),
             RecordTarget::MacroKey(idx) => self
                 .macro_editing
                 .and_then(|mid| self.macro_store.get(mid))
@@ -251,21 +254,11 @@ impl App {
                 self.apply_recording(RecordTarget::MacroKey(idx), mods, vk, ctx);
             }
             RecordTarget::MacroTrigger => {
-                if !macros::key_trigger_valid(mods, vk) {
-                    self.toast("快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F12", true);
-                    ctx.request_repaint();
-                    return;
-                }
                 self.vk_modal = None;
                 self.vk_mods = 0;
                 self.apply_recording(RecordTarget::MacroTrigger, mods, vk, ctx);
             }
             RecordTarget::PanelKey => {
-                if !macros::key_trigger_valid(mods, vk) {
-                    self.toast("快捷键需含 Ctrl / Alt / Shift / Win，或使用 F1–F12", true);
-                    ctx.request_repaint();
-                    return;
-                }
                 self.vk_modal = None;
                 self.vk_mods = 0;
                 self.apply_recording(RecordTarget::PanelKey, mods, vk, ctx);
@@ -415,14 +408,13 @@ impl App {
     pub fn handle_macro_action(&mut self, id: u64, ctx: &Context) -> bool {
         // ---- 虚拟键盘弹窗优先处理 ----
         if id == ids::VK_CANCEL {
-            if self.vk_modal.is_some() {
-                self.vk_modal = None;
+            if let Some(target) = self.vk_modal.take() {
                 self.vk_mods = 0;
                 self.nav.reset_base();
-                self.nav.focus(if self.macro_modal.is_some() {
-                    ids::MACRO_MODAL_VK
-                } else {
-                    ids::MACRO_TRIG_VK
+                self.nav.focus(match target {
+                    RecordTarget::PanelKey => ids::SET_HOTKEY_PANEL_VK,
+                    RecordTarget::MacroKey(_) if self.macro_modal.is_some() => ids::MACRO_MODAL_VK,
+                    _ => ids::MACRO_TRIG_VK,
                 });
             }
             ctx.request_repaint();
@@ -1469,7 +1461,7 @@ impl App {
 
     // ============================================================ 虚拟键盘弹窗
 
-    fn draw_vk_modal(&mut self, _ui: &mut Ui, ctx: &Context, area: Rect) {
+    pub(super) fn draw_vk_modal(&mut self, _ui: &mut Ui, ctx: &Context, area: Rect) {
         if self.vk_modal.is_none() {
             return;
         }
