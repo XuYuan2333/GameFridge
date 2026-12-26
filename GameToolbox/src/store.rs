@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.8.0";
+pub const APP_VERSION: &str = "0.8.1";
 /// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合
 const HOTKEY_REV: u32 = 2;
 pub const MIN_FPS: i32 = 10;
@@ -61,7 +61,6 @@ pub struct Settings {
     pub last_target_name: String,
     pub last_target_path: String,
     pub limit_fps: i32,
-    pub limit_backend: i32,
     pub limit_remember: bool,
     pub limit_enabled: bool,
     pub limit_exe_path: String,
@@ -85,7 +84,6 @@ impl Default for Settings {
             last_target_name: String::new(),
             last_target_path: String::new(),
             limit_fps: 60,
-            limit_backend: 0,
             limit_remember: true,
             limit_enabled: false,
             limit_exe_path: String::new(),

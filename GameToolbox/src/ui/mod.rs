@@ -9,7 +9,7 @@ use crate::audio;
 use crate::cpu_tune::CpuTune;
 use crate::fridge::{FridgeResult, FridgeService};
 use crate::input::{self, HotkeyCfg, HotkeyEvent, HotkeyKind, PadAction, SharedHotkeyCfg, TrayEvent};
-use crate::limiter::{rtss, FrameLimiter, LimitBackend};
+use crate::limiter::FrameLimiter;
 use crate::macros::{self, MacroAction, MacroFire, MacroStore, Trigger};
 use crate::monitor::Monitor;
 use crate::native;
@@ -50,8 +50,6 @@ pub mod ids {
     pub const LIMIT_TOGGLE: u64 = 30;
     pub const LIMIT_MINUS: u64 = 31;
     pub const LIMIT_PLUS: u64 = 32;
-    pub const LIMIT_BACKEND_BUILTIN: u64 = 33;
-    pub const LIMIT_BACKEND_RTSS: u64 = 34;
     pub const LIMIT_REMEMBER: u64 = 35;
 
     pub const SET_OPEN_DATA: u64 = 42;
@@ -261,7 +259,6 @@ pub struct App {
     pub page: Page,
 
     pub status: Option<(String, bool, Instant)>,
-    pub rtss_installed: bool,
 
     // 面板状态：visible = 在屏上（含滑入中）；closing = 滑出动画中
     pub visible: bool,
@@ -396,7 +393,6 @@ impl App {
             nav: Nav::new(),
             page: Page::Home,
             status: None,
-            rtss_installed: rtss::installed(),
             visible: false,
             closing: false,
             slide_t: 0.0,
@@ -860,7 +856,6 @@ impl App {
         // 重新识别：后台重扫游戏库（Steam / Epic / GOG / Xbox），并强制刷新窗口列表
         self.monitor.rescan_library();
         self.monitor.refresh(&self.settings, true);
-        self.rtss_installed = rtss::installed();
         self.toast("已刷新窗口列表并重新识别游戏", false);
     }
 
@@ -885,15 +880,7 @@ impl App {
         match self.page {
             Page::Home => self.do_refresh(),
             Page::Fridge => self.open_fridge_close_confirm(ctx),
-            Page::Limiter => {
-                let next = if self.limiter.backend == LimitBackend::BuiltIn {
-                    LimitBackend::Rtss
-                } else {
-                    LimitBackend::BuiltIn
-                };
-                self.limiter.set_backend(next, &mut self.settings);
-                self.toast(format!("锁帧引擎已切换为「{}」", next.label()), false);
-            }
+            Page::Limiter => {}
             Page::Cpu => {
                 let target = self.monitor.target().cloned();
                 self.cpu_tune.retune(&mut self.settings, target.as_ref());
@@ -1947,14 +1934,6 @@ impl App {
                 let fps = self.limiter.target_fps + 5;
                 self.limiter.set_target_fps(fps, &mut self.settings);
             }
-            ids::LIMIT_BACKEND_BUILTIN => {
-                self.limiter.set_backend(LimitBackend::BuiltIn, &mut self.settings);
-                self.drain_limiter_toasts();
-            }
-            ids::LIMIT_BACKEND_RTSS => {
-                self.limiter.set_backend(LimitBackend::Rtss, &mut self.settings);
-                self.drain_limiter_toasts();
-            }
             ids::LIMIT_REMEMBER => {
                 let on = !self.settings.limit_remember;
                 self.limiter.set_remember(on, &mut self.settings);
@@ -2490,7 +2469,6 @@ impl App {
         if self.last_scan.elapsed() >= Duration::from_millis(scan_ms) {
             self.last_scan = Instant::now();
             self.monitor.refresh(&self.settings, false);
-            self.rtss_installed = rtss::installed();
         }
         {
             let Monitor {

@@ -7,7 +7,7 @@
 use crate::fridge;
 use crate::limiter::inject;
 use crate::limiter::shm::Shm;
-use crate::limiter::{FrameLimiter, LimitBackend};
+use crate::limiter::FrameLimiter;
 use crate::native::{self, WindowEntry};
 use crate::store::{self, Settings};
 use serde::{Deserialize, Serialize};
@@ -703,10 +703,6 @@ impl CpuTune {
         let pid = t.pid;
         // 1) 内置锁帧正在同一游戏上运行：直接复用它的共享内存帧计数，不重复注入。
         if limiter.active && limiter.active_pid == pid {
-            if limiter.backend == LimitBackend::Rtss {
-                self.fail_unavailable("RTSS 模式无帧率遥测".into(), true);
-                return false;
-            }
             if self.shm.is_none() {
                 self.shm = Shm::open_or_create();
             }

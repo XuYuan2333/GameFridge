@@ -3,7 +3,6 @@ use super::theme::*;
 use super::widgets::*;
 use super::*;
 use crate::cpu_tune::{CORE_OPTIONS, FREQ_OPTIONS};
-use crate::limiter::rtss;
 use crate::monitor::Monitor;
 use crate::store::{FPS_PRESETS, MAX_FPS, MIN_FPS};
 
@@ -745,7 +744,6 @@ impl App {
         let active = self.limiter.active;
         let busy = self.limiter.busy;
         let fps = self.limiter.target_fps;
-        let backend = self.limiter.backend;
         let active_pid = self.limiter.active_pid;
         let measured = self.limiter.measured_fps;
         let active_title = self.limiter.active_title.clone();
@@ -753,8 +751,6 @@ impl App {
         let notice = self.limiter.notice.clone();
         let busy_text = self.limiter.busy_text.clone();
         let target = self.monitor.target().cloned();
-        let rtss_installed = self.rtss_installed;
-        let rtss_running = rtss::running().is_some();
 
         let body = area;
         let cw = body.width();
@@ -795,54 +791,8 @@ impl App {
             }
         }
 
-        // ---------- 锁帧引擎（两张磁贴） ----------
-        let eng_y = fps_card.bottom() + 10.0;
-        let tw = (cw - 10.0) / 2.0;
-        let th = 96.0;
-        let e1 = Rect::from_min_size(Pos2::new(body.left(), eng_y), egui::vec2(tw, th));
-        let e2 = Rect::from_min_size(Pos2::new(e1.right() + 10.0, eng_y), egui::vec2(tw, th));
-        if tile(
-            ui,
-            &p,
-            &mut self.nav,
-            ids::LIMIT_BACKEND_BUILTIN,
-            e1,
-            true,
-            "bolt",
-            "内置引擎",
-            Some("DX9 / DX11"),
-            BLUE,
-            backend == LimitBackend::BuiltIn,
-        ) {
-            self.pending_actions.push(ids::LIMIT_BACKEND_BUILTIN);
-        }
-        let rtss_sub = if rtss_installed {
-            if rtss_running {
-                "运行中"
-            } else {
-                "未运行"
-            }
-        } else {
-            "未安装"
-        };
-        if tile(
-            ui,
-            &p,
-            &mut self.nav,
-            ids::LIMIT_BACKEND_RTSS,
-            e2,
-            true,
-            "gauge",
-            "RTSS",
-            Some(rtss_sub),
-            PURPLE,
-            backend == LimitBackend::Rtss,
-        ) {
-            self.pending_actions.push(ids::LIMIT_BACKEND_RTSS);
-        }
-
         // ---------- 主操作按钮 ----------
-        let act_rect = Rect::from_min_size(Pos2::new(body.left(), e1.bottom() + 10.0), egui::vec2(cw, 50.0));
+        let act_rect = Rect::from_min_size(Pos2::new(body.left(), fps_card.bottom() + 10.0), egui::vec2(cw, 50.0));
         let same_target = target.as_ref().map(|t| t.pid == active_pid).unwrap_or(false);
         let (act_label, act_kind, act_icon, act_enabled): (String, BtnKind, &str, bool) = if busy {
             (busy_text.clone(), BtnKind::Soft, "clock", false)
@@ -867,7 +817,6 @@ impl App {
         // ---------- 状态卡片 ----------
         let st_card = Rect::from_min_size(Pos2::new(body.left(), act_rect.bottom() + 10.0), egui::vec2(cw, (body.bottom() - act_rect.bottom() - 10.0).max(124.0)));
         let err_mode = !last_error.is_empty() && !active;
-        // 已锁帧但带有重要提示（例如 RTSS 晚于游戏启动、需重启游戏才生效）时，也在状态卡上持续展示
         let active_notice = active && !notice.is_empty();
         let notice_mode = !notice.is_empty() && !active && !err_mode;
         let warn_card = notice_mode || active_notice;
@@ -890,7 +839,7 @@ impl App {
             },
         );
         let (state_text, state_color) = if active {
-            (format!("锁帧中 · {}", backend.label()), GREEN)
+            ("锁帧中".to_string(), GREEN)
         } else if err_mode {
             ("出错了".to_string(), RED)
         } else if notice_mode {
@@ -903,7 +852,7 @@ impl App {
 
         // 实时 / 目标帧率大数字
         let (big, big_color, suffix): (String, Color32, &str) = if active {
-            if backend == LimitBackend::BuiltIn && measured > 0.05 {
+            if measured > 0.05 {
                 (format!("{:.1}", measured), GREEN, "实时 FPS")
             } else {
                 (format!("{}", fps), GREEN, "目标 FPS")
