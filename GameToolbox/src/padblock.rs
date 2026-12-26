@@ -240,6 +240,238 @@ fn ensure_dll(x86: bool) -> Option<String> {
     Some(file.to_string_lossy().to_string())
 }
 
+// ------------------------------------------------------------ 反作弊判定（只看是否真正在运行）
+// 旧逻辑只要游戏目录里有两个层级内的反作弊特征文件名就跳过；单机游戏目录里残留的
+// EasyAntiCheat / start_protected_game 等安装文件会被误判成反作弊，导致手柄独占不生效。
+// 现在只在这几种情况下认为反作弊处于激活状态：
+//   1) 目标进程里已加载反作弊模块（BEClient / SGuard / ACE / EasyAntiCheat 等）；
+//   2) 目标进程的父进程链是反作弊启动器 / 反作弊进程；
+//   3) 目录里有对应特征文件，并且同族反作弊进程确实在运行。
+const AC_NAME_HINTS: &[&str] = &[
+    "easyanticheat",
+    "startprotectedgame",
+    "beservice",
+    "battleye",
+    "belauncher",
+    "sguard",
+    "aceguard",
+    "acebase",
+    "acessc",
+    "anticheatexpert",
+    "eaanticheat",
+    "eaaanticheat",
+    "eaaaticheat",
+    "denuvoanticheat",
+    "gamemon",
+    "nprotect",
+    "gameguard",
+    "xigncode",
+    "wellbia",
+    "randgrid",
+];
+const AC_MODULE_HINTS: &[&str] = &[
+    "easyanticheat",
+    "beclient",
+    "battleye",
+    "beservice",
+    "sguard",
+    "aceguard",
+    "acebase",
+    "acessc",
+    "anticheatexpert",
+    "eaanticheat",
+    "eaaanticheat",
+    "eaaaticheat",
+    "denuvoanticheat",
+    "gamemon",
+    "nprotect",
+    "gameguard",
+    "xigncode",
+    "wellbia",
+    "randgrid",
+];
+
+fn squash(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 去掉目录与 .exe 后缀后规整为纯小写字母数字，便于匹配带空格 / 下划线的进程名。
+fn squash_stem(raw: &str) -> String {
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
+    let stem = if base.to_ascii_lowercase().ends_with(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    squash(stem)
+}
+
+fn is_ac_process_name(raw: &str, extra: Option<&[&str]>) -> bool {
+    let n = squash_stem(raw);
+    if n == "vgc" || n == "vgtray" {
+        return true;
+    }
+    let hit = AC_NAME_HINTS.iter().any(|h| n.contains(h));
+    if hit {
+        return true;
+    }
+    extra
+        .map(|hints| hints.iter().any(|h| n.contains(h)))
+        .unwrap_or(false)
+}
+
+fn process_table() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = native::CreateToolhelp32Snapshot(native::TH32CS_SNAPPROCESS, 0);
+        if snap == native::INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e = native::PROCESSENTRY32W::default();
+        if native::Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                out.push((
+                    e.th32_process_id,
+                    e.th32_parent_process_id,
+                    native::from_wide(&e.sz_exe_file),
+                ));
+                if native::Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        native::CloseHandle(snap);
+    }
+    out
+}
+
+fn target_has_ac_module(pid: u32) -> Option<String> {
+    unsafe {
+        let mut snap = native::CreateToolhelp32Snapshot(
+            native::TH32CS_SNAPMODULE | native::TH32CS_SNAPMODULE32,
+            pid,
+        );
+        if snap == native::INVALID_HANDLE_VALUE {
+            snap = native::CreateToolhelp32Snapshot(native::TH32CS_SNAPMODULE, pid);
+            if snap == native::INVALID_HANDLE_VALUE {
+                return None;
+            }
+        }
+        let mut e = native::MODULEENTRY32W::default();
+        let mut hit = None;
+        if native::Module32FirstW(snap, &mut e) != 0 {
+            loop {
+                let name = native::from_wide(&e.sz_module);
+                let n = squash(&name);
+                if AC_MODULE_HINTS.iter().any(|h| n.contains(*h)) {
+                    hit = Some(name);
+                    break;
+                }
+                if native::Module32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        native::CloseHandle(snap);
+        hit
+    }
+}
+
+fn parent_is_ac(procs: &[(u32, u32, String)], pid: u32) -> Option<String> {
+    let mut cur = pid;
+    for _ in 0..4 {
+        let Some((_, ppid, _)) = procs.iter().find(|(p, _, _)| *p == cur) else {
+            break;
+        };
+        if *ppid == 0 || *ppid == cur {
+            break;
+        }
+        let Some((_, _, name)) = procs.iter().find(|(p, _, _)| p == ppid) else {
+            break;
+        };
+        if is_ac_process_name(name, None) {
+            return Some(name.clone());
+        }
+        cur = *ppid;
+    }
+    None
+}
+
+/// 把目录里命中的反作弊文件名归到同族进程特征；未知返回 None。
+fn ac_family_hints(hit: &str) -> Option<&'static [&'static str]> {
+    let h = squash(hit);
+    if h.contains("easyanticheat") || h.contains("startprotectedgame") {
+        Some(&["easyanticheat", "startprotectedgame"])
+    } else if h.contains("battleye") || h.contains("beservice") {
+        Some(&["battleye", "beservice", "belauncher"])
+    } else if h.contains("sguard")
+        || h.contains("aceguard")
+        || h.contains("acebase")
+        || h.contains("acessc")
+        || h.contains("anticheatexpert")
+    {
+        Some(&[
+            "sguard",
+            "aceguard",
+            "acebase",
+            "acessc",
+            "anticheatexpert",
+        ])
+    } else if h.contains("vgk") || h.contains("vgc") {
+        Some(&["vgc", "vgtray"])
+    } else if h.contains("eaanticheat") || h.contains("eaaanticheat") || h.contains("eaaaticheat") {
+        Some(&["eaanticheat", "eaaanticheat", "eaaaticheat"])
+    } else if h.contains("denuvoanticheat") {
+        Some(&["denuvoanticheat"])
+    } else if h.contains("nprotect") || h.contains("gameguard") || h.contains("gamemon") {
+        Some(&["nprotect", "gameguard", "gamemon"])
+    } else if h.contains("xigncode") || h.contains("wellbia") {
+        Some(&["xigncode", "wellbia"])
+    } else if h.contains("randgrid") {
+        Some(&["randgrid"])
+    } else {
+        None
+    }
+}
+
+fn active_ac_name(
+    procs: &[(u32, u32, String)],
+    hit: &str,
+) -> Option<String> {
+    if let Some(hints) = ac_family_hints(hit) {
+        let mut matched = None;
+        for (_, _, name) in procs {
+            if is_ac_process_name(name, Some(hints)) {
+                matched = Some(name.clone());
+                break;
+            }
+        }
+        return matched;
+    }
+    // 未归类的特征：有同族进程名就直接报，否则保守视为激活（保持旧行为）。
+    procs
+        .iter()
+        .find(|(_, _, name)| is_ac_process_name(name, None))
+        .map(|(_, _, name)| name.clone())
+        .or_else(|| Some(hit.to_string()))
+}
+
+fn detect_active_anti_cheat(pid: u32, procs: &[(u32, u32, String)]) -> Option<String> {
+    if let Some(m) = target_has_ac_module(pid) {
+        return Some(m);
+    }
+    if let Some(p) = parent_is_ac(procs, pid) {
+        return Some(p);
+    }
+    if let Some(hit) = fridge::detect_anti_cheat(pid) {
+        return active_ac_name(procs, &hit);
+    }
+    None
+}
+
 fn retain_recent(v: &mut Vec<(u32, Instant)>, pid: u32) {
     v.retain(|(p, _)| *p != pid);
     if v.len() > 64 {
@@ -283,12 +515,16 @@ fn worker(rx: mpsc::Receiver<Job>) {
             skipped.push(pid);
             continue;
         }
-        // 与锁帧引擎一致：检测到反作弊特征就绝不注入，避免封号/掉线。
-        if fridge::detect_anti_cheat(pid).is_some() {
+        // 只在反作弊确实处于激活状态时跳过注入；单机游戏目录里残留的安装文件不算。
+        let procs = process_table();
+        if let Some(ac) = detect_active_anti_cheat(pid, &procs) {
             skipped.push(pid);
             if !warned.contains(&pid) {
                 warned.push(pid);
-                push_notice(&job.ctx, "检测到反作弊特征，已跳动手柄独占以免封号");
+                push_notice(
+                    &job.ctx,
+                    &format!("检测到运行中的反作弊（{}），已跳过手柄独占以免封号", ac),
+                );
             }
             continue;
         }
