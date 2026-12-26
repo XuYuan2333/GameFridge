@@ -2,7 +2,9 @@
 use super::theme::*;
 use super::widgets::*;
 use super::*;
-use crate::cpu_tune::{CORE_OPTIONS, FREQ_OPTIONS};
+use crate::cpu_tune::{
+    FREQ_MAX_MHZ, FREQ_MIN_MHZ, FREQ_STEP_MHZ, MAX_CORE_SELECT,
+};
 use crate::monitor::Monitor;
 use crate::store::{FPS_PRESETS, MAX_FPS, MIN_FPS};
 
@@ -901,6 +903,7 @@ impl App {
         let mode = self.cpu_tune.mode();
         let status = self.cpu_tune.status_text();
         let (sel_cores, sel_mhz) = self.cpu_tune.manual_values(target.as_ref());
+        let mut show_mhz = self.cpu_freq_drag.unwrap_or(sel_mhz);
         let all_cores = self.cpu_tune.all_cores();
         let running = self.cpu_tune.is_tuning();
 
@@ -969,20 +972,19 @@ impl App {
             self.pending_actions.push(ids::CPU_AUTO_TOGGLE);
         }
 
-        // ---------- 手动：核心数量 ----------
-        let mut y = auto_card.bottom() + 18.0;
+        // ---------- 手动：核心数量（8–1 核，不参与自动计算） ----------
+        let mut y = auto_card.bottom() + 12.0;
         p.text(Pos2::new(body.left() + 2.0, y), Align2::LEFT_CENTER, "核心", bold(12.0), TEXT2);
         y += 16.0;
-        let core_opts: Vec<u8> = CORE_OPTIONS
-            .iter()
-            .copied()
-            .filter(|c| *c <= all_cores)
-            .collect();
-        let core_opts = if core_opts.is_empty() { vec![all_cores.max(1)] } else { core_opts };
-        let cgap = 8.0;
+        let max_core = all_cores.min(MAX_CORE_SELECT).max(1);
+        let core_opts: Vec<u8> = (1..=max_core).rev().collect();
+        let cgap = 4.0;
         let ccw = (cw - cgap * (core_opts.len() as f32 - 1.0)) / core_opts.len() as f32;
         for (i, c) in core_opts.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(body.left() + i as f32 * (ccw + cgap), y), egui::vec2(ccw, 46.0));
+            let r = Rect::from_min_size(
+                Pos2::new(body.left() + i as f32 * (ccw + cgap), y),
+                egui::vec2(ccw, 44.0),
+            );
             let cid = ids::cpu_core(*c);
             if choice_tile(
                 ui,
@@ -990,7 +992,7 @@ impl App {
                 &mut self.nav,
                 cid,
                 r,
-                &format!("{} 核", c),
+                &format!("{}", c),
                 sel_cores == *c,
                 has_target,
                 PURPLE,
@@ -998,44 +1000,188 @@ impl App {
                 self.pending_actions.push(cid);
             }
         }
-        y += 46.0 + 18.0;
+        y += 44.0 + 12.0;
 
-        // ---------- 手动：最高频率 ----------
-        p.text(Pos2::new(body.left() + 2.0, y), Align2::LEFT_CENTER, "最高频率", bold(12.0), TEXT2);
-        y += 16.0;
-        let fgap = 8.0;
-        let cols = 4.0;
-        let fcw = (cw - fgap * (cols - 1.0)) / cols;
-        let fh = 42.0;
-        for (i, (mhz, label)) in FREQ_OPTIONS.iter().enumerate() {
-            let col = (i % 4) as f32;
-            let row = (i / 4) as f32;
-            let r = Rect::from_min_size(
-                Pos2::new(body.left() + col * (fcw + fgap), y + row * (fh + fgap)),
-                egui::vec2(fcw, fh),
-            );
-            let mid = ids::cpu_mhz(i);
-            let text = if *mhz == 0 {
-                "不限".to_string()
+        // ---------- 手动：最高频率（1000–5100 MHz，100 MHz 步进） ----------
+        let head_h = 30.0;
+        let unlim_w = 68.0;
+        let unlim_rect = Rect::from_min_size(Pos2::new(body.right() - unlim_w, y), egui::vec2(unlim_w, head_h));
+        p.text(
+            Pos2::new(body.left() + 2.0, y + head_h / 2.0),
+            Align2::LEFT_CENTER,
+            "最高频率",
+            bold(12.0),
+            TEXT2,
+        );
+        let unlim_sel = sel_mhz == 0 && self.cpu_freq_drag.is_none();
+        if choice_tile(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::CPU_FREQ_UNLIMITED,
+            unlim_rect,
+            "不限",
+            unlim_sel,
+            has_target,
+            BLUE,
+        ) {
+            self.pending_actions.push(ids::CPU_FREQ_UNLIMITED);
+        }
+        let freq_hdr_y = y + head_h / 2.0;
+        let value_right_x = unlim_rect.left() - 8.0;
+        y += head_h + 4.0;
+
+        // 频率滑块：触摸/鼠标拖动，松手应用一次
+        let step_w = 44.0;
+        let minus_rect = Rect::from_min_size(Pos2::new(body.left(), y), egui::vec2(step_w, 44.0));
+        let plus_rect = Rect::from_min_size(Pos2::new(body.right() - step_w, y), egui::vec2(step_w, 44.0));
+        let can_minus = has_target && sel_mhz != FREQ_MIN_MHZ;
+        let can_plus = has_target && sel_mhz != 0 && sel_mhz < FREQ_MAX_MHZ;
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::CPU_FREQ_MINUS,
+            minus_rect,
+            can_minus,
+            BtnKind::Soft,
+            Some("minus"),
+            "",
+        ) {
+            self.pending_actions.push(ids::CPU_FREQ_MINUS);
+        }
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::CPU_FREQ_PLUS,
+            plus_rect,
+            can_plus,
+            BtnKind::Soft,
+            Some("plus"),
+            "",
+        ) {
+            self.pending_actions.push(ids::CPU_FREQ_PLUS);
+        }
+        let track_zone = Rect::from_min_max(
+            Pos2::new(minus_rect.right() + 6.0, y),
+            Pos2::new(plus_rect.left() - 6.0, y + 44.0),
+        );
+        let slider_resp = ui.interact(
+            track_zone,
+            Id::new(ids::CPU_FREQ_SLIDER),
+            if has_target { Sense::click_and_drag() } else { Sense::hover() },
+        );
+        if has_target && (slider_resp.dragged() || slider_resp.clicked()) {
+            if let Some(pos) = slider_resp.interact_pointer_pos() {
+                let bar_w = (track_zone.width() - 12.0).max(1.0);
+                let frac = ((pos.x - (track_zone.left() + 6.0)) / bar_w).clamp(0.0, 1.0);
+                let steps = ((FREQ_MAX_MHZ - FREQ_MIN_MHZ) / FREQ_STEP_MHZ) as f32;
+                let idx = (frac * steps).round() as u32;
+                let mhz = FREQ_MIN_MHZ + idx * FREQ_STEP_MHZ;
+                if slider_resp.dragged() {
+                    if self.cpu_freq_drag != Some(mhz) {
+                        self.cpu_freq_drag = Some(mhz);
+                        ui.ctx().request_repaint();
+                    }
+                    show_mhz = mhz;
+                } else if slider_resp.clicked() {
+                    show_mhz = mhz;
+                    self.pending_actions.push(ids::cpu_freq(mhz));
+                }
+            }
+        }
+        if slider_resp.drag_stopped() {
+            if let Some(mhz) = self.cpu_freq_drag.take() {
+                self.pending_actions.push(ids::cpu_freq(mhz));
+            }
+        }
+        let knob_mhz = if slider_resp.dragged() || slider_resp.drag_stopped() {
+            show_mhz.max(FREQ_MIN_MHZ).min(FREQ_MAX_MHZ)
+        } else if sel_mhz == 0 {
+            FREQ_MAX_MHZ
+        } else {
+            sel_mhz.clamp(FREQ_MIN_MHZ, FREQ_MAX_MHZ)
+        };
+        let frac = (knob_mhz.saturating_sub(FREQ_MIN_MHZ)) as f32
+            / (FREQ_MAX_MHZ - FREQ_MIN_MHZ).max(1) as f32;
+        let bx0 = track_zone.left() + 6.0;
+        let bx1 = track_zone.right() - 6.0;
+        let knob_x = bx0 + frac * (bx1 - bx0);
+        let cy = track_zone.center().y;
+        let bar = Rect::from_min_max(Pos2::new(bx0, cy - 3.5), Pos2::new(bx1, cy + 3.5));
+        p.rect_filled(bar, Rounding::same(3.5), CARD3);
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(bx0, cy - 3.5),
+            Pos2::new(knob_x.max(bx0 + 7.0), cy + 3.5),
+        );
+        p.rect_filled(
+            fill_rect,
+            Rounding::same(3.5),
+            if has_target { BLUE } else { alpha(BLUE, 80) },
+        );
+        let knob_active = has_target && (slider_resp.hovered() || slider_resp.dragged());
+        let knob_pos = Pos2::new(knob_x, cy);
+        let knob_r = if knob_active { 9.0 } else { 8.0 };
+        p.circle_filled(
+            knob_pos,
+            knob_r,
+            if !has_target {
+                alpha(TEXT3, 160)
+            } else if knob_active {
+                Color32::WHITE
             } else {
-                format!("{} GHz", label)
-            };
+                mix(TEXT, Color32::WHITE, 0.35)
+            },
+        );
+        p.circle_stroke(
+            knob_pos,
+            knob_r,
+            Stroke::new(2.0_f32, if has_target { BLUE } else { alpha(BLUE, 90) }),
+        );
+        // 当前频率数值（拖动时实时预览）
+        let freq_txt = if show_mhz == 0 {
+            "不限".to_string()
+        } else {
+            format!("{:.1} GHz", show_mhz as f64 / 1000.0)
+        };
+        text_elided(
+            &p,
+            Pos2::new(value_right_x, freq_hdr_y),
+            Align2::RIGHT_CENTER,
+            &freq_txt,
+            bold(13.0),
+            if has_target { TEXT } else { TEXT3 },
+            (unlim_rect.left() - body.left() - 80.0).max(70.0),
+        );
+        y += 44.0 + 8.0;
+
+        // 快捷档位（可再精细微调）
+        let presets: [u32; 5] = [4800, 3600, 2400, 1500, 1000];
+        let pgap = 6.0;
+        let pw = (cw - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32;
+        for (i, mhz) in presets.iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(body.left() + i as f32 * (pw + pgap), y),
+                egui::vec2(pw, 34.0),
+            );
+            let fid = ids::cpu_freq(*mhz);
+            let label = format!("{:.1}", *mhz as f64 / 1000.0);
             if choice_tile(
                 ui,
                 &p,
                 &mut self.nav,
-                mid,
+                fid,
                 r,
-                &text,
-                sel_mhz == *mhz,
+                &label,
+                sel_mhz == *mhz && self.cpu_freq_drag.is_none(),
                 has_target,
                 BLUE,
             ) {
-                self.pending_actions.push(mid);
+                self.pending_actions.push(fid);
             }
         }
-        let rows = ((FREQ_OPTIONS.len() + 3) / 4) as f32;
-        y += rows * (fh + fgap) + 4.0;
+        y += 34.0 + 12.0;
 
         // ---------- 重新优化 ----------
         let retune_rect = Rect::from_min_size(Pos2::new(body.left(), y), egui::vec2(cw, 46.0));
@@ -1090,15 +1236,15 @@ impl App {
             bold(24.0),
             if has_target { TEXT } else { TEXT3 },
         );
-        let freq_txt = if sel_mhz == 0 {
+        let card_freq_txt = if show_mhz == 0 {
             "不限".to_string()
         } else {
-            format!("{:.1} GHz", sel_mhz as f64 / 1000.0)
+            format!("{:.1} GHz", show_mhz as f64 / 1000.0)
         };
         p.text(
             Pos2::new(st_card.left() + half + 6.0, mid_y),
             Align2::LEFT_CENTER,
-            &freq_txt,
+            &card_freq_txt,
             bold(24.0),
             if has_target { TEXT } else { TEXT3 },
         );

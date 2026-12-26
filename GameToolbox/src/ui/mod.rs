@@ -79,9 +79,13 @@ pub mod ids {
     pub const MACRO_MODAL_VK: u64 = 67;
     pub const MACRO_TRIG_VK: u64 = 68;
     pub const VK_CANCEL: u64 = 69;
+    pub const CPU_FREQ_MINUS: u64 = 70;
+    pub const CPU_FREQ_PLUS: u64 = 71;
+    pub const CPU_FREQ_UNLIMITED: u64 = 72;
+    pub const CPU_FREQ_SLIDER: u64 = 73;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
-    pub const CPU_MHZ_BASE: u64 = 0x3C00_0000;
+    pub const CPU_FREQ_BASE: u64 = 0x3F00_0000;
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
     pub const VK_KEY_BASE: u64 = 0x3E00_0000;
 
@@ -133,8 +137,8 @@ pub mod ids {
     pub fn cpu_core(cores: u8) -> u64 {
         CPU_CORE_BASE + cores as u64
     }
-    pub fn cpu_mhz(idx: usize) -> u64 {
-        CPU_MHZ_BASE + idx as u64
+    pub fn cpu_freq(mhz: u32) -> u64 {
+        CPU_FREQ_BASE + mhz as u64
     }
     pub fn vk_mod(bit_idx: usize) -> u64 {
         VK_MOD_BASE + bit_idx as u64
@@ -255,6 +259,8 @@ pub struct App {
     pub fridge: FridgeService,
     pub limiter: FrameLimiter,
     pub cpu_tune: CpuTune,
+    /// CPU 频率滑块正在拖动时的预览值（MHz）；松手才真正应用
+    pub cpu_freq_drag: Option<u32>,
     pub nav: Nav,
     pub page: Page,
 
@@ -390,6 +396,7 @@ impl App {
             fridge: FridgeService::default(),
             limiter,
             cpu_tune,
+            cpu_freq_drag: None,
             nav: Nav::new(),
             page: Page::Home,
             status: None,
@@ -599,6 +606,7 @@ impl App {
         self.macro_delay_modal = None;
         self.vk_modal = None;
         self.vk_mods = 0;
+        self.cpu_freq_drag = None;
         self.macro_editing = None;
         self.macro_edit_mode = false;
         self.last_macro_editing = false;
@@ -827,6 +835,7 @@ impl App {
             };
             self.scroll_fridge = 0.0;
             self.scroll_macro = 0.0;
+            self.cpu_freq_drag = None;
             if self.recording.is_some() {
                 self.recording = None;
                 self.pad_capture_seen = 0;
@@ -1895,15 +1904,46 @@ impl App {
             _ if id >= ids::CPU_CORE_BASE && id < ids::CPU_CORE_BASE + 0x100 => {
                 let cores = (id - ids::CPU_CORE_BASE) as u8;
                 let target = self.monitor.target().cloned();
-                self.cpu_tune.apply_manual(Some(cores), None, &mut self.settings, target.as_ref());
-                self.drain_cpu_toasts();
+                let cur = self.cpu_tune.manual_values(target.as_ref()).0;
+                if cores != cur {
+                    self.cpu_tune.apply_manual(Some(cores), None, &mut self.settings, target.as_ref());
+                    self.drain_cpu_toasts();
+                }
             }
-            _ if ids::dyn_off(id, ids::CPU_MHZ_BASE).is_some() => {
-                let idx = ids::dyn_off(id, ids::CPU_MHZ_BASE).unwrap_or(0);
-                let mhz = crate::cpu_tune::FREQ_OPTIONS.get(idx).map(|x| x.0).unwrap_or(0);
+            ids::CPU_FREQ_MINUS | ids::CPU_FREQ_PLUS | ids::CPU_FREQ_UNLIMITED => {
+                use crate::cpu_tune::{FREQ_MAX_MHZ, FREQ_MIN_MHZ, FREQ_STEP_MHZ};
                 let target = self.monitor.target().cloned();
-                self.cpu_tune.apply_manual(None, Some(mhz), &mut self.settings, target.as_ref());
-                self.drain_cpu_toasts();
+                let cur = self.cpu_tune.manual_values(target.as_ref()).1;
+                let next = match id {
+                    ids::CPU_FREQ_UNLIMITED => 0,
+                    ids::CPU_FREQ_MINUS => {
+                        if cur == 0 {
+                            FREQ_MAX_MHZ
+                        } else {
+                            cur.saturating_sub(FREQ_STEP_MHZ).max(FREQ_MIN_MHZ)
+                        }
+                    }
+                    _ => {
+                        if cur == 0 {
+                            0
+                        } else {
+                            cur.saturating_add(FREQ_STEP_MHZ).min(FREQ_MAX_MHZ)
+                        }
+                    }
+                };
+                if next != cur {
+                    self.cpu_tune.apply_manual(None, Some(next), &mut self.settings, target.as_ref());
+                    self.drain_cpu_toasts();
+                }
+            }
+            _ if ids::dyn_off(id, ids::CPU_FREQ_BASE).is_some() => {
+                let mhz = (id - ids::CPU_FREQ_BASE) as u32;
+                let target = self.monitor.target().cloned();
+                let cur = self.cpu_tune.manual_values(target.as_ref()).1;
+                if mhz != cur {
+                    self.cpu_tune.apply_manual(None, Some(mhz), &mut self.settings, target.as_ref());
+                    self.drain_cpu_toasts();
+                }
             }
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),

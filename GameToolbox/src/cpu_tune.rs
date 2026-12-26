@@ -1,8 +1,8 @@
 //! 无驱动智能 CPU 调度：
 //!   - 用进程亲和性把游戏限制在指定数量的物理核（同核 SMT 成对保留）；
 //!   - 克隆当前 Windows 电源方案，仅修改克隆方案的 PROCFREQMAX（最高频率上限），不动原方案；
-//!   - 自动优化采用「帧率守护的渐进降频/降核」：先测基线，再逐档降低最高频率，最后尝试减少物理核；
-//!     每一档观察数秒，掉帧或帧时间恶化就立即回退并记住稳定档；
+//!   - 自动优化采用「帧率守护的渐进降频」：先测基线，再逐档降低最高频率到 1000 MHz；
+//!     每一档观察数秒，掉帧或帧时间恶化就立即回退并记住稳定档；核心数始终由用户手动控制（8–1 核）；
 //!   - 每游戏方案持久化到 cpu.json；游戏退出 / 工具箱退出 / 下次启动自检都会切回原电源方案。
 use crate::fridge;
 use crate::limiter::inject;
@@ -17,18 +17,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// 自动调频可选的最高频率上限（MHz）；0 表示不限制（使用原电源方案）。
-pub const FREQ_OPTIONS: [(u32, &str); 7] = [
-    (0, "不限"),
-    (4800, "4.8"),
-    (4500, "4.5"),
-    (4200, "4.2"),
-    (3900, "3.9"),
-    (3600, "3.6"),
-    (3300, "3.3"),
+/// 最高频率调节范围（MHz）。0 表示不限制（使用原电源方案）。
+pub const FREQ_MIN_MHZ: u32 = 1000;
+pub const FREQ_MAX_MHZ: u32 = 5100;
+pub const FREQ_STEP_MHZ: u32 = 100;
+/// 自动调优逐档尝试的最高频率上限（MHz），从 4800 一路降到 1000；0 表示不限。
+pub const AUTO_FREQ_STEPS: [u32; 14] = [
+    4800, 4500, 4200, 3900, 3600, 3300, 3000, 2700, 2400, 2100, 1800, 1500, 1200, 1000,
 ];
-/// 手动可选物理核心数（掌机 8 核为准；不足 8 核时自动裁剪）。
-pub const CORE_OPTIONS: [u8; 3] = [8, 6, 4];
+/// 核心数量手动可选范围 8 到 1，不超过本机物理核心数。
+pub const MAX_CORE_SELECT: u8 = 8;
 
 const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 const SETTING_PROCFREQMAX: &str = "75b0ae3f-bce0-45a7-8c89-c9611c25e100";
@@ -50,6 +48,8 @@ pub struct CpuProfile {
     pub mhz: u32,
     pub manual: bool,
     pub tuned: bool,
+    /// 核心数是否由用户手动选择（旧版自动选核生成的方案此字段为 false，加载时回退到全部物理核）
+    pub cores_manual: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -117,7 +117,6 @@ enum Phase {
     Warmup,
     Baseline,
     TrialFreq(usize),
-    TrialCore(usize),
     Stable,
     Unavailable,
 }
@@ -148,12 +147,8 @@ pub struct CpuTune {
     trial_eval: f32,
     trial_fps: f64,
     trial_p99: f64,
-    stable_freq_idx: usize,
-    stable_cores: u8,
-    core_choices: Vec<u8>,
-    core_next: usize,
+    stable_mhz: u32,
     freq_supported: bool,
-    core_supported: bool,
     tune_started: Instant,
     paused_at: Option<Instant>,
 
@@ -204,12 +199,8 @@ impl CpuTune {
             trial_eval: 0.0,
             trial_fps: 0.0,
             trial_p99: 0.0,
-            stable_freq_idx: 0,
-            stable_cores: 0,
-            core_choices: Vec::new(),
-            core_next: 0,
+            stable_mhz: 0,
             freq_supported: true,
-            core_supported: true,
             tune_started: Instant::now(),
             paused_at: None,
             shm: None,
@@ -233,7 +224,6 @@ impl CpuTune {
         }
         let all = tune.all_cores();
         tune.session_cores = all;
-        tune.stable_cores = all;
         // 启动自检：若上次异常退出时正使用克隆限频方案，立即切回原方案。
         if let Ok(active) = active_scheme() {
             if !tune.store.limit_scheme.is_empty() && active == tune.store.limit_scheme {
@@ -261,7 +251,7 @@ impl CpuTune {
     pub fn is_tuning(&self) -> bool {
         matches!(
             self.phase,
-            Phase::WaitTelemetry | Phase::Warmup | Phase::Baseline | Phase::TrialFreq(_) | Phase::TrialCore(_)
+            Phase::WaitTelemetry | Phase::Warmup | Phase::Baseline | Phase::TrialFreq(_)
         )
     }
 
@@ -287,7 +277,12 @@ impl CpuTune {
                 return (self.session_cores, self.session_mhz);
             }
             if let Some(p) = self.store.find(&t.exe_path) {
-                return (p.cores.clamp(1, all.max(1)), p.mhz);
+                let cores = if p.manual || p.cores_manual {
+                    p.cores.clamp(1, all.max(1))
+                } else {
+                    all
+                };
+                return (cores, normalize_limit_mhz(p.mhz));
             }
         }
         (all, 0)
@@ -308,14 +303,10 @@ impl CpuTune {
             CpuMode::Tuning => match self.phase {
                 Phase::WaitTelemetry => "等待帧率".to_string(),
                 Phase::Warmup | Phase::Baseline => "计算中".to_string(),
-                Phase::TrialFreq(i) => {
-                    let label = FREQ_OPTIONS.get(i).map(|x| x.1).unwrap_or("?");
-                    format!("计算中 · {}", label)
-                }
-                Phase::TrialCore(i) => {
-                    let c = self.core_choices.get(i).copied().unwrap_or(self.session_cores);
-                    format!("计算中 · {} 核", c)
-                }
+                Phase::TrialFreq(i) => match AUTO_FREQ_STEPS.get(i) {
+                    Some(mhz) => format!("计算中 · {:.1} GHz", *mhz as f64 / 1000.0),
+                    None => "计算中".to_string(),
+                },
                 _ => "计算中".to_string(),
             },
             CpuMode::Auto => format!("已优化 · {}", summary_text(self.session_cores, self.session_mhz)),
@@ -445,10 +436,11 @@ impl CpuTune {
         let prof = self.store.find(&t.exe_path).cloned();
         match prof {
             Some(p) if p.manual => {
-                let cores = p.cores.clamp(1, self.all_cores().max(1));
-                let mhz = p.mhz;
+                let all = self.all_cores();
+                let cores = p.cores.clamp(1, all.max(1));
+                let mhz = normalize_limit_mhz(p.mhz);
                 let mut errs = Vec::new();
-                if cores < self.all_cores() {
+                if cores < all {
                     if let Err(e) = self.apply_cores(cores) {
                         errs.push(e);
                     }
@@ -470,10 +462,16 @@ impl CpuTune {
                 }
             }
             Some(p) if settings.cpu_smart => {
-                let cores = p.cores.clamp(1, self.all_cores().max(1));
-                let mhz = p.mhz;
+                let all = self.all_cores();
+                // 自动方案只自动决定频率；旧版自动选核（cores_manual=false）回退到全部物理核
+                let cores = if p.cores_manual {
+                    p.cores.clamp(1, all.max(1))
+                } else {
+                    all
+                };
+                let mhz = normalize_limit_mhz(p.mhz);
                 let mut errs = Vec::new();
-                if cores < self.all_cores() {
+                if cores < all {
                     if let Err(e) = self.apply_cores(cores) {
                         errs.push(e);
                     }
@@ -488,6 +486,18 @@ impl CpuTune {
                 self.phase = Phase::Stable;
                 if errs.is_empty() {
                     self.mode = CpuMode::Auto;
+                    if p.cores != cores || p.mhz != mhz || p.cores_manual != (cores < all) {
+                        let tuned = p.tuned;
+                        self.store.upsert(CpuProfile {
+                            exe_path: t.exe_path.clone(),
+                            cores,
+                            mhz,
+                            manual: false,
+                            tuned,
+                            cores_manual: cores < all,
+                        });
+                        self.store.save();
+                    }
                 } else {
                     self.mode = CpuMode::Unavailable;
                     self.phase = Phase::Unavailable;
@@ -510,8 +520,8 @@ impl CpuTune {
     }
 
     fn start_tuning(&mut self, t: &WindowEntry) {
-        self.restore_defaults();
-        self.session_cores = self.all_cores();
+        // 频率回到默认不限制再开始基线；核心数保持用户当前选择，自动调优不再改动核心
+        self.restore_frequency();
         self.session_mhz = 0;
         self.mode = CpuMode::Tuning;
         self.phase = Phase::WaitTelemetry;
@@ -523,19 +533,8 @@ impl CpuTune {
         self.acc_time = 0.0;
         self.trial_settle = 0.0;
         self.trial_eval = 0.0;
-        self.stable_freq_idx = 0;
-        self.stable_cores = self.all_cores();
+        self.stable_mhz = 0;
         self.freq_supported = true;
-        self.core_supported = self.physical.len() >= 4;
-        let all = self.all_cores();
-        let mut choices = Vec::new();
-        for c in [6u8, 4u8] {
-            if c < all && c >= 4 {
-                choices.push(c);
-            }
-        }
-        self.core_choices = choices;
-        self.core_next = 0;
         self.tune_started = Instant::now();
         self.paused_at = None;
         self.reset_telemetry();
@@ -592,16 +591,20 @@ impl CpuTune {
         self.store.save();
     }
 
-    fn restore_defaults(&mut self) {
+    fn restore_frequency(&mut self) {
         if self.plan_active {
             let _ = self.restore_original_plan();
         }
+        self.session_mhz = 0;
+    }
+
+    fn restore_defaults(&mut self) {
+        self.restore_frequency();
         if let Some(orig) = self.orig_affinity.take() {
             if self.target_pid != 0 {
                 let _ = native::set_process_affinity(self.target_pid, orig);
             }
         }
-        self.session_mhz = 0;
         self.session_cores = self.all_cores();
     }
 
@@ -627,6 +630,7 @@ impl CpuTune {
         if mhz == 0 {
             return self.restore_original_plan();
         }
+        let mhz = normalize_limit_mhz(mhz);
         self.ensure_plan()?;
         let scheme = self.store.limit_scheme.clone();
         if scheme.is_empty() {
@@ -874,7 +878,7 @@ impl CpuTune {
             return;
         }
         let p99 = match self.phase {
-            Phase::Baseline | Phase::TrialFreq(_) | Phase::TrialCore(_) => {
+            Phase::Baseline | Phase::TrialFreq(_) => {
                 compute_p99_ms(shm.frame_times_since(self.ring_start), fps)
             }
             _ => compute_p99_ms(shm.recent_frame_times(), fps),
@@ -916,16 +920,15 @@ impl CpuTune {
                         self.fail_unavailable("帧率数据不足".into(), true);
                         return;
                     }
-                    self.begin_freq_trial(1);
+                    self.begin_freq_trial(0);
                 }
             }
-            Phase::TrialFreq(idx) => self.consume_trial_sample(true, idx, fps, p99, dt),
-            Phase::TrialCore(idx) => self.consume_trial_sample(false, idx, fps, p99, dt),
+            Phase::TrialFreq(idx) => self.consume_trial_sample(idx, fps, p99, dt),
             _ => {}
         }
     }
 
-    fn consume_trial_sample(&mut self, is_freq: bool, idx: usize, fps: f64, p99: f64, dt: f32) {
+    fn consume_trial_sample(&mut self, idx: usize, fps: f64, p99: f64, dt: f32) {
         if self.trial_settle > 0.0 {
             self.trial_settle -= dt;
             if self.trial_settle <= 0.0 {
@@ -952,39 +955,32 @@ impl CpuTune {
         let passed = fps_ok && p99_ok && avg_fps >= 12.0;
 
         if passed {
-            if is_freq {
-                self.stable_freq_idx = idx;
-                self.begin_freq_trial(idx + 1);
-            } else {
-                if let Some(&c) = self.core_choices.get(idx) {
-                    self.stable_cores = c;
-                }
-                self.core_next = idx + 1;
-                self.begin_core_phase();
+            if let Some(&mhz) = AUTO_FREQ_STEPS.get(idx) {
+                self.stable_mhz = mhz;
             }
-        } else if is_freq {
-            // 回退到上一稳定频率
-            let mhz = FREQ_OPTIONS.get(self.stable_freq_idx).map(|x| x.0).unwrap_or(0);
-            match self.apply_frequency(mhz) {
-                Ok(()) => self.session_mhz = mhz,
-                Err(_) => self.session_mhz = 0,
-            }
-            self.begin_core_phase();
+            self.begin_freq_trial(idx + 1);
         } else {
-            // 回退到上一稳定核心数并结束调优
-            let cores = self.stable_cores;
-            let _ = self.apply_cores(cores);
-            self.session_cores = cores;
-            self.finish_tuning();
+            // 回退到上一稳定频率并结束调优
+            let mhz = self.stable_mhz;
+            match self.apply_frequency(mhz) {
+                Ok(()) => {
+                    self.session_mhz = mhz;
+                    self.finish_tuning();
+                }
+                Err(e) => {
+                    self.notify(format!("恢复 CPU 限频失败：{}", short_err(&e)), true);
+                    self.fail_unavailable(short_err(&e), false);
+                }
+            }
         }
     }
 
     fn begin_freq_trial(&mut self, idx: usize) {
-        if !self.freq_supported || idx >= FREQ_OPTIONS.len() {
-            self.begin_core_phase();
+        if !self.freq_supported || idx >= AUTO_FREQ_STEPS.len() {
+            self.finish_tuning();
             return;
         }
-        let mhz = FREQ_OPTIONS[idx].0;
+        let mhz = AUTO_FREQ_STEPS[idx];
         match self.apply_frequency(mhz) {
             Ok(()) => {
                 self.session_mhz = mhz;
@@ -997,73 +993,65 @@ impl CpuTune {
                 self.reset_sampling_clock();
             }
             Err(e) => {
-                self.freq_supported = false;
-                self.notify(format!("CPU 限频不可用：{}", short_err(&e)), true);
-                self.begin_core_phase();
-            }
-        }
-    }
-
-    fn begin_core_phase(&mut self) {
-        if !self.core_supported || self.core_next >= self.core_choices.len() {
-            self.finish_tuning();
-            return;
-        }
-        let idx = self.core_next;
-        let cores = self.core_choices[idx];
-        match self.apply_cores(cores) {
-            Ok(()) => {
-                self.session_cores = cores;
-                self.phase = Phase::TrialCore(idx);
-                self.trial_settle = TRIAL_SETTLE_SECS;
-                self.trial_eval = 0.0;
-                self.trial_fps = 0.0;
-                self.trial_p99 = 0.0;
-                self.reset_sampling_clock();
-            }
-            Err(e) => {
-                self.core_supported = false;
-                self.notify(format!("CPU 核心限制不可用：{}", short_err(&e)), true);
-                self.finish_tuning();
+                let msg = short_err(&e);
+                if idx == 0 && self.stable_mhz == 0 {
+                    // 第一档就写不进去：这套机器（或当前权限）不支持通过克隆方案限频
+                    self.freq_supported = false;
+                    self.notify(format!("CPU 限频不可用：{}", msg), true);
+                    if self.session_mhz != 0 && self.apply_frequency(0).is_ok() {
+                        self.session_mhz = 0;
+                    }
+                    self.fail_unavailable("CPU 限频不可用".into(), false);
+                } else {
+                    // 中间某一档（如过低的 1000 MHz）写不进去：保留上一稳定档结束
+                    let stable = self.stable_mhz;
+                    match self.apply_frequency(stable) {
+                        Ok(()) => {
+                            self.session_mhz = stable;
+                            self.finish_tuning();
+                        }
+                        Err(e2) => {
+                            self.notify(format!("恢复 CPU 限频失败：{}", short_err(&e2)), true);
+                            self.fail_unavailable(short_err(&e2), false);
+                        }
+                    }
+                }
             }
         }
     }
 
     fn finish_tuning(&mut self) {
-        // 应用最终稳定档（频率与核心数应在最近一次操作后已处于正确状态，这里兜底一次）
-        let mhz = FREQ_OPTIONS.get(self.stable_freq_idx).map(|x| x.0).unwrap_or(0);
+        // 应用最终稳定频率（核心数保持用户选择，不参与自动计算）
+        let mhz = self.stable_mhz;
         if self.session_mhz != mhz || (mhz == 0 && self.plan_active) {
             if self.apply_frequency(mhz).is_ok() {
                 self.session_mhz = mhz;
             }
         }
-        if self.session_cores != self.stable_cores {
-            if self.apply_cores(self.stable_cores).is_ok() {
-                self.session_cores = self.stable_cores;
-            }
-        }
         self.phase = Phase::Stable;
         self.mode = CpuMode::Auto;
         self.stop_telemetry();
+        let cores = self.session_cores.min(self.all_cores()).max(1);
+        self.session_cores = cores;
         let profile = CpuProfile {
             exe_path: self.target_exe.clone(),
-            cores: self.stable_cores,
+            cores,
             mhz,
             manual: false,
             tuned: true,
+            cores_manual: cores < self.all_cores(),
         };
         self.store.upsert(profile);
         self.store.save();
-        let summary = summary_text(self.session_cores, self.session_mhz);
+        let summary = summary_text(cores, mhz);
         self.notify(format!("CPU 优化完成：{}", summary), false);
     }
 
     fn abort_tuning_keep_stable(&mut self) {
-        let mhz = FREQ_OPTIONS.get(self.stable_freq_idx).map(|x| x.0).unwrap_or(0);
-        let _ = self.apply_frequency(mhz);
-        let _ = self.apply_cores(self.stable_cores);
-        self.session_mhz = mhz;
-        self.session_cores = self.stable_cores;
+        let mhz = self.stable_mhz;
+        if self.apply_frequency(mhz).is_ok() {
+            self.session_mhz = mhz;
+        }
         self.finish_tuning();
     }
 
@@ -1113,7 +1101,7 @@ impl CpuTune {
         // 先记下当前界面显示的数值（用户可能只改了其中一项），再取消正在进行的调优
         let (cur_cores, cur_mhz) = (self.session_cores, self.session_mhz);
         let new_cores = cores.unwrap_or(cur_cores).clamp(1, self.all_cores().max(1));
-        let new_mhz = mhz.unwrap_or(cur_mhz);
+        let new_mhz = normalize_limit_mhz(mhz.unwrap_or(cur_mhz));
         if self.is_tuning() {
             self.restore_defaults();
             self.stop_telemetry();
@@ -1163,6 +1151,7 @@ impl CpuTune {
             mhz: self.session_mhz,
             manual: true,
             tuned: true,
+            cores_manual: self.session_cores < self.all_cores(),
         };
         self.store.upsert(profile);
         self.store.save();
@@ -1186,12 +1175,34 @@ impl CpuTune {
             self.target_pid = t.pid;
             self.target_exe = t.exe_path.clone();
         }
+        let all = self.all_cores();
+        // 保留用户当前（或已保存方案里）的核心数选择，只重新计算频率
+        let keep_cores = self.manual_values(Some(t)).0.clamp(1, all.max(1));
+        self.stop_telemetry();
         self.store.remove(&t.exe_path);
         self.store.save();
         self.restore_defaults();
+        if keep_cores < all {
+            if self.apply_cores(keep_cores).is_ok() {
+                self.session_cores = keep_cores;
+            }
+        } else {
+            self.session_cores = all;
+        }
         self.start_tuning(t);
         self.notify("开始计算 CPU 最优调度", false);
     }
+}
+
+/// 将手动输入的频率归一化到 1000–5100 MHz、100 MHz 步进；0 表示不限制。
+pub fn normalize_limit_mhz(mhz: u32) -> u32 {
+    if mhz == 0 {
+        return 0;
+    }
+    let steps = (FREQ_MAX_MHZ - FREQ_MIN_MHZ) / FREQ_STEP_MHZ;
+    let clamped = mhz.clamp(FREQ_MIN_MHZ, FREQ_MAX_MHZ) - FREQ_MIN_MHZ;
+    let idx = ((clamped + FREQ_STEP_MHZ / 2) / FREQ_STEP_MHZ).min(steps);
+    FREQ_MIN_MHZ + idx * FREQ_STEP_MHZ
 }
 
 fn summary_text(cores: u8, mhz: u32) -> String {
