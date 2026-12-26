@@ -4,7 +4,7 @@ use super::pages::panel_card;
 use super::theme::*;
 use super::widgets::*;
 use super::*;
-use crate::macros::{self, MacroAction, MouseButton, Trigger, KEY_PRESETS, MAX_ACTIONS, PAD_CHOICES};
+use crate::macros::{self, MacroAction, MouseButton, KEY_PRESETS, MAX_ACTIONS};
 use crate::store::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
@@ -142,14 +142,6 @@ fn vk_mods_preview(mods: u32) -> String {
     }
 }
 
-fn macro_kind_idx(t: &Trigger) -> usize {
-    match t {
-        Trigger::Key { .. } => 0,
-        Trigger::Mouse { .. } => 1,
-        Trigger::Gamepad { .. } => 2,
-    }
-}
-
 /// 小号选择 chip（触发类型 tab、鼠标键、修饰键、手柄键、延迟预设通用）。
 fn chip(
     ui: &Ui,
@@ -228,13 +220,6 @@ impl App {
                     MacroAction::Key { mods, .. } => Some(*mods),
                     _ => None,
                 }),
-            RecordTarget::MacroTrigger => self
-                .macro_editing
-                .and_then(|mid| self.macro_store.get(mid))
-                .and_then(|m| match m.trigger {
-                    Trigger::Key { mods, .. } => Some(mods),
-                    _ => None,
-                }),
             _ => None,
         };
         self.vk_mods = prefill.unwrap_or(0);
@@ -253,11 +238,6 @@ impl App {
                 self.macro_modal = None;
                 self.apply_recording(RecordTarget::MacroKey(idx), mods, vk, ctx);
             }
-            RecordTarget::MacroTrigger => {
-                self.vk_modal = None;
-                self.vk_mods = 0;
-                self.apply_recording(RecordTarget::MacroTrigger, mods, vk, ctx);
-            }
             RecordTarget::PanelKey => {
                 self.vk_modal = None;
                 self.vk_mods = 0;
@@ -269,17 +249,9 @@ impl App {
 
     pub fn save_macros(&mut self, ctx: &Context) {
         self.macro_store.save();
-        macros::sync_runtime(&self.macro_store.macros);
+        // 磁贴不再注册全局快捷键；这里仅同步「录制呼出热键时暂停」的状态
         if let Ok(mut cfg) = self.hotkey_cfg.lock() {
-            cfg.macros = self
-                .macro_store
-                .macros
-                .iter()
-                .filter_map(|m| match m.trigger {
-                    Trigger::Key { mods, vk } if vk != 0 => Some((m.id, mods, vk)),
-                    _ => None,
-                })
-                .collect();
+            cfg.macros.clear();
             cfg.suspended = self.recording.is_some();
         }
         input::reload_hotkeys(&self.hotkey_hwnd);
@@ -294,8 +266,8 @@ impl App {
         self.scroll_macro = 0.0;
         self.save_macros(ctx);
         self.nav.reset_base();
-        self.nav.focus(ids::macro_trig_type(0));
-        self.toast("已添加磁贴：录制快捷键或选择手柄 / 鼠标组合", false);
+        self.nav.focus(ids::MACRO_NAME_EDIT);
+        self.toast("已添加磁贴：可设置名称与执行操作", false);
         ctx.request_repaint();
     }
 
@@ -313,7 +285,7 @@ impl App {
             return;
         }
         if self.macro_store.macros.is_empty() {
-            self.toast("还没有磁贴，请先点「添加快捷键」或「添加文件」", false);
+            self.toast("还没有磁贴，请先点「添加磁贴」或「添加文件」", false);
             return;
         }
         let cur_mid = self.nav.current().and_then(|id| {
@@ -406,6 +378,21 @@ impl App {
 
     /// 返回 true 表示 id 属于磁贴页（已处理或已忽略）。
     pub fn handle_macro_action(&mut self, id: u64, ctx: &Context) -> bool {
+        // ---- 磁贴命名弹窗优先处理 ----
+        if id == ids::MACRO_NAME_EDIT {
+            if let Some(mid) = self.macro_editing {
+                self.open_name_modal(mid, ctx);
+            }
+            return true;
+        }
+        if self.name_modal.is_some() {
+            if id == ids::MACRO_NAME_OK {
+                self.confirm_name_modal(ctx);
+            } else if id == ids::MACRO_NAME_CANCEL {
+                self.cancel_name_modal(ctx);
+            }
+            return true;
+        }
         // ---- 虚拟键盘弹窗优先处理 ----
         if id == ids::VK_CANCEL {
             if let Some(target) = self.vk_modal.take() {
@@ -414,7 +401,7 @@ impl App {
                 self.nav.focus(match target {
                     RecordTarget::PanelKey => ids::SET_HOTKEY_PANEL_VK,
                     RecordTarget::MacroKey(_) if self.macro_modal.is_some() => ids::MACRO_MODAL_VK,
-                    _ => ids::MACRO_TRIG_VK,
+                    _ => ids::MACRO_MODAL_VK,
                 });
             }
             ctx.request_repaint();
@@ -438,12 +425,6 @@ impl App {
         if id == ids::MACRO_MODAL_VK {
             if let Some(idx) = self.macro_modal {
                 self.open_vk_modal(RecordTarget::MacroKey(idx), ctx);
-            }
-            return true;
-        }
-        if id == ids::MACRO_TRIG_VK {
-            if self.macro_editing.is_some() {
-                self.open_vk_modal(RecordTarget::MacroTrigger, ctx);
             }
             return true;
         }
@@ -609,12 +590,6 @@ impl App {
             }
             return true;
         }
-        if id == ids::MACRO_TRIG_RECORD {
-            if self.macro_editing.is_some() {
-                self.start_recording(RecordTarget::MacroTrigger, ctx);
-            }
-            return true;
-        }
         if id == ids::MACRO_ADD_ACTION_KEY || id == ids::MACRO_ADD_ACTION_MOUSE || id == ids::MACRO_ADD_ACTION_DELAY {
             let mut new_idx = None;
             if let Some(mid) = self.macro_editing {
@@ -696,7 +671,7 @@ impl App {
                 self.macro_delay_modal = None;
                 self.scroll_macro = 0.0;
                 self.nav.reset_base();
-                self.nav.focus(ids::macro_trig_type(macro_kind_idx(&self.macro_store.get(mid).unwrap().trigger)));
+                self.nav.focus(ids::MACRO_NAME_EDIT);
             }
             ctx.request_repaint();
             return true;
@@ -743,56 +718,6 @@ impl App {
                 if n > 0 {
                     self.focus_action_row(idx.min(n - 1));
                 }
-            }
-            return true;
-        }
-        if let Some(kind) = ids::dyn_off(id, ids::MACRO_TRIG_TYPE_BASE) {
-            if let Some(m) = self.macro_store.get_mut(mid) {
-                let new_t = match kind {
-                    0 => Trigger::Key { mods: 0, vk: 0 },
-                    1 => Trigger::Mouse { button: MouseButton::X1, mods: 0 },
-                    _ => Trigger::Gamepad { mask: macros::PAD_LB | macros::PAD_RB },
-                };
-                if macro_kind_idx(&m.trigger) != kind {
-                    m.trigger = new_t;
-                }
-            }
-            self.save_macros(ctx);
-            self.nav.focus(ids::macro_trig_type(kind));
-            return true;
-        }
-        if let Some(bi) = ids::dyn_off(id, ids::MACRO_MOUSE_BTN_BASE) {
-            if let Some(button) = MouseButton::ALL.get(bi).copied() {
-                if let Some(m) = self.macro_store.get_mut(mid) {
-                    if let Trigger::Mouse { button: cur, .. } = &mut m.trigger {
-                        *cur = button;
-                    }
-                }
-                self.save_macros(ctx);
-            }
-            return true;
-        }
-        if let Some(mi) = ids::dyn_off(id, ids::MACRO_MOUSE_MOD_BASE) {
-            let bits = [MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN];
-            if let Some(bit) = bits.get(mi) {
-                if let Some(m) = self.macro_store.get_mut(mid) {
-                    if let Trigger::Mouse { mods, .. } = &mut m.trigger {
-                        *mods ^= *bit;
-                    }
-                }
-                self.save_macros(ctx);
-            }
-            return true;
-        }
-        if let Some(pi) = ids::dyn_off(id, ids::MACRO_PAD_CHIP_BASE) {
-            if let Some((_, bit)) = PAD_CHOICES.get(pi) {
-                if let Some(m) = self.macro_store.get_mut(mid) {
-                    match &mut m.trigger {
-                        Trigger::Gamepad { mask } => *mask ^= *bit,
-                        _ => m.trigger = Trigger::Gamepad { mask: *bit },
-                    }
-                }
-                self.save_macros(ctx);
             }
             return true;
         }
@@ -861,11 +786,11 @@ impl App {
         let body = area;
         let cw = body.width();
 
-        // 顶部两个入口：添加快捷键磁贴 / 添加文件磁贴
+        // 顶部两个入口：添加操作磁贴 / 添加文件磁贴
         let bw = (cw - 8.0) / 2.0;
         let add_rect = Rect::from_min_size(Pos2::new(body.left(), body.top()), egui::vec2(bw, 40.0));
         let add_file_rect = Rect::from_min_size(Pos2::new(add_rect.right() + 8.0, body.top()), egui::vec2(bw, 40.0));
-        if button(ui, &p, &mut self.nav, ids::MACRO_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加快捷键") {
+        if button(ui, &p, &mut self.nav, ids::MACRO_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加磁贴") {
             self.pending_actions.push(ids::MACRO_ADD);
         }
         if button(ui, &p, &mut self.nav, ids::MACRO_ADD_FILE, add_file_rect, true, BtnKind::Purple, Some("folder"), "添加文件") {
@@ -1065,22 +990,27 @@ impl App {
                     rr.width() - 54.0 - 12.0,
                 );
 
-                // 触发方式（文件磁贴不占副行，标题已显示文件名）
-                if !is_file {
-                    let trig_color = match &m.trigger {
-                        Trigger::Key { vk, .. } if *vk == 0 => AMBER,
-                        Trigger::Gamepad { mask } if !macros::pad_combo_valid(*mask) => AMBER,
-                        _ => TEXT2,
+                // 自定义名称时，副行展示默认组合 / 文件名；未命名时标题本身就是默认内容
+                let has_custom = !m.name.trim().is_empty();
+                if has_custom {
+                    let sub = if is_file {
+                        crate::native::file_name_of(&m.file_path)
+                    } else {
+                        let pick = m
+                            .actions
+                            .iter()
+                            .find(|a| !matches!(a, MacroAction::Delay { .. }))
+                            .or_else(|| m.actions.first());
+                        pick.map(macros::action_text).unwrap_or_else(|| "点击执行".to_string())
                     };
-                    let trig = macros::trigger_line(&m.trigger);
-                    if !trig.is_empty() {
+                    if !sub.is_empty() {
                         text_elided(
                             &clipped,
                             Pos2::new(rr.left() + 13.0, rr.top() + 78.0),
                             Align2::LEFT_CENTER,
-                            &trig,
+                            &sub,
                             prop(11.0),
-                            trig_color,
+                            TEXT2,
                             rr.width() - 26.0,
                         );
                     }
@@ -1111,122 +1041,30 @@ impl App {
         }
 
         // ---- 顶部返回条 ----
-        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 34.0));
+        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 36.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_EDIT_BACK, back_rect, true, BtnKind::Ghost, Some("chevron_left"), "返回") {
             self.pending_actions.push(ids::MACRO_EDIT_BACK);
         }
-        p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑磁贴", bold(15.0), TEXT);
+        p.text(Pos2::new(area.left() + 94.0, area.top() + 19.5), Align2::LEFT_CENTER, "编辑磁贴", bold(15.0), TEXT);
 
-        // ---- 触发方式卡片 ----
-        let trig_card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 156.0));
-        panel_card(&p, trig_card, CARD2, BORDER);
-        p.text(Pos2::new(trig_card.left() + 14.0, trig_card.top() + 19.0), Align2::LEFT_CENTER, "触发方式", bold(12.0), TEXT3);
-
-        let tabs_y = trig_card.top() + 33.0;
-        let tab_w = (cw - 28.0 - 8.0) / 3.0;
-        let cur_kind = macro_kind_idx(&m.trigger);
-        for (i, label) in ["键盘", "鼠标", "手柄"].iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0 + i as f32 * (tab_w + 4.0), tabs_y), egui::vec2(tab_w, 32.0));
-            if chip(ui, &p, &mut self.nav, ids::macro_trig_type(i), r, label, cur_kind == i, BLUE) {
-                self.pending_actions.push(ids::macro_trig_type(i));
-            }
-        }
-
-        let y0 = tabs_y + 44.0;
-        match &m.trigger {
-            Trigger::Key { mods: _, vk } => {
-                let vk_rect = Rect::from_min_size(Pos2::new(trig_card.right() - 14.0 - 96.0, y0), egui::vec2(96.0, 44.0));
-                let rec_rect = Rect::from_min_size(Pos2::new(vk_rect.left() - 8.0 - 84.0, y0), egui::vec2(84.0, 44.0));
-                let chip_w = (rec_rect.left() - 8.0 - (trig_card.left() + 14.0)).max(80.0);
-                let chip_rect = Rect::from_min_size(Pos2::new(trig_card.left() + 14.0, y0 + 1.0), egui::vec2(chip_w, 42.0));
-                p.rect(chip_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, if *vk == 0 { BORDER } else { BORDER_LIGHT }));
-                let txt = macros::trigger_combo_text(&m.trigger);
-                text_elided(
-                    &p,
-                    chip_rect.center(),
-                    Align2::CENTER_CENTER,
-                    &txt,
-                    if *vk == 0 { prop(11.5) } else { bold(14.0) },
-                    if *vk == 0 { TEXT3 } else { TEXT },
-                    chip_rect.width() - 12.0,
-                );
-                let kind = if *vk == 0 { BtnKind::Primary } else { BtnKind::Soft };
-                if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_RECORD, rec_rect, true, kind, Some("bolt"), if *vk == 0 { "录制" } else { "重录" }) {
-                    self.pending_actions.push(ids::MACRO_TRIG_RECORD);
-                }
-                if button(ui, &p, &mut self.nav, ids::MACRO_TRIG_VK, vk_rect, true, BtnKind::Soft, Some("tune"), "虚拟键盘") {
-                    self.pending_actions.push(ids::MACRO_TRIG_VK);
-                }
-            }
-            Trigger::Mouse { button: cur_btn, mods } => {
-                let n = MouseButton::ALL.len() as f32;
-                let gap = 6.0;
-                let bw = (cw - 28.0 - gap * (n - 1.0)) / n;
-                for (i, b) in MouseButton::ALL.iter().enumerate() {
-                    let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 14.0 + i as f32 * (bw + gap), y0),
-                        egui::vec2(bw, 32.0),
-                    );
-                    if chip(ui, &p, &mut self.nav, ids::macro_mouse_btn(i), r, b.label(), *b == *cur_btn, BLUE) {
-                        self.pending_actions.push(ids::macro_mouse_btn(i));
-                    }
-                }
-                let mods_list = [("Ctrl", MOD_CONTROL), ("Alt", MOD_ALT), ("Shift", MOD_SHIFT), ("Win", MOD_WIN)];
-                let mw = (cw - 28.0 - gap * 3.0) / 4.0;
-                for (i, (label, bit)) in mods_list.iter().enumerate() {
-                    let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 14.0 + i as f32 * (mw + gap), y0 + 38.0),
-                        egui::vec2(mw, 32.0),
-                    );
-                    if chip(ui, &p, &mut self.nav, ids::macro_mouse_mod(i), r, label, mods & *bit != 0, PURPLE) {
-                        self.pending_actions.push(ids::macro_mouse_mod(i));
-                    }
-                }
-            }
-            Trigger::Gamepad { mask } => {
-                let n = 6.0;
-                let gap = 6.0;
-                let bw = (cw - 28.0 - gap * (n - 1.0)) / n;
-                let bh = 32.0;
-                for (i, (label, bit)) in PAD_CHOICES.iter().enumerate() {
-                    let col = (i % 6) as f32;
-                    let row = (i / 6) as f32;
-                    let r = Rect::from_min_size(
-                        Pos2::new(trig_card.left() + 14.0 + col * (bw + gap), y0 + row * (bh + 6.0)),
-                        egui::vec2(bw, bh),
-                    );
-                    if chip(ui, &p, &mut self.nav, ids::macro_pad_chip(i), r, label, mask & *bit != 0, BLUE) {
-                        self.pending_actions.push(ids::macro_pad_chip(i));
-                    }
-                }
-                if !macros::pad_combo_valid(*mask) {
-                    text_elided(
-                        &p,
-                        Pos2::new(trig_card.right() - 14.0, trig_card.top() + 19.0),
-                        Align2::RIGHT_CENTER,
-                        "至少 2 键（L3/R3 可单键）",
-                        prop(10.0),
-                        AMBER,
-                        cw - 90.0,
-                    );
-                }
-            }
-        }
+        // ---- 名称卡片（留空则默认显示组合键） ----
+        let name_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 46.0), egui::vec2(cw, 68.0));
+        let name_bottom = self.draw_name_card(ui, &p, name_rect, &m);
 
         // ---- 执行操作 ----
-        let ah_y = trig_card.bottom() + 16.0;
-        p.text(Pos2::new(area.left() + 2.0, ah_y), Align2::LEFT_CENTER, "执行操作", bold(12.0), TEXT2);
-
-        let rows_top = ah_y + 16.0;
-        let row_h = 40.0;
-        let stride = 44.0;
+        p.text(Pos2::new(area.left() + 2.0, name_bottom + 18.0), Align2::LEFT_CENTER, "执行操作", bold(12.0), TEXT2);
+        let rows_top = name_bottom + 30.0;
+        // 按可用高度自适应行距（720p 逻辑高度下用 56，矮屏自动收紧，避免底部按钮被挤出）
+        let rows_avail = (area.bottom() - rows_top - 110.0).max(160.0);
+        let stride = (rows_avail / MAX_ACTIONS as f32).clamp(40.0, 56.0);
+        let row_h = stride - 6.0;
         for (i, a) in m.actions.iter().enumerate().take(MAX_ACTIONS) {
             let rr = Rect::from_min_size(Pos2::new(area.left(), rows_top + i as f32 * stride), egui::vec2(cw, row_h));
             let row_id = ids::macro_action_row(i);
             let del_id = ids::macro_action_del(i);
             let resp = ui.interact(rr, Id::new(row_id), Sense::click());
             let focused = self.nav.register(row_id, rr);
-            let del_rect = Rect::from_min_size(Pos2::new(rr.right() - 34.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
+            let del_rect = Rect::from_center_size(Pos2::new(rr.right() - 24.0, rr.center().y), egui::vec2(32.0, 32.0));
             let pointer = ui.ctx().pointer_hover_pos();
             let hovered = resp.hovered();
             if resp.clicked() {
@@ -1241,24 +1079,25 @@ impl App {
                 }
             }
 
-            let fill = if hovered || focused { CARD_HOVER } else { CARD2 };
-            let border = if focused { FOCUS_BORDER } else { BORDER };
+            let hover_t = anim_bool(ui.ctx(), Id::new(("macro_row_hover", row_id)), hovered, 0.1);
+            let fill = mix(CARD2, CARD_HOVER, hover_t);
+            let border = if focused { FOCUS_BORDER } else { alpha(mix(BORDER, BORDER_LIGHT, hover_t), 255) };
             p.rect(rr, Rounding::same(10.0), fill, Stroke::new(1.0_f32, border));
 
             let (icon, color, bg) = action_visual(a);
-            let it = Rect::from_min_size(Pos2::new(rr.left() + 8.0, rr.top() + 6.0), egui::vec2(28.0, 28.0));
-            p.rect_filled(it, Rounding::same(8.0), bg);
-            draw_icon(&p, icon, it.center(), 6.8, color, 1.7);
+            let it = Rect::from_center_size(Pos2::new(rr.left() + 26.0, rr.center().y), egui::vec2(34.0, 34.0));
+            p.rect_filled(it, Rounding::same(9.0), bg);
+            draw_icon(&p, icon, it.center(), 7.8, color, 1.75);
 
             let line = format!("{} · {}", macros::action_kind_label(a), macros::action_text(a));
             text_elided(
                 &p,
-                Pos2::new(rr.left() + 44.0, rr.top() + 20.0),
+                Pos2::new(rr.left() + 50.0, rr.center().y),
                 Align2::LEFT_CENTER,
                 &line,
-                bold(11.8),
+                bold(13.0),
                 TEXT,
-                rr.width() - 44.0 - 36.0,
+                rr.width() - 50.0 - 46.0,
             );
 
             // 右侧「−」删除操作
@@ -1268,7 +1107,7 @@ impl App {
             if dhover || dfocus {
                 p.rect_filled(del_rect, Rounding::same(8.0), if dhover { RED_BG } else { CARD3 });
             }
-            draw_icon(&p, "minus", del_rect.center(), 6.0, if dhover || dfocus { RED } else { TEXT3 }, 2.1);
+            draw_icon(&p, "minus", del_rect.center(), 6.6, if dhover || dfocus { RED } else { TEXT3 }, 2.1);
             if dresp.clicked() {
                 self.nav.focus(del_id);
                 self.pending_actions.push(del_id);
@@ -1287,15 +1126,15 @@ impl App {
             (ids::MACRO_ADD_ACTION_DELAY, "plus", "延迟"),
         ];
         for (i, (aid, ic, label)) in add_items.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(area.left() + i as f32 * (aw + 6.0), add_y), egui::vec2(aw, 32.0));
+            let r = Rect::from_min_size(Pos2::new(area.left() + i as f32 * (aw + 6.0), add_y), egui::vec2(aw, 40.0));
             if button(ui, &p, &mut self.nav, *aid, r, !full, BtnKind::Ghost, Some(ic), label) {
                 self.pending_actions.push(*aid);
             }
         }
 
         // ---- 立即执行 ----
-        let exec_y = add_y + 38.0;
-        let exec_h = (area.bottom() - exec_y - 4.0).clamp(38.0, 44.0);
+        let exec_y = add_y + 48.0;
+        let exec_h = (area.bottom() - exec_y - 4.0).clamp(42.0, 48.0);
         let exec_rect = Rect::from_min_size(Pos2::new(area.left(), exec_y), egui::vec2(cw, exec_h));
         if button(
             ui,
@@ -1313,21 +1152,81 @@ impl App {
         let _ = ctx;
     }
 
-    /// 文件磁贴编辑页：显示文件名 / 路径，可重新选择文件；点击「立即打开文件」等价于双击。
+    /// 名称卡片：点击整行弹出命名输入框；未填写时显示默认组合键 / 文件名。
+    fn draw_name_card(&mut self, ui: &Ui, p: &egui::Painter, card: Rect, m: &crate::macros::Macro) -> f32 {
+        panel_card(p, card, CARD2, BORDER);
+        p.text(
+            Pos2::new(card.left() + 14.0, card.center().y),
+            Align2::LEFT_CENTER,
+            "名称",
+            bold(12.0),
+            TEXT3,
+        );
+        let vr = Rect::from_min_size(
+            Pos2::new(card.left() + 62.0, card.top() + 12.0),
+            egui::vec2(card.width() - 62.0 - 12.0, 44.0),
+        );
+        let id = ids::MACRO_NAME_EDIT;
+        let resp = ui.interact(vr, Id::new(id), Sense::click());
+        let focused = self.nav.register(id, vr);
+        let hovered = resp.hovered();
+        let hover_t = anim_bool(ui.ctx(), Id::new(("name_edit_hover", id)), hovered, 0.10);
+        let fill = mix(CARD3, CARD_HOVER, hover_t);
+        let border = if focused {
+            FOCUS_BORDER
+        } else {
+            mix(BORDER_LIGHT, FOCUS_BORDER, hover_t * 0.55)
+        };
+        p.rect(vr, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+        let is_default = m.name.trim().is_empty();
+        let txt = if is_default {
+            format!("默认 · {}", macros::macro_title(m))
+        } else {
+            m.name.trim().to_string()
+        };
+        draw_icon(
+            p,
+            "tune",
+            Pos2::new(vr.left() + 19.0, vr.center().y),
+            7.4,
+            if is_default { TEXT3 } else { BLUE },
+            1.8,
+        );
+        text_elided(
+            p,
+            Pos2::new(vr.left() + 35.0, vr.center().y),
+            Align2::LEFT_CENTER,
+            &txt,
+            if is_default { prop(12.4) } else { bold(13.4) },
+            if is_default { TEXT2 } else { TEXT },
+            vr.width() - 46.0,
+        );
+        if resp.clicked() {
+            self.nav.focus(id);
+            self.pending_actions.push(id);
+        }
+        focus_ring(ui, p, id, vr, 9.0, focused);
+        card.bottom()
+    }
+
+    /// 文件磁贴编辑页：名称 + 文件路径 + 重新选择 / 立即打开。
     fn draw_file_editor(&mut self, ui: &mut Ui, ctx: &Context, area: Rect, m: &crate::macros::Macro) {
         let p = ui.painter().clone();
         let cw = area.width();
         let _ = ctx;
 
         // ---- 顶部返回条 ----
-        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 34.0));
+        let back_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 1.0), egui::vec2(82.0, 36.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_EDIT_BACK, back_rect, true, BtnKind::Ghost, Some("chevron_left"), "返回") {
             self.pending_actions.push(ids::MACRO_EDIT_BACK);
         }
-        p.text(Pos2::new(area.left() + 94.0, area.top() + 18.5), Align2::LEFT_CENTER, "编辑文件磁贴", bold(15.0), TEXT);
+        p.text(Pos2::new(area.left() + 94.0, area.top() + 19.5), Align2::LEFT_CENTER, "编辑文件磁贴", bold(15.0), TEXT);
+
+        let name_rect = Rect::from_min_size(Pos2::new(area.left(), area.top() + 46.0), egui::vec2(cw, 68.0));
+        let name_bottom = self.draw_name_card(ui, &p, name_rect, m);
 
         // ---- 文件卡片 ----
-        let card = Rect::from_min_size(Pos2::new(area.left(), area.top() + 42.0), egui::vec2(cw, 216.0));
+        let card = Rect::from_min_size(Pos2::new(area.left(), name_bottom + 10.0), egui::vec2(cw, 218.0));
         panel_card(&p, card, CARD2, alpha(PURPLE, 150));
         let it = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 16.0), egui::vec2(52.0, 52.0));
         p.rect_filled(it, Rounding::same(12.0), PURPLE_BG);
@@ -1343,6 +1242,16 @@ impl App {
             TEXT,
             cw - 80.0 - 16.0,
         );
+        let file_name = crate::native::file_name_of(&m.file_path);
+        text_elided(
+            &p,
+            Pos2::new(card.left() + 80.0, card.top() + 54.0),
+            Align2::LEFT_CENTER,
+            &file_name,
+            prop(10.6),
+            TEXT2,
+            cw - 80.0 - 16.0,
+        );
         let path_box = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 80.0), egui::vec2(cw - 28.0, 62.0));
         p.rect(path_box, Rounding::same(8.0), CARD, Stroke::new(1.0_f32, BORDER));
         let path_painter = p.with_clip_rect(path_box.shrink(6.0));
@@ -1355,9 +1264,145 @@ impl App {
         }
 
         // ---- 立即打开 ----
-        let exec_rect = Rect::from_min_size(Pos2::new(area.left(), area.bottom() - 44.0), egui::vec2(cw, 44.0));
+        let exec_rect = Rect::from_min_size(Pos2::new(area.left(), area.bottom() - 48.0), egui::vec2(cw, 46.0));
         if button(ui, &p, &mut self.nav, ids::MACRO_EXEC, exec_rect, true, BtnKind::Primary, Some("play"), "立即打开文件") {
             self.pending_actions.push(ids::MACRO_EXEC);
+        }
+    }
+
+    // ============================================================ 磁贴命名弹窗
+
+    pub(super) fn open_name_modal(&mut self, mid: u64, ctx: &Context) {
+        let Some(m) = self.macro_store.get(mid) else { return };
+        self.name_buf = m.name.clone();
+        self.name_modal = Some(mid);
+        self.name_focus_pending = true;
+        ctx.memory_mut(|m| {
+            m.request_focus(egui::Id::new("macro_name_edit"));
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn confirm_name_modal(&mut self, ctx: &Context) {
+        let Some(mid) = self.name_modal.take() else { return };
+        self.name_focus_pending = false;
+        ctx.memory_mut(|m| {
+            m.surrender_focus(egui::Id::new("macro_name_edit"));
+        });
+        let name: String = self.name_buf.trim().chars().take(24).collect();
+        self.name_buf.clear();
+        if let Some(m) = self.macro_store.get_mut(mid) {
+            m.name = name.clone();
+        }
+        self.save_macros(ctx);
+        self.nav.reset_base();
+        self.nav.focus(ids::MACRO_NAME_EDIT);
+        if name.is_empty() {
+            self.toast("已使用默认名称", false);
+        } else {
+            self.toast(format!("已命名为：{}", name), false);
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn cancel_name_modal(&mut self, ctx: &Context) {
+        if self.name_modal.take().is_none() {
+            return;
+        }
+        self.name_focus_pending = false;
+        self.name_buf.clear();
+        ctx.memory_mut(|m| {
+            m.surrender_focus(egui::Id::new("macro_name_edit"));
+        });
+        self.nav.reset_base();
+        self.nav.focus(ids::MACRO_NAME_EDIT);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn draw_name_modal(&mut self, _ui: &mut Ui, ctx: &Context, area: Rect) {
+        if self.name_modal.is_none() {
+            return;
+        }
+        let cw = (area.width() - 24.0).max(260.0);
+        let card_h = 196.0;
+        let t = if animations_enabled() && self.modal_kind == 5 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
+        let mut buf = std::mem::take(&mut self.name_buf);
+        let focus_pending = self.name_focus_pending;
+        self.name_focus_pending = false;
+        let mut clicks: Vec<u64> = Vec::new();
+        let nav = &mut self.nav;
+        egui::Area::new(Id::new("macro_name_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(area.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(area.size());
+                let p = ui.painter().clone();
+                p.rect_filled(area, Rounding::ZERO, Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8));
+                let _ = ui.interact(area, Id::new(0x3AFF_FFF2u64), Sense::click());
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
+
+                p.text(
+                    Pos2::new(card.left() + 18.0, card.top() + 29.0),
+                    Align2::LEFT_CENTER,
+                    "磁贴名称",
+                    bold(15.5),
+                    TEXT,
+                );
+
+                let edit_rect = Rect::from_min_size(
+                    Pos2::new(card.left() + 18.0, card.top() + 52.0),
+                    egui::vec2(cw - 36.0, 50.0),
+                );
+                p.rect(edit_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
+                let edit_id = Id::new("macro_name_edit");
+                if focus_pending {
+                    ui.ctx().memory_mut(|m| {
+                        m.request_focus(edit_id);
+                    });
+                }
+                let te_rect = edit_rect.shrink2(egui::vec2(6.0, 3.0));
+                let te = egui::TextEdit::singleline(&mut buf)
+                    .id(edit_id)
+                    .frame(false)
+                    .desired_width(f32::INFINITY)
+                    .vertical_align(egui::Align::Center)
+                    .font(prop(14.0))
+                    .text_color(TEXT)
+                    .hint_text(
+                        egui::RichText::new("留空：默认显示组合键")
+                            .color(TEXT3)
+                            .font(prop(12.0)),
+                    );
+                let out = ui.put(te_rect, te);
+                if out.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    clicks.push(ids::MACRO_NAME_OK);
+                }
+
+                let bw = (cw - 36.0 - 8.0) / 2.0;
+                let btn_y = card.top() + 124.0;
+                let cancel = Rect::from_min_size(Pos2::new(card.left() + 18.0, btn_y), egui::vec2(bw, 46.0));
+                let ok = Rect::from_min_size(Pos2::new(cancel.right() + 8.0, btn_y), egui::vec2(bw, 46.0));
+                if button(ui, &p, nav, ids::MACRO_NAME_CANCEL, cancel, true, BtnKind::Ghost, None, "取消") {
+                    clicks.push(ids::MACRO_NAME_CANCEL);
+                }
+                if button(ui, &p, nav, ids::MACRO_NAME_OK, ok, true, BtnKind::Primary, Some("check"), "保存") {
+                    clicks.push(ids::MACRO_NAME_OK);
+                }
+            });
+        self.name_buf = buf;
+        for cid in clicks {
+            self.handle_macro_action(cid, ctx);
         }
     }
 

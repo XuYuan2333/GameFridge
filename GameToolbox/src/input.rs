@@ -146,7 +146,7 @@ fn pad_bits(pad: &XInputGamepad) -> u16 {
 }
 
 /// 后台手柄轮询线程：按下立即发事件；方向键 / LB / RB 长按 380ms 后每 120ms 连发。
-/// 同时检测全局呼出组合键（默认 LB+RB+菜单，或用户自定义），命中时发送 TogglePanel 并吞掉该轮面板导航。
+/// 同时检测全局呼出组合键（默认 菜单+查看+X，或用户自定义），命中时发送 TogglePanel 并吞掉该轮面板导航。
 pub fn spawn_pad_thread(
     ctx: egui::Context,
     tx: mpsc::Sender<PadAction>,

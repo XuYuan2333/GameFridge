@@ -4,9 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.8.5";
-/// 热键默认值版本：v4.6 起手柄呼出默认 LB+RB+菜单，并移除备用手柄组合
-const HOTKEY_REV: u32 = 2;
+pub const APP_VERSION: &str = "0.9.0";
+/// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
+const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
@@ -23,6 +23,7 @@ pub const PAD_BACK: u32 = 0x0020; // 查看键（View）
 pub const PAD_START: u32 = 0x0010; // 菜单键（Menu）
 pub const PAD_LB: u32 = 0x0100;
 pub const PAD_RB: u32 = 0x0200;
+pub const PAD_X: u32 = 0x4000;
 
 pub fn local_appdata() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -68,14 +69,12 @@ pub struct Settings {
     /// 呼出 / 收起面板的全局键盘快捷键
     pub panel_mods: u32,
     pub panel_key: u32,
-    /// 呼出 / 收起面板的手柄组合键（默认 LB+RB+菜单，只保留这一套）
+    /// 呼出 / 收起面板的手柄组合键（默认 菜单 + 查看 + X，只保留这一套）
     pub panel_pad_mask: u32,
     /// 热键默认值迁移版本
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
-    /// 智能 CPU 控制（自动优化）开关
-    pub cpu_smart: bool,
 }
 
 impl Default for Settings {
@@ -90,10 +89,9 @@ impl Default for Settings {
             limit_process_name: String::new(),
             panel_mods: MOD_CONTROL | MOD_ALT,
             panel_key: 0x54, // T
-            panel_pad_mask: PAD_LB | PAD_RB | PAD_START,
+            panel_pad_mask: PAD_START | PAD_BACK | PAD_X,
             hotkey_rev: HOTKEY_REV,
             animations: true,
-            cpu_smart: true,
         }
     }
 }
@@ -109,11 +107,15 @@ impl Settings {
                 if s.limit_fps < MIN_FPS || s.limit_fps > MAX_FPS {
                     s.limit_fps = 60;
                 }
-                // v4.5 -> v4.6 迁移：旧的默认 LB+RB 改为 LB+RB+菜单；用户自定义过的组合保留
+                // 旧默认（LB+RB 或 LB+RB+菜单）迁移到 v0.9 默认：菜单 + 查看 + X；用户自定义过的组合保留
                 if s.hotkey_rev < HOTKEY_REV {
-                    let old_default = s.panel_pad_mask == 0 || s.panel_pad_mask == (PAD_LB | PAD_RB);
+                    let old_lb_rb = PAD_LB | PAD_RB;
+                    let old_lb_rb_start = old_lb_rb | PAD_START;
+                    let old_default = s.panel_pad_mask == 0
+                        || s.panel_pad_mask == old_lb_rb
+                        || s.panel_pad_mask == old_lb_rb_start;
                     if old_default {
-                        s.panel_pad_mask = PAD_LB | PAD_RB | PAD_START;
+                        s.panel_pad_mask = PAD_START | PAD_BACK | PAD_X;
                     }
                     s.hotkey_rev = HOTKEY_REV;
                     s.save();
@@ -150,8 +152,8 @@ pub fn format_pad_hotkey(mask: u32) -> String {
         (PAD_RT, "RT"),
         (0x0040, "L3"),
         (0x0080, "R3"),
-        (PAD_BACK, "查看"),
         (PAD_START, "菜单"),
+        (PAD_BACK, "查看"),
         (0x1000, "A"),
         (0x2000, "B"),
         (0x4000, "X"),

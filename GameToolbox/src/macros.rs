@@ -9,7 +9,6 @@ use crate::store::{
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::sync::{mpsc, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -132,9 +131,12 @@ impl Default for MacroAction {
 #[serde(default)]
 pub struct Macro {
     pub id: u64,
+    /// 保留旧字段仅用于兼容读取旧版 macros.json；v0.9 起磁贴只点击执行，不再注册全局快捷键
     pub trigger: Trigger,
+    /// 自定义名称；留空时列表默认显示绑定操作的组合键（文件磁贴显示文件名）
+    pub name: String,
     pub actions: Vec<MacroAction>,
-    /// 文件磁贴：非空时点击 / 触发即用系统默认程序打开（等价于双击），忽略 actions
+    /// 文件磁贴：非空时点击即用系统默认程序打开（等价于双击），忽略 actions
     pub file_path: String,
 }
 
@@ -175,18 +177,21 @@ impl MacroStore {
                 Macro {
                     id: 1,
                     trigger: Trigger::Gamepad { mask: PAD_L3 | PAD_R3 },
+                    name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
                     file_path: String::new(),
                 },
                 Macro {
                     id: 2,
                     trigger: Trigger::Gamepad { mask: PAD_LT | PAD_RT },
+                    name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_WIN, vk: 0x44 }],
                     file_path: String::new(),
                 },
                 Macro {
                     id: 3,
                     trigger: Trigger::Mouse { button: MouseButton::X1, mods: 0 },
+                    name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x25 }],
                     file_path: String::new(),
                 },
@@ -211,6 +216,7 @@ impl MacroStore {
         self.macros.push(Macro {
             id,
             trigger: Trigger::Key { mods: 0, vk: 0 },
+            name: String::new(),
             actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
             file_path: String::new(),
         });
@@ -227,6 +233,7 @@ impl MacroStore {
         self.macros.push(Macro {
             id,
             trigger: Trigger::Key { mods: 0, vk: 0 },
+            name: String::new(),
             actions: Vec::new(),
             file_path: path,
         });
@@ -384,8 +391,12 @@ pub fn action_kind_label(a: &MacroAction) -> &'static str {
     }
 }
 
-/// 磁贴大标题：文件磁贴显示文件名，普通磁贴显示第一条非延迟动作的组合文本。
+/// 磁贴大标题：优先自定义名称；留空时文件磁贴显示文件名，普通磁贴显示第一条非延迟动作的组合键。
 pub fn macro_title(m: &Macro) -> String {
+    let custom = m.name.trim();
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
     if !m.file_path.is_empty() {
         return crate::native::file_name_of(&m.file_path);
     }
@@ -414,27 +425,6 @@ pub const KEY_PRESETS: [(&str, u32, u32); 10] = [
     ("Esc", 0, 0x1B),
 ];
 
-// ============================================================ 运行时触发
-
-static RUNTIME: OnceLock<RwLock<Vec<Macro>>> = OnceLock::new();
-
-fn runtime() -> &'static RwLock<Vec<Macro>> {
-    RUNTIME.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-/// 把最新的宏列表同步给后台触发线程（增删磁贴 / 修改触发方式后调用）。
-pub fn sync_runtime(macros: &[Macro]) {
-    if let Ok(mut g) = runtime().write() {
-        *g = macros.to_vec();
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct MacroFire {
-    pub id: u64,
-    pub from_pad: bool,
-}
-
 pub fn open_file(path: &str) -> bool {
     crate::native::shell_open_file(path)
 }
@@ -450,72 +440,12 @@ fn execute_macro(m: &Macro) {
 pub fn run_by_id(macros: &[Macro], id: u64) {
     if let Some(m) = macros.iter().find(|m| m.id == id) {
         let m = m.clone();
-        thread::spawn(move || execute_macro(&m));
+        // 单独线程执行（128 KB 栈足够），点击后立刻返回，不阻塞界面
+        let _ = thread::Builder::new()
+            .name("macro-run".into())
+            .stack_size(128 * 1024)
+            .spawn(move || execute_macro(&m));
     }
-}
-
-fn fire(ctx: &egui::Context, tx: &mpsc::Sender<MacroFire>, m: &Macro, from_pad: bool) {
-    let m2 = m.clone();
-    thread::spawn(move || execute_macro(&m2));
-    let _ = tx.send(MacroFire { id: m.id, from_pad });
-    ctx.request_repaint();
-}
-
-/// 后台线程：轮询鼠标按键 + 手柄组合键触发。
-pub fn spawn_engine(ctx: egui::Context, tx: mpsc::Sender<MacroFire>) {
-    thread::spawn(move || {
-        let mut prev_pad: u32 = 0;
-        let mut prev_mouse = [false; 5];
-        loop {
-            // 休眠倒计时遮罩显示期间：屏蔽所有宏触发，只更新按键基线（避免拿遮罩里的按键去触发旧组合键）。
-            if crate::sleep::is_active() {
-                prev_pad = crate::input::read_pad_raw().unwrap_or(0);
-                for (i, b) in MouseButton::ALL.iter().enumerate() {
-                    prev_mouse[i] = key_down(b.vk());
-                }
-                thread::sleep(Duration::from_millis(80));
-                continue;
-            }
-            let macros = runtime().read().map(|g| g.clone()).unwrap_or_default();
-            let has_pad = macros.iter().any(|m| matches!(m.trigger, Trigger::Gamepad { .. }));
-            let has_mouse = macros.iter().any(|m| matches!(m.trigger, Trigger::Mouse { .. }));
-
-            // 手柄
-            let raw_opt = if has_pad { crate::input::read_pad_raw() } else { None };
-            let raw = raw_opt.unwrap_or(0);
-            if raw != 0 || prev_pad != 0 {
-                for m in &macros {
-                    if let Trigger::Gamepad { mask } = m.trigger {
-                        if pad_combo_valid(mask) && (raw & mask) == mask && (prev_pad & mask) != mask {
-                            fire(&ctx, &tx, m, true);
-                        }
-                    }
-                }
-            }
-            prev_pad = raw;
-
-            // 鼠标
-            let mut mouse_down = [false; 5];
-            if has_mouse {
-                for (i, b) in MouseButton::ALL.iter().enumerate() {
-                    mouse_down[i] = key_down(b.vk());
-                }
-                let mods = mouse_mods_down();
-                for m in &macros {
-                    if let Trigger::Mouse { button, mods: need } = m.trigger {
-                        let i = button.index();
-                        if mouse_down[i] && !prev_mouse[i] && (mods & need) == need {
-                            fire(&ctx, &tx, m, false);
-                        }
-                    }
-                }
-            }
-            prev_mouse = mouse_down;
-
-            let fast = (has_pad && raw_opt.is_some()) || has_mouse;
-            thread::sleep(Duration::from_millis(if fast { 18 } else { 120 }));
-        }
-    });
 }
 
 // ============================================================ Win32 输入注入与按键状态

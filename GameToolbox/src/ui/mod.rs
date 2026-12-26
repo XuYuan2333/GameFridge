@@ -10,7 +10,7 @@ use crate::cpu_tune::CpuTune;
 use crate::fridge::{FridgeResult, FridgeService};
 use crate::input::{self, HotkeyCfg, HotkeyEvent, HotkeyKind, PadAction, SharedHotkeyCfg, TrayEvent};
 use crate::limiter::FrameLimiter;
-use crate::macros::{self, MacroAction, MacroFire, MacroStore, Trigger};
+use crate::macros::{self, MacroAction, MacroStore};
 use crate::monitor::Monitor;
 use crate::native;
 use crate::sleep::{self, SleepOutcome};
@@ -31,7 +31,6 @@ pub mod ids {
     pub const NAV_SETTINGS: u64 = 4;
     pub const PANEL_HIDE: u64 = 5;
     pub const NAV_MACROS: u64 = 6;
-    pub const NAV_CPU: u64 = 7;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
@@ -74,19 +73,14 @@ pub mod ids {
     pub const MACRO_ADD_FILE: u64 = 62;
     pub const MACRO_FILE_REPLACE: u64 = 63;
     pub const MACRO_EDIT_MODE: u64 = 64;
-    pub const CPU_AUTO_TOGGLE: u64 = 65;
-    pub const CPU_RETUNE: u64 = 66;
     pub const MACRO_MODAL_VK: u64 = 67;
-    pub const MACRO_TRIG_VK: u64 = 68;
     pub const VK_CANCEL: u64 = 69;
-    pub const CPU_FREQ_MINUS: u64 = 70;
-    pub const CPU_FREQ_PLUS: u64 = 71;
-    pub const CPU_FREQ_UNLIMITED: u64 = 72;
-    pub const CPU_FREQ_SLIDER: u64 = 73;
     pub const SET_HOTKEY_PANEL_VK: u64 = 74;
+    pub const MACRO_NAME_EDIT: u64 = 75;
+    pub const MACRO_NAME_OK: u64 = 76;
+    pub const MACRO_NAME_CANCEL: u64 = 77;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
-    pub const CPU_FREQ_BASE: u64 = 0x3F00_0000;
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
     pub const VK_KEY_BASE: u64 = 0x3E00_0000;
 
@@ -138,9 +132,6 @@ pub mod ids {
     pub fn cpu_core(cores: u8) -> u64 {
         CPU_CORE_BASE + cores as u64
     }
-    pub fn cpu_freq(mhz: u32) -> u64 {
-        CPU_FREQ_BASE + mhz as u64
-    }
     pub fn vk_mod(bit_idx: usize) -> u64 {
         VK_MOD_BASE + bit_idx as u64
     }
@@ -186,7 +177,6 @@ pub enum Page {
     Home,
     Fridge,
     Limiter,
-    Cpu,
     Macros,
     Settings,
 }
@@ -197,18 +187,16 @@ impl Page {
             Page::Home => 0,
             Page::Fridge => 1,
             Page::Limiter => 2,
-            Page::Cpu => 3,
-            Page::Macros => 4,
-            Page::Settings => 5,
+            Page::Macros => 3,
+            Page::Settings => 4,
         }
     }
     pub fn from_index(i: i32) -> Page {
-        match i.rem_euclid(6) {
+        match i.rem_euclid(5) {
             0 => Page::Home,
             1 => Page::Fridge,
             2 => Page::Limiter,
-            3 => Page::Cpu,
-            4 => Page::Macros,
+            3 => Page::Macros,
             _ => Page::Settings,
         }
     }
@@ -218,10 +206,8 @@ impl Page {
 pub enum RecordTarget {
     /// 呼出 / 收起面板的键盘快捷键
     PanelKey,
-    /// 呼出 / 收起面板的手柄组合键（默认 LB+RB+菜单）
+    /// 呼出 / 收起面板的手柄组合键（默认 菜单+查看+X）
     PanelPad,
-    /// 录制当前编辑磁贴的键盘触发快捷键
-    MacroTrigger,
     /// 录制当前编辑磁贴第 idx 条「键盘」动作
     MacroKey(usize),
 }
@@ -260,8 +246,6 @@ pub struct App {
     pub fridge: FridgeService,
     pub limiter: FrameLimiter,
     pub cpu_tune: CpuTune,
-    /// CPU 频率滑块正在拖动时的预览值（MHz）；松手才真正应用
-    pub cpu_freq_drag: Option<u32>,
     pub nav: Nav,
     pub page: Page,
 
@@ -317,12 +301,14 @@ pub struct App {
     pub macro_modal: Option<usize>,
     /// 延迟动作弹窗：(下标, 草稿毫秒)
     pub macro_delay_modal: Option<(usize, u32)>,
-    /// 虚拟键盘弹窗的目标（磁贴键盘触发 / 键盘动作）；None = 未打开
+    /// 虚拟键盘弹窗的目标（键盘动作）；None = 未打开
     pub vk_modal: Option<RecordTarget>,
     /// 虚拟键盘已选中的修饰键位掩码（MOD_*）
     pub vk_mods: u32,
-    macro_rx: mpsc::Receiver<MacroFire>,
-    pub last_pad_macro: Instant,
+    /// 磁贴命名弹窗：正在改名的磁贴 id / 草稿文本 / 是否需要把键盘焦点交给输入框
+    pub name_modal: Option<u64>,
+    pub name_buf: String,
+    pub name_focus_pending: bool,
 
     // 热键录制
     pub recording: Option<RecordTarget>,
@@ -363,15 +349,8 @@ impl App {
         let (pad_tx, pad_rx) = mpsc::channel::<PadAction>();
 
         let macro_store = MacroStore::load();
-        macros::sync_runtime(&macro_store.macros);
-        let macro_hotkeys: Vec<(u64, u32, u32)> = macro_store
-            .macros
-            .iter()
-            .filter_map(|m| match m.trigger {
-                Trigger::Key { mods, vk } if vk != 0 => Some((m.id, mods, vk)),
-                _ => None,
-            })
-            .collect();
+        // v0.9 起磁贴只在工具箱内点击执行，不再注册任何磁贴全局快捷键
+        let macro_hotkeys: Vec<(u64, u32, u32)> = Vec::new();
 
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
         let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
@@ -383,11 +362,8 @@ impl App {
             macros: macro_hotkeys,
         }));
         let hotkey_hwnd = input::spawn_hotkey_thread(ctx.clone(), hk_tx.clone(), tray_tx, hotkey_cfg.clone());
-        // 手柄线程同时负责全局呼出组合键（默认 LB+RB+菜单）
+        // 手柄线程同时负责全局呼出组合键（默认 菜单+查看+X）
         input::spawn_pad_thread(ctx.clone(), pad_tx, hk_tx, hotkey_cfg.clone());
-
-        let (macro_tx, macro_rx) = mpsc::channel::<MacroFire>();
-        macros::spawn_engine(ctx.clone(), macro_tx);
 
         let (sleep_tx, sleep_rx) = mpsc::channel::<SleepOutcome>();
 
@@ -397,7 +373,6 @@ impl App {
             fridge: FridgeService::default(),
             limiter,
             cpu_tune,
-            cpu_freq_drag: None,
             nav: Nav::new(),
             page: Page::Home,
             status: None,
@@ -435,8 +410,9 @@ impl App {
             macro_delay_modal: None,
             vk_modal: None,
             vk_mods: 0,
-            macro_rx,
-            last_pad_macro: Instant::now() - Duration::from_secs(5),
+            name_modal: None,
+            name_buf: String::new(),
+            name_focus_pending: false,
             recording: None,
             hotkey_cfg,
             hotkey_hwnd,
@@ -480,7 +456,6 @@ impl App {
                 }
             }
             Page::Limiter => ids::LIMIT_TOGGLE,
-            Page::Cpu => ids::CPU_AUTO_TOGGLE,
             Page::Macros => {
                 if self.macro_editing.is_some() {
                     if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
@@ -607,7 +582,9 @@ impl App {
         self.macro_delay_modal = None;
         self.vk_modal = None;
         self.vk_mods = 0;
-        self.cpu_freq_drag = None;
+        self.name_modal = None;
+        self.name_buf.clear();
+        self.name_focus_pending = false;
         self.macro_editing = None;
         self.macro_edit_mode = false;
         self.last_macro_editing = false;
@@ -836,7 +813,6 @@ impl App {
             };
             self.scroll_fridge = 0.0;
             self.scroll_macro = 0.0;
-            self.cpu_freq_drag = None;
             if self.recording.is_some() {
                 self.recording = None;
                 self.pad_capture_seen = 0;
@@ -853,6 +829,9 @@ impl App {
                 self.macro_delay_modal = None;
                 self.vk_modal = None;
                 self.vk_mods = 0;
+                self.name_modal = None;
+                self.name_buf.clear();
+                self.name_focus_pending = false;
                 self.last_macro_editing = false;
                 self.macro_view_anim = None;
             }
@@ -891,11 +870,6 @@ impl App {
             Page::Home => self.do_refresh(),
             Page::Fridge => self.open_fridge_close_confirm(ctx),
             Page::Limiter => {}
-            Page::Cpu => {
-                let target = self.monitor.target().cloned();
-                self.cpu_tune.retune(&mut self.settings, target.as_ref());
-                self.drain_cpu_toasts();
-            }
             Page::Macros => {
                 // Y：在磁贴列表页切换「编辑模式」（上方编辑 / 下方删除；B 退出）
                 if self.macro_editing.is_none() && self.macro_modal.is_none() && self.macro_delay_modal.is_none() && self.recording.is_none() {
@@ -1354,20 +1328,8 @@ impl App {
                         true,
                     );
                 }
-                HotkeyEvent::Macro(id) => {
-                    if self.sleep_active || self.sleep_after_freeze {
-                        continue;
-                    }
-                    // 宏磁贴键盘快捷键：后台线程执行动作，不阻塞界面
-                    macros::run_by_id(&self.macro_store.macros, id);
-                }
-                HotkeyEvent::MacroRegisterFailed { id } => {
-                    let desc = self
-                        .macro_store
-                        .get(id)
-                        .map(|m| macros::trigger_line(&m.trigger))
-                        .unwrap_or_else(|| "未知磁贴".to_string());
-                    self.toast(format!("磁贴快捷键被占用或无效：{}", desc), true);
+                HotkeyEvent::Macro(_) | HotkeyEvent::MacroRegisterFailed { .. } => {
+                    // v0.9 已移除磁贴全局触发，不再处理
                 }
             }
         }
@@ -1396,19 +1358,6 @@ impl App {
             }
         }
 
-        // ---- 宏磁贴（手柄 / 鼠标触发） ----
-        let mut pad_macro_fired = false;
-        while let Ok(f) = self.macro_rx.try_recv() {
-            if f.from_pad {
-                pad_macro_fired = true;
-            }
-        }
-        if pad_macro_fired {
-            self.last_pad_macro = Instant::now();
-        }
-        // 手柄组合键刚触发过宏：短时间内忽略同名按键带来的面板导航（如 LB+RB 误翻页）
-        let suppress_pad = self.last_pad_macro.elapsed() < Duration::from_millis(260);
-
         // ---- 手柄事件 ----
         let mut pads = Vec::new();
         while let Ok(a) = self.pad_rx.try_recv() {
@@ -1424,9 +1373,6 @@ impl App {
                 if a == PadAction::B {
                     self.handle_input(InputAction::Back, ctx);
                 }
-                continue;
-            }
-            if suppress_pad {
                 continue;
             }
             let ia = match a {
@@ -1456,6 +1402,15 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 磁贴命名弹窗：手柄 A 保存 / B 取消，其它输入屏蔽（文字由系统键盘 / 屏幕键盘输入）
+        if self.name_modal.is_some() {
+            match ia {
+                InputAction::Accept => self.confirm_name_modal(ctx),
+                InputAction::Back => self.cancel_name_modal(ctx),
+                _ => {}
+            }
+            return;
+        }
         // 冰箱页「结束任务」局部弹窗：A 确认 / B 取消，其它导航与页面切换按键全部屏蔽
         if self.fridge_close_confirm.is_some() {
             match ia {
@@ -1528,6 +1483,11 @@ impl App {
             self.cancel_fridge_close(ctx);
             return;
         }
+        // 磁贴命名弹窗：B 取消并回到名称按钮
+        if self.name_modal.is_some() {
+            self.cancel_name_modal(ctx);
+            return;
+        }
         // 虚拟键盘弹窗：B 返回上一层（设置页 / 动作弹窗 / 磁贴编辑页）
         if let Some(target) = self.vk_modal.take() {
             self.vk_mods = 0;
@@ -1535,7 +1495,7 @@ impl App {
             let fid = match target {
                 RecordTarget::PanelKey => ids::SET_HOTKEY_PANEL_VK,
                 RecordTarget::MacroKey(_) if self.macro_modal.is_some() => ids::MACRO_MODAL_VK,
-                _ => ids::MACRO_TRIG_VK,
+                _ => ids::MACRO_MODAL_VK,
             };
             self.nav.focus(fid);
             ctx.request_repaint();
@@ -1567,6 +1527,13 @@ impl App {
 
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
+            return;
+        }
+        // ---- 磁贴命名弹窗：文字与 Enter 交给输入框处理（避免打断中文输入法上屏），这里只拦截 Esc 取消 ----
+        if self.name_modal.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.cancel_name_modal(ctx);
+            }
             return;
         }
         // ---- 录制热键模式：只关心按键事件本身 ----
@@ -1604,8 +1571,7 @@ impl App {
                     m |= store::MOD_WIN;
                 }
                 // 所有按键都支持：带修饰键的组合走 RegisterHotKey，无修饰键走低级键盘钩子
-                if matches!(target, RecordTarget::PanelKey | RecordTarget::MacroTrigger)
-                    && !macros::key_trigger_valid(m, vk)
+                if matches!(target, RecordTarget::PanelKey) && !macros::key_trigger_valid(m, vk)
                 {
                     continue;
                 }
@@ -1670,12 +1636,9 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Limiter));
             }
             if k(Key::Num4) {
-                actions.push(InputAction::GotoPage(Page::Cpu));
-            }
-            if k(Key::Num5) {
                 actions.push(InputAction::GotoPage(Page::Macros));
             }
-            if k(Key::Num6) {
+            if k(Key::Num5) {
                 actions.push(InputAction::GotoPage(Page::Settings));
             }
         });
@@ -1699,7 +1662,7 @@ impl App {
         }
         let tip = match target {
             RecordTarget::PanelPad => "同时按下新的手柄组合键（2 个键以上），松开自动保存，Esc 取消",
-            RecordTarget::PanelKey | RecordTarget::MacroTrigger | RecordTarget::MacroKey(_) => {
+            RecordTarget::PanelKey | RecordTarget::MacroKey(_) => {
                 "按下新的快捷键，Esc 取消"
             }
         };
@@ -1718,10 +1681,6 @@ impl App {
         input::reload_hotkeys(&self.hotkey_hwnd);
         match target {
             Some(RecordTarget::MacroKey(idx)) => self.focus_action_row(idx),
-            Some(RecordTarget::MacroTrigger) => {
-                self.nav.reset_base();
-                self.nav.focus(ids::MACRO_TRIG_RECORD);
-            }
             Some(RecordTarget::PanelKey) => {
                 self.nav.focus(ids::SET_HOTKEY_PANEL_KEY);
             }
@@ -1786,25 +1745,6 @@ impl App {
                 self.settings.panel_key = vk;
             }
             RecordTarget::PanelPad => return,
-            RecordTarget::MacroTrigger => {
-                if let Some(mid) = self.macro_editing {
-                    if let Some(m) = self.macro_store.get_mut(mid) {
-                        m.trigger = Trigger::Key { mods, vk };
-                    }
-                }
-                self.recording = None;
-                if let Ok(mut cfg) = self.hotkey_cfg.lock() {
-                    cfg.suspended = false;
-                }
-                self.save_macros(ctx);
-                self.sync_hotkey_cfg();
-                input::reload_hotkeys(&self.hotkey_hwnd);
-                self.nav.reset_base();
-                self.nav.focus(ids::MACRO_TRIG_RECORD);
-                self.toast(format!("磁贴快捷已绑定：{}", store::format_hotkey(mods, vk)), false);
-                ctx.request_repaint();
-                return;
-            }
             RecordTarget::MacroKey(idx) => {
                 if let Some(mid) = self.macro_editing {
                     if let Some(m) = self.macro_store.get_mut(mid) {
@@ -1879,62 +1819,15 @@ impl App {
             ids::NAV_HOME => self.goto(Page::Home),
             ids::NAV_FRIDGE => self.goto(Page::Fridge),
             ids::NAV_LIMITER => self.goto(Page::Limiter),
-            ids::NAV_CPU => self.goto(Page::Cpu),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
 
-            ids::CPU_AUTO_TOGGLE => {
-                let on = !self.settings.cpu_smart;
-                let target = self.monitor.target().cloned();
-                self.cpu_tune.on_auto_toggled(on, &mut self.settings, target.as_ref());
-                self.drain_cpu_toasts();
-            }
-            ids::CPU_RETUNE => {
-                let target = self.monitor.target().cloned();
-                self.cpu_tune.retune(&mut self.settings, target.as_ref());
-                self.drain_cpu_toasts();
-            }
             _ if id >= ids::CPU_CORE_BASE && id < ids::CPU_CORE_BASE + 0x100 => {
                 let cores = (id - ids::CPU_CORE_BASE) as u8;
                 let target = self.monitor.target().cloned();
-                let cur = self.cpu_tune.manual_values(target.as_ref()).0;
+                let cur = self.cpu_tune.cores_for(target.as_ref());
                 if cores != cur {
-                    self.cpu_tune.apply_manual(Some(cores), None, &mut self.settings, target.as_ref());
-                    self.drain_cpu_toasts();
-                }
-            }
-            ids::CPU_FREQ_MINUS | ids::CPU_FREQ_PLUS | ids::CPU_FREQ_UNLIMITED => {
-                use crate::cpu_tune::{FREQ_MAX_MHZ, FREQ_MIN_MHZ, FREQ_STEP_MHZ};
-                let target = self.monitor.target().cloned();
-                let cur = self.cpu_tune.manual_values(target.as_ref()).1;
-                let next = match id {
-                    ids::CPU_FREQ_UNLIMITED => 0,
-                    ids::CPU_FREQ_MINUS => {
-                        if cur == 0 {
-                            FREQ_MAX_MHZ
-                        } else {
-                            cur.saturating_sub(FREQ_STEP_MHZ).max(FREQ_MIN_MHZ)
-                        }
-                    }
-                    _ => {
-                        if cur == 0 {
-                            0
-                        } else {
-                            cur.saturating_add(FREQ_STEP_MHZ).min(FREQ_MAX_MHZ)
-                        }
-                    }
-                };
-                if next != cur {
-                    self.cpu_tune.apply_manual(None, Some(next), &mut self.settings, target.as_ref());
-                    self.drain_cpu_toasts();
-                }
-            }
-            _ if ids::dyn_off(id, ids::CPU_FREQ_BASE).is_some() => {
-                let mhz = (id - ids::CPU_FREQ_BASE) as u32;
-                let target = self.monitor.target().cloned();
-                let cur = self.cpu_tune.manual_values(target.as_ref()).1;
-                if mhz != cur {
-                    self.cpu_tune.apply_manual(None, Some(mhz), &mut self.settings, target.as_ref());
+                    self.cpu_tune.apply_cores(cores, target.as_ref());
                     self.drain_cpu_toasts();
                 }
             }
@@ -2033,6 +1926,14 @@ impl App {
             _ if ids::is_preset(id) => {
                 let fps = ids::preset_fps(id);
                 self.limiter.set_target_fps(fps, &mut self.settings);
+                // 点击任意帧率预设：若当前未锁帧，直接对当前目标自动开启锁帧
+                if !self.limiter.active && !self.limiter.busy {
+                    let target = self.monitor.target().cloned();
+                    let frozen = self.monitor.frozen.clone();
+                    self.limiter
+                        .toggle_for(target.as_ref(), frozen.as_ref(), &mut self.settings);
+                    self.drain_limiter_toasts();
+                }
             }
             _ => {}
         }
@@ -2082,7 +1983,6 @@ impl App {
             Page::Home => self.page_home(ui, page_area),
             Page::Fridge => self.page_fridge(ui, page_area),
             Page::Limiter => self.page_limiter(ui, page_area),
-            Page::Cpu => self.page_cpu(ui, page_area),
             Page::Macros => self.page_macros(ui, ctx, page_area),
             Page::Settings => self.page_settings(ui, page_area),
         }
@@ -2092,6 +1992,9 @@ impl App {
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
+        }
+        if self.name_modal.is_some() {
+            self.draw_name_modal(ui, ctx, content);
         }
     }
 
@@ -2143,15 +2046,14 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let items: [(u64, &str, &str, Page); 6] = [
+        let items: [(u64, &str, &str, Page); 5] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
-            (ids::NAV_CPU, "cpu", "CPU", Page::Cpu),
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let tw = rect.width() / 6.0;
+        let tw = rect.width() / 5.0;
         for (i, (id, icon, label, page)) in items.iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 4.0),
@@ -2288,21 +2190,8 @@ impl App {
                 (
                     "录制 · 手柄呼出组合键".to_string(),
                     cur,
-                    "同时按下 2 个或以上手柄按键（如 LB+RB+菜单），全部松开自动保存",
+                    "同时按下 2 个或以上手柄按键（如 菜单+查看+X），全部松开自动保存",
                     "Esc 或单独按 B 取消 · 录制期间原呼出键暂时停用",
-                )
-            }
-            RecordTarget::MacroTrigger => {
-                let cur = self
-                    .macro_editing
-                    .and_then(|mid| self.macro_store.get(mid))
-                    .map(|m| macros::trigger_combo_text(&m.trigger))
-                    .unwrap_or_else(|| "未绑定".to_string());
-                (
-                    "录制 · 磁贴全局快捷键".to_string(),
-                    cur,
-                    "按下新的组合键（需含 Ctrl / Alt / Shift / Win，或 F1–F24）",
-                    "Esc 或手柄 B 取消 · 录制期间所有热键暂时停用",
                 )
             }
             RecordTarget::MacroKey(idx) => {
@@ -2514,18 +2403,11 @@ impl App {
                 self.drain_limiter_toasts();
             }
         }
-        // 3.2) 智能 CPU 调度：目标变化 / 调优遥测 / 退出恢复
+        // 3.2) CPU 核心控制：仅进程亲和性，目标切换 / 冻结自动恢复，应用与维持均走后台线程
         {
-            let target = self.monitor.target().cloned();
+            let target_ref = self.monitor.target();
             let frozen_pid = self.monitor.frozen.as_ref().map(|f| f.pid).unwrap_or(0);
-            let fg_pid = crate::padblock::pid_of_window(native::foreground_window());
-            self.cpu_tune.tick(
-                &mut self.settings,
-                target.as_ref(),
-                frozen_pid,
-                fg_pid,
-                &self.limiter,
-            );
+            self.cpu_tune.tick(target_ref, frozen_pid);
             self.drain_cpu_toasts();
         }
 
@@ -2537,8 +2419,7 @@ impl App {
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
-            let tuning = self.cpu_tune.is_tuning();
-            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze || tuning;
+            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze;
             let hidden_delay = if self.sleep_after_freeze { 30 } else if fast { 250 } else { 900 };
             ctx.request_repaint_after(Duration::from_millis(hidden_delay));
             return;
@@ -2552,7 +2433,9 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.vk_modal.is_some() {
+        let mk = if self.name_modal.is_some() {
+            5
+        } else if self.vk_modal.is_some() {
             4
         } else if self.macro_modal.is_some() {
             1
@@ -2618,7 +2501,7 @@ impl App {
             || self.macro_modal.is_some()
             || self.macro_delay_modal.is_some()
             || self.vk_modal.is_some()
-            || self.cpu_tune.is_tuning()
+            || self.name_modal.is_some()
             || self.fridge_close_confirm.is_some()
             || self
                 .status
@@ -2627,6 +2510,8 @@ impl App {
                 .unwrap_or(false);
         let delay = if self.recording.is_some() || animating || self.freeze_hold.is_some() {
             15
+        } else if self.name_modal.is_some() {
+            60
         } else if self.sleep_after_freeze {
             30
         } else if hot {
