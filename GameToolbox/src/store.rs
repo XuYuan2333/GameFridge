@@ -2,14 +2,21 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.9.0";
+pub const APP_VERSION: &str = "0.9.1";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 10;
 pub const MAX_FPS: i32 = 240;
 pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
+
+/// 长按冻结触发自动休眠的秒数范围（默认 3 秒）
+pub const HOLD_SECS_MIN: u32 = 1;
+pub const HOLD_SECS_MAX: u32 = 10;
+/// 冻结完成后休眠倒计时等待秒数范围（默认 3 秒）
+pub const SLEEP_WAIT_MIN: u32 = 1;
+pub const SLEEP_WAIT_MAX: u32 = 15;
 
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
@@ -75,6 +82,10 @@ pub struct Settings {
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
+    /// 长按冻结进入自动休眠所需秒数（1–10，默认 3）
+    pub freeze_hold_secs: u32,
+    /// 冻结完成后休眠倒计时等待秒数（1–15，默认 3）
+    pub sleep_wait_secs: u32,
 }
 
 impl Default for Settings {
@@ -92,6 +103,8 @@ impl Default for Settings {
             panel_pad_mask: PAD_START | PAD_BACK | PAD_X,
             hotkey_rev: HOTKEY_REV,
             animations: true,
+            freeze_hold_secs: 3,
+            sleep_wait_secs: 3,
         }
     }
 }
@@ -107,6 +120,8 @@ impl Settings {
                 if s.limit_fps < MIN_FPS || s.limit_fps > MAX_FPS {
                     s.limit_fps = 60;
                 }
+                s.freeze_hold_secs = s.freeze_hold_secs.clamp(HOLD_SECS_MIN, HOLD_SECS_MAX);
+                s.sleep_wait_secs = s.sleep_wait_secs.clamp(SLEEP_WAIT_MIN, SLEEP_WAIT_MAX);
                 // 旧默认（LB+RB 或 LB+RB+菜单）迁移到 v0.9 默认：菜单 + 查看 + X；用户自定义过的组合保留
                 if s.hotkey_rev < HOTKEY_REV {
                     let old_lb_rb = PAD_LB | PAD_RB;
@@ -140,6 +155,18 @@ impl Settings {
 
     pub fn panel_pad_text(&self) -> String {
         format_pad_hotkey(self.panel_pad_mask)
+    }
+
+    pub fn hold_secs(&self) -> u32 {
+        self.freeze_hold_secs.clamp(HOLD_SECS_MIN, HOLD_SECS_MAX)
+    }
+
+    pub fn hold_duration(&self) -> Duration {
+        Duration::from_secs(self.hold_secs() as u64)
+    }
+
+    pub fn sleep_wait_secs(&self) -> u32 {
+        self.sleep_wait_secs.clamp(SLEEP_WAIT_MIN, SLEEP_WAIT_MAX)
     }
 }
 

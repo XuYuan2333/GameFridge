@@ -6,7 +6,7 @@ use crate::cpu_tune::{
     MAX_CORE_SELECT,
 };
 use crate::monitor::Monitor;
-use crate::store::{FPS_PRESETS, MAX_FPS, MIN_FPS};
+use crate::store::{FPS_PRESETS, HOLD_SECS_MAX, HOLD_SECS_MIN, MAX_FPS, MIN_FPS, SLEEP_WAIT_MAX, SLEEP_WAIT_MIN};
 
 fn fmt_mb(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
@@ -313,7 +313,8 @@ impl App {
         } else if is_frozen {
             Some("已冻结".to_string())
         } else if let Some(p) = hold_p {
-            Some(format!("{:.1}s 后休眠", ((1.0 - p) * 3.0).max(0.0)))
+            let hold_secs = self.settings.hold_secs() as f32;
+            Some(format!("{:.1}s 后休眠", ((1.0 - p) * hold_secs).max(0.0)))
         } else {
             None
         };
@@ -1040,6 +1041,47 @@ impl App {
         let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 6.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw4, self.settings.limit_remember, true) {
             self.pending_actions.push(ids::LIMIT_REMEMBER);
+        }
+
+        // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------
+        let pause_card = Rect::from_min_size(
+            Pos2::new(body.left(), beh_card.bottom() + 6.0),
+            egui::vec2(cw, 108.0),
+        );
+        panel_card(&p, pause_card, CARD2, BORDER);
+        let prow = |i: usize| {
+            Rect::from_min_size(
+                Pos2::new(pause_card.left() + 8.0, pause_card.top() + 4.0 + i as f32 * 48.0),
+                egui::vec2(cw - 16.0, 44.0),
+            )
+        };
+        let hold_secs = self.settings.hold_secs();
+        let wait_secs = self.settings.sleep_wait_secs();
+        let pause_rows: [(&str, Color32, Color32, &str, u32, u64, u64, u32, u32); 2] = [
+            ("snow", BLUE, BLUE_BG, "长按冻结", hold_secs, ids::SET_HOLD_MINUS, ids::SET_HOLD_PLUS, HOLD_SECS_MIN, HOLD_SECS_MAX),
+            ("clock", AMBER, AMBER_BG, "休眠倒计时", wait_secs, ids::SET_SLEEP_MINUS, ids::SET_SLEEP_PLUS, SLEEP_WAIT_MIN, SLEEP_WAIT_MAX),
+        ];
+        for (i, (icon, color, bg, label, val, minus_id, plus_id, min_v, max_v)) in pause_rows.iter().enumerate() {
+            let g = prow(i);
+            p.rect(g, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+            let gi = Rect::from_min_size(Pos2::new(g.left() + 10.0, g.top() + 7.0), egui::vec2(30.0, 30.0));
+            p.rect_filled(gi, Rounding::same(8.0), *bg);
+            draw_icon(&p, icon, gi.center(), 7.3, *color, 1.8);
+            p.text(Pos2::new(g.left() + 48.0, g.center().y), Align2::LEFT_CENTER, *label, bold(12.5), TEXT);
+
+            let bsz = 36.0;
+            let ctrl_w = bsz * 2.0 + 54.0 + 12.0;
+            let start_x = g.right() - 8.0 - ctrl_w;
+            let minus = Rect::from_min_size(Pos2::new(start_x, g.center().y - bsz * 0.5), egui::vec2(bsz, bsz));
+            let plus = Rect::from_min_size(Pos2::new(g.right() - 8.0 - bsz, g.center().y - bsz * 0.5), egui::vec2(bsz, bsz));
+            if button(ui, &p, &mut self.nav, *minus_id, minus, *val > *min_v, BtnKind::Soft, Some("minus"), "") {
+                self.pending_actions.push(*minus_id);
+            }
+            let val_rect = Rect::from_min_max(Pos2::new(minus.right() + 6.0, minus.top()), Pos2::new(plus.left() - 6.0, minus.bottom()));
+            p.text(val_rect.center(), Align2::CENTER_CENTER, format!("{} 秒", val), bold(12.5), TEXT);
+            if button(ui, &p, &mut self.nav, *plus_id, plus, *val < *max_v, BtnKind::Soft, Some("plus"), "") {
+                self.pending_actions.push(*plus_id);
+            }
         }
 
         // ---------- 底部按钮 ----------

@@ -1,13 +1,13 @@
 //! 休眠倒计时全屏透明遮罩（独立线程 + Win32 分层窗口 + CPU 光栅）。
 //!
-//! 流程：App 在“长按冻结 3 秒”且冻结成功后调用 [`start_countdown`]；
+//! 流程：App 在“长按冻结”达到设定秒数且冻结成功后调用 [`start_countdown`]；
 //! 本模块创建一个覆盖全屏（含任务栏）的 WS_EX_LAYERED | WS_EX_TOPMOST 透明窗口：
 //! - 整屏黑色半透明遮罩（alpha 150）
 //! - 居中大圆形倒计时（ROG 红进度环 + 中央剩余秒数）
 //! - 下方一个“取消”按钮 + 提示文字
 //!
 //! 任意时刻：点击/触摸屏幕任意位置、按任意键盘键、任意鼠标键、任意手柄键（上升沿，忽略长按冻结时还没松开的 A 键）都会取消。
-//! 3 秒走完则销毁遮罩并调用 `SetSuspendState` 进入系统睡眠（游戏保持冻结，唤醒即恢复）。
+//! 倒计时（秒数由设置页配置）走完则销毁遮罩并调用 `SetSuspendState` 进入系统睡眠（游戏保持冻结，唤醒即恢复）。
 //!
 //! 取消 / 睡眠唤醒 / 睡眠失败 会通过 channel 回传 [`SleepOutcome`] 给 App，由 App 恢复热键与宏引擎。
 use crate::input;
@@ -20,8 +20,6 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const COUNTDOWN_SECS: f32 = 3.0;
-
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -32,7 +30,7 @@ pub fn is_active() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepOutcome {
-    /// 用户在 3 秒内取消（游戏保持冻结）
+    /// 用户在倒计时内取消（游戏保持冻结）
     Cancelled,
     /// 系统已从睡眠唤醒
     Sleeping,
@@ -40,14 +38,15 @@ pub enum SleepOutcome {
     SleepFailed,
 }
 
-/// 启动 3 秒倒计时遮罩。重复调用会被忽略（前一个倒计时仍有效）。
-pub fn start_countdown(ctx: egui::Context, tx: Sender<SleepOutcome>) {
+/// 启动倒计时遮罩（`countdown_secs` 秒，设置页可调）。重复调用会被忽略（前一个倒计时仍有效）。
+pub fn start_countdown(ctx: egui::Context, tx: Sender<SleepOutcome>, countdown_secs: f32) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
     CANCEL_FLAG.store(false, Ordering::SeqCst);
+    let total = countdown_secs.clamp(1.0, 60.0);
     thread::spawn(move || {
-        let outcome = run_overlay(&ctx, &tx);
+        let outcome = run_overlay(&ctx, &tx, total);
         ACTIVE.store(false, Ordering::SeqCst);
         let _ = tx.send(outcome);
         ctx.request_repaint();
@@ -510,7 +509,7 @@ fn draw_centered_text(
 }
 
 /// 整帧绘制：全屏压暗 + 中央圆形倒计时 + 取消按钮 + 提示。
-fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32) {
+fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32, countdown_secs: f32) {
     // 1) 全屏半透明黑底（premultiplied：RGB=0，A=150）
     pixels.fill(150u32 << 24);
 
@@ -528,14 +527,14 @@ fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32)
     let ring_r = r - 10.5 * s;
     let ring_w = 12.0 * s;
     stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0x2B, 0x30, 0x3B), 255, None);
-    let frac = (remaining / COUNTDOWN_SECS).clamp(0.0, 1.0);
+    let frac = (remaining / countdown_secs.max(1.0)).clamp(0.0, 1.0);
     if frac > 0.0 {
         let arc = std::f32::consts::PI * 2.0 * frac;
         stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0xFF, 0x2D, 0x3A), 255, Some(arc));
     }
 
     // 4) 中央剩余秒数
-    let secs = remaining.ceil().clamp(1.0, COUNTDOWN_SECS) as i32;
+    let secs = remaining.ceil().clamp(1.0, countdown_secs.max(1.0)) as i32;
     let num = format!("{}", secs);
     draw_centered_text(
         pixels,
@@ -605,7 +604,7 @@ fn key_down_vk(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-fn run_overlay(_ctx: &egui::Context, _tx: &Sender<SleepOutcome>) -> SleepOutcome {
+fn run_overlay(_ctx: &egui::Context, _tx: &Sender<SleepOutcome>, countdown_secs: f32) -> SleepOutcome {
     unsafe {
         // 遮罩线程独立做 Per-Monitor V2 感知，全屏矩形与像素尺寸按物理像素计（避免 150% 缩放全屏错位）。
         let _ = SetThreadDpiAwarenessContext(-4);
@@ -713,7 +712,7 @@ fn run_overlay(_ctx: &egui::Context, _tx: &Sender<SleepOutcome>) -> SleepOutcome
         unsafe { std::slice::from_raw_parts_mut(gdi.bits as *mut u32, (w as usize) * (h as usize)) };
 
     // 先铺第一帧，再置顶并抢前台 + 焦点（键盘取消与遮罩命中都需要）
-    draw_frame(pixels, w, h, &fonts, COUNTDOWN_SECS);
+    draw_frame(pixels, w, h, &fonts, countdown_secs, countdown_secs);
     unsafe {
         let mut dst = Point { x, y };
         let mut size = Size { cx: w, cy: h };
@@ -796,10 +795,10 @@ fn run_overlay(_ctx: &egui::Context, _tx: &Sender<SleepOutcome>) -> SleepOutcome
         }
 
         let elapsed = start.elapsed().as_secs_f32();
-        let remaining = (COUNTDOWN_SECS - elapsed).max(0.0);
+        let remaining = (countdown_secs - elapsed).max(0.0);
 
         if last_draw.elapsed() >= Duration::from_millis(33) || remaining <= 0.0 {
-            draw_frame(pixels, w, h, &fonts, remaining);
+            draw_frame(pixels, w, h, &fonts, remaining, countdown_secs);
             unsafe {
                 let mut dst = Point { x, y };
                 let mut size = Size { cx: w, cy: h };

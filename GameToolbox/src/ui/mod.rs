@@ -79,6 +79,10 @@ pub mod ids {
     pub const MACRO_NAME_EDIT: u64 = 75;
     pub const MACRO_NAME_OK: u64 = 76;
     pub const MACRO_NAME_CANCEL: u64 = 77;
+    pub const SET_HOLD_MINUS: u64 = 78;
+    pub const SET_HOLD_PLUS: u64 = 79;
+    pub const SET_SLEEP_MINUS: u64 = 80;
+    pub const SET_SLEEP_PLUS: u64 = 81;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
@@ -232,7 +236,7 @@ enum HoldSource {
     AcceptKey,
 }
 
-/// 长按冻结 3 秒（触发后进入“冻结完成 → 自动休眠倒计时”流程）。
+/// 长按冻结（达到设置秒数后进入“冻结完成 → 自动休眠倒计时”流程）。
 struct FreezeHold {
     id: u64,
     start: Instant,
@@ -1033,7 +1037,8 @@ impl App {
             // 冻结失败后（sleep_after_freeze 被清掉）不再显示满进度条
             return if self.sleep_after_freeze { Some(1.0) } else { None };
         }
-        Some((h.start.elapsed().as_secs_f32() / 3.0).clamp(0.0, 1.0))
+        let hold_secs = self.settings.hold_secs().max(1) as f32;
+        Some((h.start.elapsed().as_secs_f32() / hold_secs).clamp(0.0, 1.0))
     }
 
     /// 长按已满 3 秒且正在等待冻结结果 / 休眠倒计时。
@@ -1080,7 +1085,8 @@ impl App {
         if self.visible {
             self.hide_panel(ctx);
         }
-        sleep::start_countdown(ctx.clone(), self.sleep_tx.clone());
+        let wait_secs = self.settings.sleep_wait_secs() as f32;
+        sleep::start_countdown(ctx.clone(), self.sleep_tx.clone(), wait_secs);
         ctx.request_repaint();
     }
 
@@ -1109,6 +1115,7 @@ impl App {
             return;
         }
         let now = Instant::now();
+        let hold_dur = self.settings.hold_duration();
         if let Some(mut h) = self.freeze_hold.take() {
             let still_valid = self
                 .freeze_rect
@@ -1145,8 +1152,8 @@ impl App {
                     // 手柄 A / 键盘 Enter/Space 短按：松开时按普通点击执行
                     self.handle_action(h.id, ctx);
                 }
-            } else if !h.fired && now.duration_since(h.start) >= Duration::from_millis(3000) {
-                // 到达 3 秒：只触发一次；即使冻结条件正好失效也不再重复尝试，等松手即可
+            } else if !h.fired && now.duration_since(h.start) >= hold_dur {
+                // 到达设定长按秒数：只触发一次；即使冻结条件正好失效也不再重复尝试，等松手即可
                 h.fired = true;
                 let hid = h.id;
                 self.freeze_hold = Some(h);
@@ -1873,6 +1880,26 @@ impl App {
                 );
             }
 
+            ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => {
+                let cur = self.settings.hold_secs();
+                let next = if id == ids::SET_HOLD_PLUS { cur + 1 } else { cur.saturating_sub(1) };
+                let next = next.clamp(store::HOLD_SECS_MIN, store::HOLD_SECS_MAX);
+                if next != cur {
+                    self.settings.freeze_hold_secs = next;
+                    self.settings.save();
+                    ctx.request_repaint();
+                }
+            }
+            ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => {
+                let cur = self.settings.sleep_wait_secs();
+                let next = if id == ids::SET_SLEEP_PLUS { cur + 1 } else { cur.saturating_sub(1) };
+                let next = next.clamp(store::SLEEP_WAIT_MIN, store::SLEEP_WAIT_MAX);
+                if next != cur {
+                    self.settings.sleep_wait_secs = next;
+                    self.settings.save();
+                    ctx.request_repaint();
+                }
+            }
             ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
             ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad, ctx),
             ids::SET_ANIMATIONS => {
