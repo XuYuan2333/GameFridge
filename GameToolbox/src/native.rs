@@ -1738,6 +1738,201 @@ extern "system" {
         win_ini: u32,
     ) -> BOOL;
     pub fn GetSystemMetrics(index: i32) -> i32;
+    fn GetDC(hwnd: HWND) -> HANDLE;
+    fn ReleaseDC(hwnd: HWND, hdc: HANDLE) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetDeviceCaps(hdc: HANDLE, index: i32) -> i32;
+}
+
+/// 当前主显示器刷新率（Hz）。取不到或异常时回退 60；限制在 30–360。
+pub fn display_refresh_hz() -> u32 {
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return 60;
+        }
+        // VREFRESH = 116
+        let hz = GetDeviceCaps(hdc, 116);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        // 部分显卡 / 息屏 / 远程桌面下 VREFRESH 会返回 0 或 1，按未知处理回退 60Hz
+        if hz < 30 {
+            60
+        } else {
+            (hz as u32).min(360)
+        }
+    }
+}
+
+// ---------------- WinINet HTTP（自动更新：读取清单 / 下载新版本） ----------------
+
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetOpenW(
+        agent: *const u16,
+        access_type: u32,
+        proxy: *const u16,
+        proxy_bypass: *const u16,
+        flags: u32,
+    ) -> HANDLE;
+    fn InternetOpenUrlW(
+        session: HANDLE,
+        url: *const u16,
+        headers: *const u16,
+        headers_len: u32,
+        flags: u32,
+        context: usize,
+    ) -> HANDLE;
+    fn InternetReadFile(
+        request: HANDLE,
+        buffer: *mut c_void,
+        bytes_to_read: u32,
+        bytes_read: *mut u32,
+    ) -> BOOL;
+    fn InternetSetOptionW(handle: HANDLE, option: u32, buffer: *const c_void, buffer_len: u32) -> BOOL;
+    fn HttpQueryInfoW(
+        request: HANDLE,
+        info_level: u32,
+        buffer: *mut c_void,
+        buffer_len: *mut u32,
+        index: *mut u32,
+    ) -> BOOL;
+    fn InternetCloseHandle(handle: HANDLE) -> BOOL;
+}
+
+const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
+const INTERNET_OPTION_SEND_TIMEOUT: u32 = 5;
+const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 6;
+const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
+const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
+
+fn set_inet_timeouts(handle: HANDLE, ms: u32) {
+    if handle.is_null() {
+        return;
+    }
+    let v = ms;
+    unsafe {
+        for opt in [
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            INTERNET_OPTION_SEND_TIMEOUT,
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+        ] {
+            let _ = InternetSetOptionW(
+                handle,
+                opt,
+                &v as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+fn http_get_stream(
+    url: &str,
+    max_bytes: u64,
+    timeout_ms: u32,
+    mut sink: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    unsafe {
+        let session = InternetOpenW(
+            wide("GameToolbox").as_ptr(),
+            0, // INTERNET_OPEN_TYPE_PRECONFIG：沿用系统代理设置
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err(format!("网络初始化失败（Win32={}）", GetLastError()));
+        }
+        set_inet_timeouts(session, timeout_ms);
+        let request = InternetOpenUrlW(
+            session,
+            wide(url).as_ptr(),
+            std::ptr::null(),
+            0,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE,
+            0,
+        );
+        if request.is_null() {
+            let e = GetLastError();
+            InternetCloseHandle(session);
+            return Err(format!("连接失败（Win32={}）", e));
+        }
+        set_inet_timeouts(request, timeout_ms);
+        let result = (|| -> Result<u64, String> {
+            // HTTP_QUERY_STATUS_CODE = 19，HTTP_QUERY_FLAG_NUMBER = 0x2000_0000
+            let mut status: u32 = 0;
+            let mut slen = std::mem::size_of::<u32>() as u32;
+            let q = HttpQueryInfoW(
+                request,
+                19 | 0x2000_0000,
+                &mut status as *mut u32 as *mut c_void,
+                &mut slen,
+                std::ptr::null_mut(),
+            );
+            if q != 0 && status != 200 {
+                return Err(format!("HTTP {}", status));
+            }
+            let mut total: u64 = 0;
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                let mut read: u32 = 0;
+                let ok = InternetReadFile(
+                    request,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut read,
+                );
+                if ok == 0 {
+                    return Err(format!("读取失败（Win32={}）", GetLastError()));
+                }
+                if read == 0 {
+                    break;
+                }
+                let chunk = &buf[..read as usize];
+                total = total.saturating_add(read as u64);
+                if total > max_bytes {
+                    return Err("内容过大".to_string());
+                }
+                sink(chunk)?;
+            }
+            Ok(total)
+        })();
+        InternetCloseHandle(request);
+        InternetCloseHandle(session);
+        result
+    }
+}
+
+/// 下载小文本 / JSON（自动更新清单）。
+pub fn http_get_bytes(url: &str, max_bytes: usize, timeout_ms: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    http_get_stream(url, max_bytes as u64, timeout_ms, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// 下载文件到 path（先写调用方指定的临时文件），返回字节数。
+pub fn http_download_file(
+    url: &str,
+    path: &str,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Result<u64, String> {
+    let mut file = std::fs::File::create(path).map_err(|e| format!("写入失败：{}", e))?;
+    let res = http_get_stream(url, max_bytes, timeout_ms, |chunk| {
+        use std::io::Write;
+        file.write_all(chunk).map_err(|e| format!("写入失败：{}", e))
+    });
+    if res.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    res
 }
 
 /// 主显示器工作区（物理像素，已排除任务栏；启动动画用）。

@@ -6,7 +6,8 @@ use crate::cpu_tune::{
     MAX_CORE_SELECT,
 };
 use crate::monitor::Monitor;
-use crate::store::{FPS_PRESETS, HOLD_SECS_MAX, HOLD_SECS_MIN, MAX_FPS, MIN_FPS, SLEEP_WAIT_MAX, SLEEP_WAIT_MIN};
+use crate::store::{fps_presets_for_refresh, HOLD_SECS_MAX, HOLD_SECS_MIN, MAX_FPS, MIN_FPS, SLEEP_WAIT_MAX, SLEEP_WAIT_MIN};
+use crate::updater::UpdateState;
 
 fn fmt_mb(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
@@ -906,8 +907,26 @@ impl App {
         let body = area;
         let cw = body.width();
 
-        // ---------- 目标帧率卡片 ----------
-        let fps_card = Rect::from_min_size(body.min, egui::vec2(cw, 164.0));
+        // ---------- 目标帧率卡片（预设随当前屏幕刷新率动态生成：30 起，30–120 每 5 FPS，120 以上每 10 FPS，最高到刷新率） ----------
+        let refresh = self.display_hz.max(30);
+        let max_fps = (refresh as i32).min(MAX_FPS);
+        let presets = fps_presets_for_refresh(refresh);
+        let cols = if presets.len() <= 7 {
+            presets.len().max(1)
+        } else if presets.len() <= 24 {
+            7
+        } else {
+            8
+        };
+        let rows = (presets.len() + cols - 1) / cols;
+        let tile_h = 36.0;
+        let row_gap = 6.0;
+        let col_gap = if cols >= 8 { 4.0 } else { 6.0 };
+        let preset_y = 106.0;
+        let presets_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
+        let fps_card_h = preset_y + presets_h + 12.0;
+
+        let fps_card = Rect::from_min_size(body.min, egui::vec2(cw, fps_card_h));
         panel_card(
             &p,
             fps_card,
@@ -927,15 +946,22 @@ impl App {
         if button(ui, &p, &mut self.nav, ids::LIMIT_MINUS, minus, fps > MIN_FPS, BtnKind::Soft, Some("minus"), "") {
             self.pending_actions.push(ids::LIMIT_MINUS);
         }
-        if button(ui, &p, &mut self.nav, ids::LIMIT_PLUS, plus, fps < MAX_FPS, BtnKind::Soft, Some("plus"), "") {
+        if button(ui, &p, &mut self.nav, ids::LIMIT_PLUS, plus, fps < max_fps, BtnKind::Soft, Some("plus"), "") {
             self.pending_actions.push(ids::LIMIT_PLUS);
         }
 
-        let pgap = 6.0;
-        let pw = (fps_card.width() - 32.0 - pgap * (FPS_PRESETS.len() as f32 - 1.0)) / FPS_PRESETS.len() as f32;
-        let py = fps_card.bottom() - 12.0 - 38.0;
-        for (i, pfps) in FPS_PRESETS.iter().enumerate() {
-            let pr = Rect::from_min_size(Pos2::new(fps_card.left() + 16.0 + i as f32 * (pw + pgap), py), egui::vec2(pw, 38.0));
+        let inner_w = cw - 32.0;
+        let pw = (inner_w - col_gap * (cols as f32 - 1.0)) / cols as f32;
+        for (i, pfps) in presets.iter().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            let pr = Rect::from_min_size(
+                Pos2::new(
+                    fps_card.left() + 16.0 + c as f32 * (pw + col_gap),
+                    fps_card.top() + preset_y + r as f32 * (tile_h + row_gap),
+                ),
+                egui::vec2(pw, tile_h),
+            );
             let pid = ids::preset_id(*pfps);
             if preset_tile(ui, &p, &mut self.nav, pid, pr, &pfps.to_string(), *pfps == fps) {
                 self.pending_actions.push(pid);
@@ -1181,6 +1207,74 @@ impl App {
             if button(ui, &p, &mut self.nav, *plus_id, plus, *val < *max_v, BtnKind::Soft, Some("plus"), "") {
                 self.pending_actions.push(*plus_id);
             }
+        }
+
+        // ---------- 自动更新 / 软件更新 ----------
+        let update_card = Rect::from_min_size(
+            Pos2::new(body.left(), pause_card.bottom() + 6.0),
+            egui::vec2(cw, 108.0),
+        );
+        panel_card(&p, update_card, CARD2, BORDER);
+        let urow = |i: usize| {
+            Rect::from_min_size(
+                Pos2::new(update_card.left() + 8.0, update_card.top() + 4.0 + i as f32 * 48.0),
+                egui::vec2(cw - 16.0, 44.0),
+            )
+        };
+        // 1) 自动更新开关
+        let gu1 = urow(0);
+        p.rect(gu1, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let giu1 = Rect::from_min_size(Pos2::new(gu1.left() + 10.0, gu1.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(giu1, Rounding::same(8.0), PURPLE_BG);
+        draw_icon(&p, "refresh", giu1.center(), 7.3, PURPLE, 1.8);
+        p.text(Pos2::new(gu1.left() + 48.0, gu1.center().y), Align2::LEFT_CENTER, "自动更新", bold(12.5), TEXT);
+        let swu = Rect::from_min_size(Pos2::new(gu1.right() - 8.0 - 54.0, gu1.top() + 4.0), egui::vec2(54.0, 36.0));
+        if toggle(ui, &p, &mut self.nav, ids::SET_AUTO_UPDATE, swu, self.settings.auto_update, true) {
+            self.pending_actions.push(ids::SET_AUTO_UPDATE);
+        }
+
+        // 2) 软件更新：状态 + 操作按钮（检查更新 / 下载更新 / 重启更新）
+        let gu2 = urow(1);
+        p.rect(gu2, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let giu2 = Rect::from_min_size(Pos2::new(gu2.left() + 10.0, gu2.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(giu2, Rounding::same(8.0), BLUE_BG);
+        draw_icon(&p, "download", giu2.center(), 7.3, BLUE, 1.8);
+
+        let up_state = self.updater.state().clone();
+        let up_label = self.updater.button_label();
+        let up_status = self.updater.status_text();
+        let up_busy = self.updater.is_busy();
+        let up_rect = Rect::from_min_size(
+            Pos2::new(gu2.right() - 8.0 - 104.0, gu2.top() + 6.0),
+            egui::vec2(104.0, 32.0),
+        );
+        p.text(Pos2::new(gu2.left() + 48.0, gu2.top() + 14.0), Align2::LEFT_CENTER, "软件更新", bold(12.2), TEXT);
+        text_elided(
+            &p,
+            Pos2::new(gu2.left() + 48.0, gu2.top() + 31.0),
+            Align2::LEFT_CENTER,
+            &up_status,
+            prop(9.0),
+            TEXT2,
+            (up_rect.left() - 6.0 - (gu2.left() + 48.0)).max(40.0),
+        );
+        let (up_kind, up_icon) = match up_state {
+            UpdateState::Ready(_) => (BtnKind::Primary, "download"),
+            UpdateState::Checking | UpdateState::Downloading(_) => (BtnKind::Soft, "clock"),
+            _ => (BtnKind::Soft, "refresh"),
+        };
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::SET_UPDATE_ACTION,
+            up_rect,
+            !up_busy,
+            up_kind,
+            Some(up_icon),
+            up_label,
+        ) {
+            self.pending_actions.push(ids::SET_UPDATE_ACTION);
         }
 
         // ---------- 底部按钮 ----------

@@ -4,12 +4,53 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.9.2";
+pub const APP_VERSION: &str = "0.10.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
-pub const MIN_FPS: i32 = 10;
-pub const MAX_FPS: i32 = 240;
-pub const FPS_PRESETS: [i32; 6] = [30, 40, 45, 60, 90, 120];
+pub const MIN_FPS: i32 = 30;
+pub const MAX_FPS: i32 = 360;
+
+/// 锁帧挡位：30 FPS 起，30–120 每 5 FPS 一挡；120 以上每 10 FPS 一挡；最高挡为当前屏幕刷新率。
+/// 例：60Hz → 30/35/…/60；120Hz → 30/35/…/120；144Hz → 30/…/120/130/140/144。
+pub fn fps_presets_for_refresh(refresh_hz: u32) -> Vec<i32> {
+    let max = (refresh_hz as i32).clamp(30, MAX_FPS);
+    let mut out = Vec::new();
+    let mut f = 30;
+    while f <= max {
+        out.push(f);
+        f += if f < 120 { 5 } else { 10 };
+    }
+    if out.last().copied() != Some(max) {
+        out.push(max);
+    }
+    out
+}
+
+/// 去掉超过当前刷新率的锁帧目标时的收口值（至少 30）。
+pub fn clamp_fps_to_refresh(fps: i32, refresh_hz: u32) -> i32 {
+    let max = (refresh_hz as i32).clamp(30, MAX_FPS);
+    fps.clamp(MIN_FPS, max)
+}
+
+/// 锁帧挡位的上一档 / 下一档（与动态预设列表一致；超出范围时贴住两端）。
+pub fn prev_fps_preset(fps: i32, refresh_hz: u32) -> i32 {
+    let presets = fps_presets_for_refresh(refresh_hz);
+    presets
+        .iter()
+        .rev()
+        .find(|p| **p < fps)
+        .copied()
+        .unwrap_or(MIN_FPS)
+}
+
+pub fn next_fps_preset(fps: i32, refresh_hz: u32) -> i32 {
+    let presets = fps_presets_for_refresh(refresh_hz);
+    presets
+        .iter()
+        .find(|p| **p > fps)
+        .copied()
+        .unwrap_or_else(|| *presets.last().unwrap_or(&MIN_FPS))
+}
 
 /// 长按冻结触发自动休眠的秒数范围（默认 3 秒）
 pub const HOLD_SECS_MIN: u32 = 1;
@@ -88,6 +129,8 @@ pub struct Settings {
     pub freeze_hold_secs: u32,
     /// 冻结完成后休眠倒计时等待秒数（1–15，默认 3）
     pub sleep_wait_secs: u32,
+    /// 自动更新（启动后及每 24 小时检查一次，有新版本时后台下载并校验，就绪后提示重启安装）
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +151,7 @@ impl Default for Settings {
             autostart: false,
             freeze_hold_secs: 3,
             sleep_wait_secs: 3,
+            auto_update: true,
         }
     }
 }

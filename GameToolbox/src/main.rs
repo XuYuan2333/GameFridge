@@ -16,6 +16,7 @@ mod shell;
 mod sleep;
 mod store;
 mod ui;
+mod updater;
 
 fn main() {
     if !native::acquire_single_instance() {

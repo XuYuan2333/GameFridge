@@ -521,6 +521,11 @@ pub fn draw_icon(p: &Painter, name: &str, c: Pos2, s: f32, color: Color32, w: f3
                 p.line_segment([end, Pos2::new(end.x + rx * 0.36 * u, end.y + ry * 0.36 * u)], st);
             }
         }
+        "download" => {
+            p.line_segment([pt(0.0, -0.82), pt(0.0, 0.24)], st);
+            line(vec![pt(-0.42, -0.18), pt(0.0, 0.24), pt(0.42, -0.18)]);
+            line(vec![pt(-0.72, 0.56), pt(-0.72, 0.80), pt(0.72, 0.80), pt(0.72, 0.56)]);
+        }
         "lock" => {
             let body = Rect::from_min_max(pt(-0.62, -0.08), pt(0.62, 0.86));
             p.rect_stroke(body, Rounding::same(0.2 * u), st);

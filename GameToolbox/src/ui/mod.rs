@@ -84,6 +84,8 @@ pub mod ids {
     pub const SET_SLEEP_MINUS: u64 = 80;
     pub const SET_SLEEP_PLUS: u64 = 81;
     pub const SET_AUTOSTART: u64 = 82;
+    pub const SET_AUTO_UPDATE: u64 = 83;
+    pub const SET_UPDATE_ACTION: u64 = 84;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
@@ -329,6 +331,11 @@ pub struct App {
     pub mem_used: u64,
     pub mem_total: u64,
     last_mem: Instant,
+    /// 当前主显示器刷新率（Hz）：用于生成锁帧预设挡位与限制最高锁帧值
+    pub display_hz: u32,
+    last_hz_check: Instant,
+    // 自动更新（读取 GitHub latest.json / 下载 Release / 重启替换）
+    pub updater: crate::updater::Updater,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -350,6 +357,12 @@ impl App {
 
         let launched_by_autostart = std::env::args().any(|a| a == "--autostart");
         let mut settings = Settings::load();
+        let display_hz = native::display_refresh_hz();
+        let clamped_fps = store::clamp_fps_to_refresh(settings.limit_fps, display_hz);
+        if clamped_fps != settings.limit_fps {
+            settings.limit_fps = clamped_fps;
+            settings.save();
+        }
         // 开机自启以注册表实际状态为准；若程序移动了目录（命令仍指向旧 exe）则刷新为当前路径
         let auto_on = native::autostart_enabled();
         if auto_on && !native::autostart_is_current() {
@@ -444,6 +457,9 @@ impl App {
             mem_used,
             mem_total,
             last_mem: Instant::now(),
+            display_hz,
+            last_hz_check: Instant::now(),
+            updater: crate::updater::Updater::new(),
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -538,6 +554,20 @@ impl App {
         }
     }
 
+    /// 重新读取主屏刷新率；显示器切换 / 接电视后同步收口锁帧目标。
+    fn refresh_display_hz(&mut self) {
+        self.last_hz_check = Instant::now();
+        let hz = native::display_refresh_hz();
+        if hz == self.display_hz {
+            return;
+        }
+        self.display_hz = hz;
+        let clamped = store::clamp_fps_to_refresh(self.limiter.target_fps, hz);
+        if clamped != self.limiter.target_fps {
+            self.limiter.set_target_fps(clamped, &mut self.settings);
+        }
+    }
+
     fn show_panel(&mut self, ctx: &Context) {
         if self.hwnd == 0 || self.sleep_active || self.sleep_after_freeze {
             return;
@@ -545,6 +575,7 @@ impl App {
         if self.visible && !self.closing {
             return;
         }
+        self.refresh_display_hz();
         // 启动动画期间直接按呼出键 / 点托盘：立刻结束动画切到正式面板
         self.splash_mode = false;
         self.splash_window_ready = false;
@@ -1884,11 +1915,11 @@ impl App {
             ids::MACRO_EDIT_MODE => self.macro_toggle_edit_mode(ctx),
 
             ids::LIMIT_MINUS => {
-                let fps = self.limiter.target_fps - 5;
+                let fps = store::prev_fps_preset(self.limiter.target_fps, self.display_hz);
                 self.limiter.set_target_fps(fps, &mut self.settings);
             }
             ids::LIMIT_PLUS => {
-                let fps = self.limiter.target_fps + 5;
+                let fps = store::next_fps_preset(self.limiter.target_fps, self.display_hz);
                 self.limiter.set_target_fps(fps, &mut self.settings);
             }
             ids::LIMIT_REMEMBER => {
@@ -1936,6 +1967,31 @@ impl App {
                         self.settings.autostart = native::autostart_enabled();
                         self.settings.save();
                         self.toast(format!("开机自启设置失败：{}", e), true);
+                    }
+                }
+            }
+            ids::SET_AUTO_UPDATE => {
+                self.settings.auto_update = !self.settings.auto_update;
+                self.settings.save();
+                let on = self.settings.auto_update;
+                if on {
+                    self.updater.trigger_auto_soon();
+                }
+                self.toast(
+                    if on {
+                        "已开启自动更新"
+                    } else {
+                        "已关闭自动更新（仍可手动检查）"
+                    },
+                    false,
+                );
+            }
+            ids::SET_UPDATE_ACTION => {
+                match self.updater.click(ctx, self.settings.auto_update) {
+                    crate::updater::ClickOutcome::None => {}
+                    crate::updater::ClickOutcome::Toast(t, e) => self.toast(t, e),
+                    crate::updater::ClickOutcome::ExitNow => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
             }
@@ -2437,6 +2493,15 @@ impl App {
 
         // 1) 异步结果 / 热键 / 托盘 / 手柄事件
         self.poll_async(ctx);
+
+        // 1.1) 自动更新：轮询后台检查 / 下载结果，并按设置安排自动检查
+        for (t, e) in self.updater.tick(ctx, self.settings.auto_update) {
+            self.toast(t, e);
+        }
+        // 1.15) 刷新率同步（约 3 秒一次；接电视 / 换显示器后锁帧上限跟随）
+        if self.last_hz_check.elapsed() >= Duration::from_secs(3) {
+            self.refresh_display_hz();
+        }
 
         // 1.2) 面板滑入 / 滑出动画 + 覆盖任务栏的周期性置顶
         self.tick_panel_anim(ctx);
