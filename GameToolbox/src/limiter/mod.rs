@@ -5,12 +5,107 @@ pub mod shm;
 
 use crate::fridge;
 use crate::native::{self, WindowEntry};
-use crate::store::{FrozenRecord, Settings, MAX_FPS, MIN_FPS};
+use crate::store::{self, FrozenRecord, Settings, MAX_FPS, MIN_FPS};
+use serde::{Deserialize, Serialize};
 use shm::Shm;
 use std::collections::HashMap;
+use std::fs;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// 单个 exe 的上次锁帧设置（按 exe 完整路径记忆，支持多游戏）。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct FpsProfile {
+    exe_path: String,
+    fps: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct FpsStore {
+    profiles: Vec<FpsProfile>,
+}
+
+impl FpsStore {
+    /// 读取 fps.json；首次从旧版「单游戏记住」设置迁移一条记录。
+    fn load_or_migrate(settings: &Settings) -> Self {
+        let existing = store::find_data_file("fps.json");
+        let had_file = existing.exists();
+        let mut s = fs::read_to_string(&existing)
+            .ok()
+            .and_then(|t| serde_json::from_str::<FpsStore>(&t).ok())
+            .unwrap_or_default();
+        if !had_file
+            && settings.limit_enabled
+            && !settings.limit_exe_path.trim().is_empty()
+            && settings.limit_fps >= MIN_FPS
+            && settings.limit_fps <= MAX_FPS
+        {
+            s.upsert(&settings.limit_exe_path, settings.limit_fps);
+            s.save();
+        }
+        let before = s.profiles.len();
+        s.profiles
+            .retain(|p| !p.exe_path.trim().is_empty() && p.fps >= MIN_FPS && p.fps <= MAX_FPS);
+        if s.profiles.len() != before {
+            s.save();
+        }
+        s
+    }
+
+    fn save(&self) {
+        let dir = store::data_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = fs::write(dir.join("fps.json"), json);
+        }
+    }
+
+    fn norm_key(s: &str) -> String {
+        s.trim().replace('/', "\\").to_lowercase()
+    }
+
+    fn get(&self, exe_path: &str) -> Option<i32> {
+        let key = Self::norm_key(exe_path);
+        if key.is_empty() {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|p| Self::norm_key(&p.exe_path) == key)
+            .map(|p| clamp_fps(p.fps))
+    }
+
+    fn upsert(&mut self, exe_path: &str, fps: i32) -> bool {
+        let key = Self::norm_key(exe_path);
+        if key.is_empty() {
+            return false;
+        }
+        let fps = clamp_fps(fps);
+        if let Some(old) = self
+            .profiles
+            .iter_mut()
+            .find(|p| Self::norm_key(&p.exe_path) == key)
+        {
+            if old.fps == fps {
+                return false;
+            }
+            old.fps = fps;
+            return true;
+        }
+        self.profiles.push(FpsProfile {
+            exe_path: exe_path.trim().replace('/', "\\"),
+            fps,
+        });
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+}
 
 pub struct FrameLimiter {
     pub target_fps: i32,
@@ -25,6 +120,9 @@ pub struct FrameLimiter {
     pub last_error: String,
     pub notice: String,
     pub measured_fps: f64,
+
+    profiles: FpsStore,
+    last_target_exe: String,
 
     shm: Option<Shm>,
     toasts: Vec<(String, bool)>,
@@ -45,6 +143,7 @@ pub struct FrameLimiter {
 
 impl FrameLimiter {
     pub fn new(settings: &Settings) -> Self {
+        let profiles = FpsStore::load_or_migrate(settings);
         let limiter = Self {
             target_fps: clamp_fps(settings.limit_fps),
             active: false,
@@ -57,6 +156,8 @@ impl FrameLimiter {
             last_error: String::new(),
             notice: String::new(),
             measured_fps: 0.0,
+            profiles,
+            last_target_exe: String::new(),
             shm: None,
             toasts: Vec::new(),
             anti_cheat_cache: HashMap::new(),
@@ -100,7 +201,55 @@ impl FrameLimiter {
             if let Some(s) = &self.shm {
                 s.set_target_fps(fps);
             }
+            // 当前正在锁帧的游戏：同步更新它记住的帧率
+            let active_path = self.active_exe_path.clone();
+            if self.profiles.upsert(&active_path, fps) {
+                self.profiles.save();
+            }
         }
+    }
+
+    /// 该 exe 记住的上次锁帧帧率（用于锁帧页「上次 N FPS」展示）。
+    pub fn profile_fps_for(&self, exe_path: &str) -> Option<i32> {
+        self.profiles.get(exe_path)
+    }
+
+    /// 记录当前目标的帧率（用户调整目标帧率但尚未开启锁帧时调用）。
+    pub fn remember_target_fps(&mut self, target: Option<&WindowEntry>) {
+        let Some(t) = target else { return };
+        if self.profiles.upsert(&t.exe_path, self.target_fps) {
+            self.profiles.save();
+        }
+    }
+
+    /// 目标切换到另一个 exe 时：若该游戏记住过帧率，自动把目标帧率切到上次的值。
+    /// 返回 true 表示帧率发生变化（需要重绘）。
+    pub fn sync_target_profile(
+        &mut self,
+        target: Option<&WindowEntry>,
+        settings: &mut Settings,
+    ) -> bool {
+        let exe = target
+            .map(|t| t.exe_path.trim().to_string())
+            .unwrap_or_default();
+        let key = FpsStore::norm_key(&exe);
+        if key == self.last_target_exe {
+            return false;
+        }
+        self.last_target_exe = key;
+        if self.active || exe.is_empty() {
+            return false;
+        }
+        if let Some(fps) = self.profiles.get(&exe) {
+            let fps = clamp_fps(fps);
+            if fps != self.target_fps {
+                self.target_fps = fps;
+                settings.limit_fps = fps;
+                settings.save();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_remember(&mut self, remember: bool, settings: &mut Settings) {
@@ -113,14 +262,6 @@ impl FrameLimiter {
 
     pub fn remember_enabled(settings: &Settings) -> bool {
         settings.limit_remember
-    }
-
-    pub fn has_remembered_target(settings: &Settings) -> bool {
-        settings.limit_remember && settings.limit_enabled && !settings.limit_exe_path.is_empty()
-    }
-
-    pub fn remember_exe_name(settings: &Settings) -> String {
-        native::file_name_of(&settings.limit_exe_path)
     }
 
     pub fn anti_cheat_hit(&mut self, e: &WindowEntry) -> Option<String> {
@@ -155,6 +296,11 @@ impl FrameLimiter {
                         return;
                     }
                     let entry = t.clone();
+                    if let Some(fps) = self.profiles.get(&entry.exe_path) {
+                        self.target_fps = clamp_fps(fps);
+                        settings.limit_fps = self.target_fps;
+                        settings.save();
+                    }
                     self.stop_runtime();
                     self.begin_start(entry, false, settings);
                 } else {
@@ -201,6 +347,8 @@ impl FrameLimiter {
 
     fn stop_by_user(&mut self, settings: &mut Settings) {
         let title = self.active_title.clone();
+        // 用户主动关闭当前游戏的锁帧：本次运行实例不再自动重新套用（其他记住的游戏不受影响）
+        self.auto_blocked_pid = self.active_pid;
         self.stop_runtime();
         settings.limit_enabled = false;
         settings.save();
@@ -312,6 +460,10 @@ impl FrameLimiter {
         self.last_frame_count = self.shm.as_ref().map(|s| s.frame_count()).unwrap_or(-1);
         self.last_sample = Instant::now();
 
+        // 按 exe 记住该游戏的上次锁帧帧率（多游戏分别记忆）
+        if self.profiles.upsert(&entry.exe_path, self.target_fps) {
+            self.profiles.save();
+        }
         settings.limit_fps = self.target_fps;
         settings.limit_exe_path = entry.exe_path.clone();
         settings.limit_process_name = entry.name.clone();
@@ -328,9 +480,7 @@ impl FrameLimiter {
         if let Some(s) = &self.shm {
             s.set_target_fps(0);
         }
-        if self.pending_auto {
-            self.auto_blocked_pid = self.last_attempt_pid;
-        }
+        self.auto_blocked_pid = self.last_attempt_pid;
         self.busy = false;
         self.busy_text.clear();
         self.pending = None;
@@ -361,6 +511,7 @@ impl FrameLimiter {
         &mut self,
         entries: &[WindowEntry],
         frozen: Option<&FrozenRecord>,
+        target_pid: u32,
         settings: &mut Settings,
     ) -> bool {
         let mut changed = false;
@@ -370,8 +521,12 @@ impl FrameLimiter {
         if self.active {
             changed |= self.tick_active();
         }
-        if !self.active && !self.busy && Self::has_remembered_target(settings) {
-            changed |= self.try_auto_start(entries, frozen, settings);
+        if !self.active
+            && !self.busy
+            && settings.limit_remember
+            && !self.profiles.is_empty()
+        {
+            changed |= self.try_auto_start(entries, frozen, target_pid, settings);
         }
         changed
     }
@@ -514,17 +669,31 @@ impl FrameLimiter {
         &mut self,
         entries: &[WindowEntry],
         frozen: Option<&FrozenRecord>,
+        target_pid: u32,
         settings: &mut Settings,
     ) -> bool {
-        let exe = settings.limit_exe_path.clone();
-        if exe.is_empty() {
+        if self.profiles.is_empty() {
             return false;
         }
-        let entry = entries
-            .iter()
-            .find(|e| e.exe_path.eq_ignore_ascii_case(&exe))
-            .cloned();
-        let Some(entry) = entry else {
+        // 只在「当前目标」是记住过的游戏时自动恢复；目标不在列表时退回前台窗口。
+        // 不随便挑后台的已记住程序，避免把别的游戏/启动器误锁帧。
+        let mut candidate: Option<(WindowEntry, i32)> = None;
+        if target_pid != 0 {
+            if let Some(e) = entries.iter().find(|e| e.pid == target_pid) {
+                if let Some(fps) = self.profiles.get(&e.exe_path) {
+                    candidate = Some((e.clone(), fps));
+                }
+            }
+        }
+        if candidate.is_none() {
+            for e in entries.iter().filter(|e| e.is_foreground) {
+                if let Some(fps) = self.profiles.get(&e.exe_path) {
+                    candidate = Some((e.clone(), fps));
+                    break;
+                }
+            }
+        }
+        let Some((entry, fps)) = candidate else {
             self.auto_blocked_pid = 0;
             return false;
         };
@@ -533,6 +702,11 @@ impl FrameLimiter {
         }
         if frozen.map(|f| f.pid == entry.pid).unwrap_or(false) {
             return false;
+        }
+        let fps = clamp_fps(fps);
+        if self.target_fps != fps {
+            self.target_fps = fps;
+            settings.limit_fps = fps;
         }
         self.begin_start(entry, true, settings);
         true

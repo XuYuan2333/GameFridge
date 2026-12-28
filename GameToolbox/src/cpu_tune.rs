@@ -149,6 +149,8 @@ pub struct ProcessRow {
     /// 完整 exe 路径；无权限读取时为空。
     pub exe_path: String,
     pub memory: u64,
+    /// 上次扫描间隔内的 CPU 占用百分比（任务管理器口径：全核合计 100%）。
+    pub cpu_pct: f32,
     /// 按 exe 路径记忆的核心数（全部核心 = None，表示未限制 / 无规则）。
     pub rule_cores: Option<u8>,
     /// 当前已成功应用的核心数；未限制或未生效时为 None。
@@ -227,6 +229,9 @@ pub struct CpuTune {
     managed: HashMap<u32, ManagedProc>,
     snapshot: Vec<ProcessInfo>,
     rows: Vec<ProcessRow>,
+    /// 上一次扫描的进程 CPU 累计时间（PID → (100ns, 采样时刻)）与折算占用
+    cpu_prev: HashMap<u32, (u64, Instant)>,
+    cpu_pct: HashMap<u32, f32>,
     auto_fail_notified: HashSet<String>,
     toasts: Vec<(String, bool)>,
 }
@@ -326,6 +331,8 @@ impl CpuTune {
             managed: HashMap::new(),
             snapshot: Vec::new(),
             rows: Vec::new(),
+            cpu_prev: HashMap::new(),
+            cpu_pct: HashMap::new(),
             auto_fail_notified: HashSet::new(),
             toasts: Vec::new(),
         };
@@ -485,6 +492,32 @@ impl CpuTune {
             match self.scan_done_rx.try_recv() {
                 Ok(list) => {
                     self.scan_inflight = false;
+                    // 用相邻两次扫描的进程 CPU 时间差折算占用；仅一次少量 HashMap 运算，开销可忽略
+                    let now = Instant::now();
+                    let logical = native::logical_processor_count().max(1) as f64;
+                    let mut pcts: HashMap<u32, f32> = HashMap::with_capacity(list.len());
+                    let mut next_prev: HashMap<u32, (u64, Instant)> =
+                        HashMap::with_capacity(list.len());
+                    for p in &list {
+                        let pct = if let Some((prev_cpu, prev_t)) = self.cpu_prev.get(&p.pid) {
+                            let dt = now.duration_since(*prev_t).as_secs_f64();
+                            if dt > 0.1 && p.cpu_time >= *prev_cpu {
+                                let dcpu = (p.cpu_time - *prev_cpu) as f64;
+                                ((dcpu / (dt * 1e7 * logical)) * 100.0).clamp(0.0, 100.0)
+                                    as f32
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        pcts.insert(p.pid, pct);
+                        if p.cpu_time > 0 {
+                            next_prev.insert(p.pid, (p.cpu_time, now));
+                        }
+                    }
+                    self.cpu_prev = next_prev;
+                    self.cpu_pct = pcts;
                     self.snapshot = list;
                     self.reconcile();
                     self.rebuild_rows();
@@ -706,6 +739,7 @@ impl CpuTune {
                 name: p.name.clone(),
                 exe_path: p.exe_path.clone(),
                 memory: p.memory,
+                cpu_pct: self.cpu_pct.get(&p.pid).copied().unwrap_or(0.0),
                 rule_cores,
                 live_cores,
                 protected,

@@ -73,7 +73,7 @@ pub struct RECT {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct MONITORINFO {
+pub(crate) struct MONITORINFO {
     cb_size: u32,
     rc_monitor: RECT,
     rc_work: RECT,
@@ -82,7 +82,7 @@ struct MONITORINFO {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct FILETIME {
+pub(crate) struct FILETIME {
     low: u32,
     high: u32,
 }
@@ -333,6 +333,12 @@ extern "system" {
     pub fn GetWindowLongW(h: HWND, index: i32) -> i32;
     pub fn GetWindowRect(h: HWND, rect: *mut RECT) -> BOOL;
     pub fn MonitorFromWindow(h: HWND, flags: u32) -> HANDLE;
+    pub fn EnumDisplayMonitors(
+        hdc: HANDLE,
+        clip: *const RECT,
+        cb: Option<unsafe extern "system" fn(HANDLE, HANDLE, *mut RECT, LPARAM) -> BOOL>,
+        lparam: LPARAM,
+    ) -> BOOL;
     pub fn GetMonitorInfoW(mon: HANDLE, info: *mut MONITORINFO) -> BOOL;
     pub fn IsWindowVisible(h: HWND) -> BOOL;
     pub fn IsIconic(h: HWND) -> BOOL;
@@ -654,6 +660,8 @@ pub struct ProcessInfo {
     /// 完整 exe 路径；受保护 / 跨权限进程可能为空。
     pub exe_path: String,
     pub memory: u64,
+    /// 进程累计 CPU 时间（内核 + 用户，100ns 单位）；无法读取时为 0。
+    pub cpu_time: u64,
 }
 
 /// 枚举全部进程（一次 Toolhelp 快照 + 逐进程查询路径与工作集）。
@@ -674,6 +682,7 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                 if pid != 0 && !name.is_empty() {
                     let mut exe_path = String::new();
                     let mut memory = 0u64;
+                    let mut cpu_time = 0u64;
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !h.is_null() {
                         let mut buf = [0u16; 1024];
@@ -682,6 +691,13 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                             && size > 0
                         {
                             exe_path = from_wide(&buf[..(size as usize).min(buf.len())]);
+                        }
+                        let mut ct = FILETIME::default();
+                        let mut et = FILETIME::default();
+                        let mut kt = FILETIME::default();
+                        let mut ut = FILETIME::default();
+                        if GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut) != 0 {
+                            cpu_time = kt.value().saturating_add(ut.value());
                         }
                         if let Some(p) = mem_fn {
                             let f: unsafe extern "system" fn(
@@ -704,6 +720,7 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                         name,
                         exe_path,
                         memory,
+                        cpu_time,
                     });
                 }
                 if Process32NextW(snap, &mut e) == 0 {
@@ -1429,8 +1446,13 @@ pub fn shell_execute_runas(exe: &str, args: &str) -> bool {
     }
 }
 
-/// 用系统默认关联程序打开文件（等价于资源管理器里双击该文件）。
+/// 用系统默认关联程序打开文件 / 文件夹（等价于资源管理器里双击该文件）。
 pub fn shell_open_file(path: &str) -> bool {
+    shell_open_file_args(path, "")
+}
+
+/// 同 shell_open_file，可附带启动参数（文件夹忽略参数；exe / 脚本 / 快捷方式按 ShellExecute 语义传入）。
+pub fn shell_open_file_args(path: &str, args: &str) -> bool {
     if path.is_empty() {
         return false;
     }
@@ -1439,11 +1461,19 @@ pub fn shell_open_file(path: &str) -> bool {
     let Some(p) = *f else { return false };
     let verb = wide("open");
     let file = wide(path);
+    let is_dir = std::path::Path::new(path).is_dir();
     let dir = std::path::Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| wide(&p.to_string_lossy()));
     let dir_ptr = dir.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+    let args_trim = args.trim();
+    let params = if is_dir || args_trim.is_empty() {
+        None
+    } else {
+        Some(wide(args_trim))
+    };
+    let params_ptr = params.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
     unsafe {
         let func: unsafe extern "system" fn(
             HWND,
@@ -1457,7 +1487,7 @@ pub fn shell_open_file(path: &str) -> bool {
             std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            std::ptr::null(),
+            params_ptr,
             dir_ptr,
             1, // SW_SHOWNORMAL
         );
@@ -1521,6 +1551,67 @@ pub fn pick_file_dialog(owner: HWND) -> Option<String> {
     }
     let path = from_wide(&file_buf);
     if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[repr(C)]
+struct BROWSEINFOW {
+    hwnd_owner: HWND,
+    pidl_root: *const c_void,
+    psz_display_name: *mut u16,
+    lpsz_title: *const u16,
+    ul_flags: u32,
+    lpfn: Option<unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32>,
+    l_param: LPARAM,
+    i_image: i32,
+}
+
+/// 系统「选择文件夹」对话框；取消返回 None。
+pub fn pick_folder_dialog(owner: HWND) -> Option<String> {
+    static BROWSE: OnceLock<Option<usize>> = OnceLock::new();
+    static GET_PATH: OnceLock<Option<usize>> = OnceLock::new();
+    static FREE_PIDL: OnceLock<Option<usize>> = OnceLock::new();
+    let browse = BROWSE.get_or_init(|| dynamic_fn("shell32.dll", "SHBrowseForFolderW").map(|p| p as usize));
+    let get_path = GET_PATH.get_or_init(|| dynamic_fn("shell32.dll", "SHGetPathFromIDListW").map(|p| p as usize));
+    let free_pidl = FREE_PIDL.get_or_init(|| dynamic_fn("ole32.dll", "CoTaskMemFree").map(|p| p as usize));
+    let (Some(browse), Some(get_path)) = (*browse, *get_path) else {
+        return None;
+    };
+    let title = wide("选择要添加到磁贴的文件夹");
+    let mut display_buf = vec![0u16; 512];
+    let mut bi = BROWSEINFOW {
+        hwnd_owner: owner,
+        pidl_root: std::ptr::null(),
+        psz_display_name: display_buf.as_mut_ptr(),
+        lpsz_title: title.as_ptr(),
+        // BIF_RETURNONLYFSDIRS | BIF_EDITBOX：只返回文件系统目录，并允许直接输入路径
+        ul_flags: 0x0001 | 0x0010,
+        lpfn: None,
+        l_param: 0,
+        i_image: 0,
+    };
+    let browse_fn: unsafe extern "system" fn(*mut BROWSEINFOW) -> *mut c_void =
+        unsafe { std::mem::transmute(browse) };
+    let pidl = unsafe { browse_fn(&mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path_buf = vec![0u16; 32768];
+    let get_path_fn: unsafe extern "system" fn(*const c_void, *mut u16) -> BOOL =
+        unsafe { std::mem::transmute(get_path) };
+    let ok = unsafe { get_path_fn(pidl, path_buf.as_mut_ptr()) };
+    if let Some(free) = *free_pidl {
+        let free_fn: unsafe extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(free) };
+        unsafe { free_fn(pidl) };
+    }
+    if ok == 0 {
+        return None;
+    }
+    let path = from_wide(&path_buf);
+    if path.trim().is_empty() {
         None
     } else {
         Some(path)
@@ -1822,6 +1913,11 @@ extern "system" {
     fn GetDeviceCaps(hdc: HANDLE, index: i32) -> i32;
 }
 
+/// 当前系统逻辑处理器数量（任务管理器 CPU 百分比口径：全核合计为 100%）。
+pub fn logical_processor_count() -> usize {
+    unsafe { GetActiveProcessorCount(0xFFFF).max(1) as usize }
+}
+
 /// 当前主显示器刷新率（Hz）。取不到或异常时回退 60；限制在 30–360。
 pub fn display_refresh_hz() -> u32 {
     unsafe {
@@ -2028,6 +2124,93 @@ pub fn work_area() -> RECT {
 }
 
 /// 主显示器完整区域（物理像素，包含底部任务栏）：面板贴右侧 100% 高并置顶时覆盖任务栏。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MONITORINFOEXW {
+    cb_size: u32,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: u32,
+    sz_device: [u16; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayInfo {
+    /// 设备名（如 \\.\DISPLAY1），用于持久化选择，插拔 / 改主屏后仍尽量匹配。
+    pub device: String,
+    /// 界面展示文本（如「主屏 · 1920×1080」）。
+    pub label: String,
+    pub rect: RECT,
+    pub primary: bool,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// 枚举所有显示器：主屏排第一，其余按从左到右、从上到下排序。
+pub fn list_displays() -> Vec<DisplayInfo> {
+    let mut out: Vec<DisplayInfo> = Vec::new();
+    unsafe extern "system" fn cb(mon: HANDLE, _hdc: HANDLE, _clip: *mut RECT, lp: LPARAM) -> BOOL {
+        unsafe {
+            let out = &mut *(lp as *mut Vec<DisplayInfo>);
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.cb_size = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+                let device = from_wide(&mi.sz_device);
+                let width = (mi.rc_monitor.right - mi.rc_monitor.left).max(1);
+                let height = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(1);
+                out.push(DisplayInfo {
+                    label: String::new(),
+                    device,
+                    rect: mi.rc_monitor,
+                    primary: (mi.dw_flags & 1) != 0,
+                    width,
+                    height,
+                });
+            }
+        }
+        1
+    }
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(cb),
+            &mut out as *mut Vec<DisplayInfo> as LPARAM,
+        );
+    }
+    out.sort_by(|a, b| {
+        b.primary
+            .cmp(&a.primary)
+            .then_with(|| a.rect.left.cmp(&b.rect.left))
+            .then_with(|| a.rect.top.cmp(&b.rect.top))
+    });
+    for (i, d) in out.iter_mut().enumerate() {
+        d.label = if d.primary {
+            format!("主屏 · {}×{}", d.width, d.height)
+        } else {
+            format!("显示器 {} · {}×{}", i + 1, d.width, d.height)
+        };
+    }
+    out
+}
+
+/// 指定设备（为空 / 未找到时用主屏）的完整屏幕区域（含任务栏）。
+pub fn full_screen_rect_for(device: &str) -> RECT {
+    let displays = list_displays();
+    if !device.trim().is_empty() {
+        if let Some(d) = displays
+            .iter()
+            .find(|d| d.device.eq_ignore_ascii_case(device.trim()))
+        {
+            return d.rect;
+        }
+    }
+    if let Some(p) = displays.iter().find(|d| d.primary) {
+        return p.rect;
+    }
+    full_screen_rect()
+}
+
 pub fn full_screen_rect() -> RECT {
     unsafe {
         RECT {

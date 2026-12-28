@@ -19,6 +19,37 @@ impl Default for ProcessFilter {
     }
 }
 
+/// 进程列表排序方式（点击排序按钮在 内存 → CPU → 名称 间循环）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSort {
+    Memory,
+    Cpu,
+    Name,
+}
+
+impl ProcessSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessSort::Memory => "按内存",
+            ProcessSort::Cpu => "按CPU",
+            ProcessSort::Name => "按名称",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            ProcessSort::Memory => ProcessSort::Cpu,
+            ProcessSort::Cpu => ProcessSort::Name,
+            ProcessSort::Name => ProcessSort::Memory,
+        }
+    }
+}
+
+fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 /// 进程详情弹窗的目标（运行中的 PID 或仅记忆的 exe 规则）。
 #[derive(Clone, Debug)]
 pub struct ProcessDetail {
@@ -238,6 +269,24 @@ impl App {
         ) {
             self.pending_actions.push(ids::PROC_FILTER_MEM);
         }
+        // 排序按钮（内存 → CPU → 名称循环）
+        let sort_rect = Rect::from_min_size(
+            Pos2::new(body.right() - 88.0, filters_y + 1.0),
+            egui::vec2(88.0, chip_h - 2.0),
+        );
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::PROC_SORT,
+            sort_rect,
+            true,
+            BtnKind::Ghost,
+            Some("tune"),
+            self.process_sort.label(),
+        ) {
+            self.pending_actions.push(ids::PROC_SORT);
+        }
 
         // 过滤后的数据（克隆轻量展示行，避免绘制期间与 self 可变借用冲突）
         let query = self.process_query.clone();
@@ -252,17 +301,39 @@ impl App {
                     .filter(|r| matches_query(&r.name, r.pid, &r.exe_path, &query))
                     .cloned()
                     .collect();
+                match self.process_sort {
+                    ProcessSort::Memory => rows.sort_by(|a, b| {
+                        b.memory
+                            .cmp(&a.memory)
+                            .then_with(|| cmp_name_ci(&a.name, &b.name))
+                            .then_with(|| a.pid.cmp(&b.pid))
+                    }),
+                    ProcessSort::Cpu => rows.sort_by(|a, b| {
+                        b.cpu_pct
+                            .total_cmp(&a.cpu_pct)
+                            .then_with(|| b.memory.cmp(&a.memory))
+                            .then_with(|| cmp_name_ci(&a.name, &b.name))
+                            .then_with(|| a.pid.cmp(&b.pid))
+                    }),
+                    ProcessSort::Name => rows.sort_by(|a, b| {
+                        cmp_name_ci(&a.name, &b.name)
+                            .then_with(|| b.memory.cmp(&a.memory))
+                            .then_with(|| a.pid.cmp(&b.pid))
+                    }),
+                }
                 let cnt = if query.trim().is_empty() {
                     format!("{} 个进程", rows.len())
                 } else {
                     format!("找到 {} 个", rows.len())
                 };
-                p.text(
-                    Pos2::new(body.right() - 2.0, filters_y + chip_h / 2.0),
+                text_elided(
+                    &p,
+                    Pos2::new(sort_rect.left() - 8.0, filters_y + chip_h / 2.0),
                     Align2::RIGHT_CENTER,
                     &cnt,
                     prop(10.2),
                     TEXT3,
+                    (sort_rect.left() - 8.0 - mem_rect.right() - 6.0).max(20.0),
                 );
             }
             ProcessFilter::Memorized => {
@@ -274,12 +345,14 @@ impl App {
                     .filter(|(_, r)| matches_query(&r.name, 0, &r.exe_path, &query))
                     .collect();
                 let cnt = format!("{} 条记忆", rules.len());
-                p.text(
-                    Pos2::new(body.right() - 2.0, filters_y + chip_h / 2.0),
+                text_elided(
+                    &p,
+                    Pos2::new(sort_rect.left() - 8.0, filters_y + chip_h / 2.0),
                     Align2::RIGHT_CENTER,
                     &cnt,
                     prop(10.2),
                     TEXT3,
+                    (sort_rect.left() - 8.0 - mem_rect.right() - 6.0).max(20.0),
                 );
             }
         }
@@ -300,39 +373,52 @@ impl App {
         let total_h = (count as f32 * stride - gap).max(0.0);
         let max_scroll = (total_h - view_h).max(0.0);
 
-        // 焦点行滚入可见区域
-        if let Some(cur) = self.nav.current() {
-            let focus_idx = match self.process_filter {
-                ProcessFilter::All if ids::is_proc_row(cur) => {
-                    let pid = ids::proc_row_pid(cur);
-                    rows.iter().position(|r| r.pid == pid)
-                }
-                ProcessFilter::Memorized if ids::is_proc_rule(cur) => {
-                    let ridx = ids::proc_rule_idx(cur);
-                    rules.iter().position(|(i, _)| *i == ridx)
-                }
-                _ => None,
-            };
-            if let Some(idx) = focus_idx {
-                let top = idx as f32 * stride;
-                if top < self.process_scroll {
-                    self.process_scroll = top;
-                }
-                if top + row_h > self.process_scroll + view_h {
-                    self.process_scroll = top + row_h - view_h;
-                }
-            }
-        }
-        let pointer_pos = ui.ctx().pointer_hover_pos();
-        if let Some(pos) = pointer_pos {
-            if list_rect.contains(pos) {
-                let delta = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-                if delta.abs() > 0.01 {
-                    self.process_scroll -= delta;
+        let track = Rect::from_min_max(
+            Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0),
+            Pos2::new(list_rect.right(), list_rect.bottom() - 8.0),
+        );
+        // 焦点行仅在焦点变化（键盘 / 手柄移动）时滚入可见区域，避免与手动拖动打架
+        if self.list_scroll.focus_changed(SCROLL_PROCESS, self.nav.current()) {
+            if let Some(cur) = self.nav.current() {
+                let focus_idx = match self.process_filter {
+                    ProcessFilter::All if ids::is_proc_row(cur) => {
+                        let pid = ids::proc_row_pid(cur);
+                        rows.iter().position(|r| r.pid == pid)
+                    }
+                    ProcessFilter::Memorized if ids::is_proc_rule(cur) => {
+                        let ridx = ids::proc_rule_idx(cur);
+                        rules.iter().position(|(i, _)| *i == ridx)
+                    }
+                    _ => None,
+                };
+                if let Some(idx) = focus_idx {
+                    let top = idx as f32 * stride;
+                    if top < self.process_scroll {
+                        self.process_scroll = top;
+                    }
+                    if top + row_h > self.process_scroll + view_h {
+                        self.process_scroll = top + row_h - view_h;
+                    }
                 }
             }
         }
+        let scroll_enabled = self.process_detail.is_none() && !self.process_search_modal;
+        scroll_begin(
+            ui,
+            &mut self.list_scroll,
+            SCROLL_PROCESS,
+            view,
+            track,
+            &mut self.process_scroll,
+            view_h,
+            total_h,
+            scroll_enabled,
+        );
         self.process_scroll = self.process_scroll.clamp(0.0, max_scroll);
+        let pointer_pos = ui.ctx().pointer_hover_pos();
+        // 交互裁切到列表视口，避免半截滚出视口的行抢到上方控件的点击
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(prev_clip.intersect(view));
 
         if count == 0 {
             let empty = match self.process_filter {
@@ -371,7 +457,7 @@ impl App {
                 if rr.bottom() < view.top() - 4.0 || rr.top() > view.bottom() + 4.0 {
                     continue;
                 }
-                let (rid, name, path, pid, memory, right_badge, icon_name, icon_color, is_protected) =
+                let (rid, name, path, pid, memory, cpu_pct, right_badge, icon_name, icon_color, is_protected) =
                     match self.process_filter {
                         ProcessFilter::All => {
                             let r = &rows[i];
@@ -396,6 +482,7 @@ impl App {
                                 r.exe_path.clone(),
                                 r.pid,
                                 r.memory,
+                                r.cpu_pct,
                                 badge,
                                 ic,
                                 if r.rule_cores.is_some() || r.live_cores.is_some() { BLUE } else { TEXT2 },
@@ -417,6 +504,7 @@ impl App {
                                 path_line,
                                 0,
                                 0,
+                                0.0,
                                 Some(badge),
                                 "cpu",
                                 BLUE,
@@ -429,7 +517,10 @@ impl App {
                 let hovered = pointer_pos
                     .map(|pos| rr.contains(pos) && view.contains(pos))
                     .unwrap_or(false);
-                if resp.clicked() && pointer_pos.map(|pos| view.contains(pos)).unwrap_or(false) {
+                if resp.clicked()
+                    && !self.list_scroll.click_blocked(SCROLL_PROCESS)
+                    && pointer_pos.map(|pos| view.contains(pos)).unwrap_or(false)
+                {
                     self.nav.focus(rid);
                     self.pending_actions.push(rid);
                 }
@@ -453,7 +544,7 @@ impl App {
                 let mut badge_w = 0.0;
                 let line2 = match self.process_filter {
                     ProcessFilter::All => {
-                        let mut s = format!("PID {} · {}", pid, fmt_mem(memory));
+                        let mut s = format!("CPU {:.1}% · PID {} · {}", cpu_pct, pid, fmt_mem(memory));
                         if is_protected {
                             s.push_str(" · 系统关键进程");
                         } else if !path.is_empty() {
@@ -505,17 +596,17 @@ impl App {
                 );
                 focus_ring(ui, &clipped, rid, rr, 10.0, focused);
             }
-            scrollbar(
-                &p,
-                Rect::from_min_max(
-                    Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0),
-                    Pos2::new(list_rect.right(), list_rect.bottom() - 8.0),
-                ),
-                self.process_scroll,
-                view_h,
-                total_h,
-            );
         }
+        ui.set_clip_rect(prev_clip);
+        scroll_draw(
+            &p,
+            &self.list_scroll,
+            SCROLL_PROCESS,
+            track,
+            self.process_scroll,
+            view_h,
+            total_h,
+        );
 
         let ctx = ui.ctx().clone();
         if self.process_detail.is_some() {
@@ -1048,6 +1139,14 @@ impl App {
                     self.nav.focus(ids::PROC_FILTER_MEM);
                     ctx.request_repaint();
                 }
+                true
+            }
+            ids::PROC_SORT => {
+                self.process_sort = self.process_sort.next();
+                self.process_scroll = 0.0;
+                self.list_scroll.cancel_for(SCROLL_PROCESS);
+                self.nav.focus(ids::PROC_SORT);
+                ctx.request_repaint();
                 true
             }
             _ if ids::is_proc_row(id) => {

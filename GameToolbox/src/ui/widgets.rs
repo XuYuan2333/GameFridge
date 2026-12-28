@@ -1,6 +1,7 @@
 //! 通用自绘控件：按钮 / 磁贴 / 滑条 / 胶囊标签 / 开关 / 滚动条（ROG Command Center 风格）。
 use super::theme::{self, *};
 use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Rounding, Sense, Stroke, Ui};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BtnKind {
@@ -292,22 +293,344 @@ pub fn toggle(
     clicked
 }
 
-/// 细滚动条（右侧），仅作视觉提示，不处理交互。
-pub fn scrollbar(p: &Painter, track: Rect, offset: f32, view_h: f32, total_h: f32) {
-    if total_h <= view_h + 0.5 {
-        return;
+// ============================================================ 列表滚动（触屏 / 鼠标拖动 + 惯性 + 滚动条拖动）
+
+/// 各页面列表滚动 id（用于区分手势 / 惯性归属与焦点记录）
+pub const SCROLL_FRIDGE: u32 = 1;
+pub const SCROLL_MACRO: u32 = 2;
+pub const SCROLL_PROCESS: u32 = 3;
+pub const SCROLL_SETTINGS: u32 = 4;
+
+struct ScrollGesture {
+    id: u32,
+    origin_y: f32,
+    last_y: f32,
+    last_t: Instant,
+    moved: bool,
+    vel: f32,
+    suppress_click: bool,
+}
+
+struct ScrollInertia {
+    id: u32,
+    vel: f32,
+    last_t: Instant,
+}
+
+struct ThumbDrag {
+    id: u32,
+    grab: f32,
+    top: f32,
+    height: f32,
+    thumb_h: f32,
+}
+
+/// 列表滚动手势状态：各页面共用一份，按 scroll id 区分当前拖动 / 惯性归属。
+pub struct ListScroll {
+    gesture: Option<ScrollGesture>,
+    inertia: Option<ScrollInertia>,
+    thumb: Option<ThumbDrag>,
+    block_click: Option<(u32, Instant)>,
+    focus_seen: [u64; 8],
+}
+
+impl ListScroll {
+    pub fn new() -> Self {
+        Self {
+            gesture: None,
+            inertia: None,
+            thumb: None,
+            block_click: None,
+            focus_seen: [u64::MAX; 8],
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.inertia.is_some() || self.thumb.is_some()
+    }
+
+    /// 拖动手势进行中 / 刚结束：屏蔽列表行点击，防止拖动松手误触。
+    pub fn click_blocked(&self, id: u32) -> bool {
+        if let Some(g) = &self.gesture {
+            if g.id == id && (g.moved || g.suppress_click) {
+                return true;
+            }
+        }
+        if self.thumb.as_ref().map(|t| t.id == id).unwrap_or(false) {
+            return true;
+        }
+        self.block_click
+            .map(|(bid, at)| bid == id && at.elapsed() < Duration::from_millis(120))
+            .unwrap_or(false)
+    }
+
+    /// 仅在焦点控件变化时返回 true（键盘 / 手柄移动焦点时把目标行滚入可见区域；
+    /// 用户手动拖动列表后不会因为焦点仍在旧行而被拉回）。
+    pub fn focus_changed(&mut self, id: u32, focus: Option<u64>) -> bool {
+        let i = id as usize % self.focus_seen.len();
+        let v = focus.unwrap_or(0);
+        let changed = self.focus_seen[i] != v;
+        self.focus_seen[i] = v;
+        changed
+    }
+
+    pub fn cancel_for(&mut self, id: u32) {
+        if self.gesture.as_ref().map(|g| g.id == id).unwrap_or(false) {
+            self.gesture = None;
+        }
+        if self.thumb.as_ref().map(|t| t.id == id).unwrap_or(false) {
+            self.thumb = None;
+        }
+        if self.inertia.as_ref().map(|i| i.id == id).unwrap_or(false) {
+            self.inertia = None;
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.gesture = None;
+        self.inertia = None;
+        self.thumb = None;
+    }
+}
+
+impl Default for ListScroll {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 滚动条几何：返回 (可视轨道, 滑块, 最大滚动值)。
+fn scrollbar_metrics(track: Rect, offset: f32, view_h: f32, total_h: f32) -> Option<(Rect, Rect, f32)> {
+    if total_h <= view_h + 0.5 || track.height() <= 2.0 {
+        return None;
     }
     let w = 5.0;
     let x = track.right() - w;
-    let bar = Rect::from_min_max(
-        Pos2::new(x, track.top()),
-        Pos2::new(x + w, track.bottom()),
-    );
-    p.rect_filled(bar, Rounding::same(w / 2.0), alpha(BORDER, 120));
+    let bar = Rect::from_min_max(Pos2::new(x, track.top()), Pos2::new(x + w, track.bottom()));
     let frac = (view_h / total_h).clamp(0.08, 1.0);
-    let h = (track.height() * frac).max(24.0);
+    let h = (track.height() * frac).max(24.0).min(track.height());
     let max_scroll = (total_h - view_h).max(1.0);
     let y = track.top() + (track.height() - h) * (offset / max_scroll).clamp(0.0, 1.0);
     let thumb = Rect::from_min_max(Pos2::new(x, y), Pos2::new(x + w, y + h));
-    p.rect_filled(thumb, Rounding::same(w / 2.0), alpha(FOCUS_BORDER, 170));
+    Some((bar, thumb, max_scroll))
+}
+
+/// 每帧在绘制列表行之前调用：处理滚轮、触屏 / 鼠标拖动、松手惯性、滚动条拖动。
+/// 支持拖动阈值（8px）避免误触；惯性帧会主动请求 15ms 重绘直到停止。
+#[allow(clippy::too_many_arguments)]
+pub fn scroll_begin(
+    ui: &Ui,
+    st: &mut ListScroll,
+    id: u32,
+    viewport: Rect,
+    track: Rect,
+    offset: &mut f32,
+    view_h: f32,
+    total_h: f32,
+    enabled: bool,
+) {
+    let now = Instant::now();
+    let max_scroll = (total_h - view_h).max(0.0);
+    *offset = offset.clamp(0.0, max_scroll);
+    if !enabled || view_h <= 0.5 {
+        st.cancel_for(id);
+        return;
+    }
+    let (pressed, down, ptr_pos, wheel) = ui.ctx().input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.smooth_scroll_delta.y,
+        )
+    });
+
+    // 1) 滚轮（指针在当前列表视口内时生效）
+    if let Some(pos) = ptr_pos {
+        if viewport.contains(pos) && wheel.abs() > 0.01 && max_scroll > 0.0 {
+            if st.gesture.as_ref().map(|g| g.id != id).unwrap_or(true) {
+                *offset = (*offset - wheel).clamp(0.0, max_scroll);
+                if st.inertia.as_ref().map(|i| i.id == id).unwrap_or(false) {
+                    st.inertia = None;
+                }
+            }
+        }
+    }
+
+    // 2) 正在拖滚动条滑块
+    if let Some(th) = &st.thumb {
+        if th.id == id {
+            if down {
+                if let Some(p) = ptr_pos {
+                    let max_top = (th.top + th.height - th.thumb_h).max(th.top);
+                    let new_top = (p.y - th.grab).clamp(th.top, max_top);
+                    let ratio = (new_top - th.top) / (th.height - th.thumb_h).max(1.0);
+                    *offset = (ratio * max_scroll).clamp(0.0, max_scroll);
+                }
+                st.block_click = Some((id, now));
+                return;
+            }
+            st.thumb = None;
+            st.block_click = Some((id, now));
+        }
+    }
+
+    // 3) 正在拖动列表（从视口内按住开始）
+    if let Some(g) = &mut st.gesture {
+        if g.id == id {
+            if down {
+                if let Some(p) = ptr_pos {
+                    let dy = p.y - g.last_y;
+                    let dt = now.duration_since(g.last_t).as_secs_f32().max(0.001);
+                    g.last_y = p.y;
+                    g.last_t = now;
+                    if !g.moved && (p.y - g.origin_y).abs() >= 8.0 {
+                        g.moved = true;
+                    }
+                    if g.moved && max_scroll > 0.0 {
+                        *offset = (*offset - dy).clamp(0.0, max_scroll);
+                        let inst = (-dy / dt).clamp(-5000.0, 5000.0);
+                        g.vel = if g.vel == 0.0 {
+                            inst
+                        } else {
+                            g.vel * 0.55 + inst * 0.45
+                        };
+                    } else if g.moved {
+                        g.vel = 0.0;
+                    }
+                }
+                if g.moved || g.suppress_click {
+                    g.suppress_click = true;
+                    st.block_click = Some((id, now));
+                }
+                return;
+            }
+            let moved = g.moved;
+            let suppress = g.suppress_click;
+            let vel = g.vel;
+            st.gesture = None;
+            if moved || suppress {
+                st.block_click = Some((id, now));
+            }
+            if moved && vel.abs() > 40.0 && max_scroll > 0.0 {
+                let can_move = (vel > 0.0 && *offset < max_scroll) || (vel < 0.0 && *offset > 0.0);
+                if can_move {
+                    st.inertia = Some(ScrollInertia {
+                        id,
+                        vel: vel.clamp(-5000.0, 5000.0),
+                        last_t: now,
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(15));
+                }
+            }
+            return;
+        }
+    }
+
+    // 4) 松手惯性
+    let mut had_inertia_here = false;
+    if let Some(iner) = &mut st.inertia {
+        if iner.id == id {
+            had_inertia_here = true;
+            if pressed {
+                st.inertia = None;
+            } else {
+                let dt = now.duration_since(iner.last_t).as_secs_f32().clamp(0.0, 0.05);
+                iner.last_t = now;
+                let before = *offset;
+                *offset = (*offset + iner.vel * dt).clamp(0.0, max_scroll);
+                iner.vel *= (-4.2 * dt).exp();
+                let hit_edge = (before <= 0.0 && iner.vel < 0.0) || (before >= max_scroll && iner.vel > 0.0);
+                let tiny_move = dt > 0.0 && (*offset - before).abs() < 0.02;
+                if hit_edge || tiny_move || iner.vel.abs() < 25.0 {
+                    st.inertia = None;
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+
+    // 5) 新的按下：先判断滚动条（含 18px 宽的触控热区），再判断列表拖动
+    if !pressed {
+        return;
+    }
+    let Some(p) = ptr_pos else { return };
+    if let Some((_bar, thumb, _max_s)) = scrollbar_metrics(track, *offset, view_h, total_h) {
+        let hit_zone = Rect::from_min_max(
+            Pos2::new(track.right() - 18.0, track.top() - 2.0),
+            Pos2::new(track.right() + 4.0, track.bottom() + 2.0),
+        );
+        if hit_zone.contains(p) {
+            let grab = if thumb.contains(p) {
+                p.y - thumb.top()
+            } else {
+                thumb.height() * 0.5
+            };
+            let th = ThumbDrag {
+                id,
+                grab,
+                top: track.top(),
+                height: track.height(),
+                thumb_h: thumb.height(),
+            };
+            if !thumb.contains(p) {
+                let max_top = (th.top + th.height - th.thumb_h).max(th.top);
+                let new_top = (p.y - th.grab).clamp(th.top, max_top);
+                let ratio = (new_top - th.top) / (th.height - th.thumb_h).max(1.0);
+                *offset = (ratio * max_scroll).clamp(0.0, max_scroll);
+            }
+            st.thumb = Some(th);
+            st.gesture = None;
+            st.inertia = None;
+            st.block_click = Some((id, now));
+            ui.ctx().request_repaint_after(Duration::from_millis(15));
+            return;
+        }
+    }
+    if viewport.contains(p) {
+        st.gesture = Some(ScrollGesture {
+            id,
+            origin_y: p.y,
+            last_y: p.y,
+            last_t: now,
+            moved: false,
+            vel: 0.0,
+            suppress_click: had_inertia_here,
+        });
+        st.thumb = None;
+        st.inertia = None;
+        if had_inertia_here {
+            st.block_click = Some((id, now));
+        }
+    }
+}
+
+/// 绘制滚动条（放在列表内容之后调用）；拖动滑块时加粗高亮。
+pub fn scroll_draw(
+    p: &Painter,
+    st: &ListScroll,
+    id: u32,
+    track: Rect,
+    offset: f32,
+    view_h: f32,
+    total_h: f32,
+) {
+    let Some((bar, thumb, _max_s)) = scrollbar_metrics(track, offset, view_h, total_h) else {
+        return;
+    };
+    let active = st.thumb.as_ref().map(|t| t.id == id).unwrap_or(false);
+    let w = if active { 7.0 } else { 5.0 };
+    let x = track.right() - w;
+    let bar = Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(x + w, bar.bottom()));
+    let thumb = Rect::from_min_max(
+        Pos2::new(x, thumb.top()),
+        Pos2::new(x + w, thumb.bottom()),
+    );
+    p.rect_filled(bar, Rounding::same(w / 2.0), alpha(BORDER, if active { 170 } else { 120 }));
+    p.rect_filled(
+        thumb,
+        Rounding::same(w / 2.0),
+        if active { FOCUS_BORDER } else { alpha(FOCUS_BORDER, 170) },
+    );
 }

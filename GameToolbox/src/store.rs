@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.11.1";
+pub const APP_VERSION: &str = "0.12.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -131,6 +131,8 @@ pub struct Settings {
     pub sleep_wait_secs: u32,
     /// 自动更新（启动后及每 24 小时检查一次，有新版本时后台下载并校验，就绪后提示重启安装）
     pub auto_update: bool,
+    /// 面板显示在哪块屏幕：显示器设备名（如 \.\DISPLAY1）；空 = 主屏
+    pub panel_display: String,
 }
 
 impl Default for Settings {
@@ -152,6 +154,7 @@ impl Default for Settings {
             freeze_hold_secs: 3,
             sleep_wait_secs: 3,
             auto_update: true,
+            panel_display: String::new(),
         }
     }
 }

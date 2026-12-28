@@ -618,31 +618,46 @@ impl App {
         let total_h = (entries.len() as f32 * stride - gap).max(0.0);
         let max_scroll = (total_h - view_h).max(0.0);
 
-        // 焦点行滚入可见区域
-        if let Some(cur) = self.nav.current() {
-            if ids::is_row(cur) {
-                let pid = ids::row_pid(cur);
-                if let Some(idx) = entries.iter().position(|e| e.pid == pid) {
-                    let top = idx as f32 * stride;
-                    if top < self.scroll_fridge {
-                        self.scroll_fridge = top;
-                    }
-                    if top + row_h > self.scroll_fridge + view_h {
-                        self.scroll_fridge = top + row_h - view_h;
+        let track = Rect::from_min_max(
+            Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0),
+            Pos2::new(list_rect.right(), list_rect.bottom() - 8.0),
+        );
+        // 焦点行仅在焦点变化时滚入可见区域（手动拖动后不抢回）
+        if self.list_scroll.focus_changed(SCROLL_FRIDGE, self.nav.current()) {
+            if let Some(cur) = self.nav.current() {
+                if ids::is_row(cur) {
+                    let pid = ids::row_pid(cur);
+                    if let Some(idx) = entries.iter().position(|e| e.pid == pid) {
+                        let top = idx as f32 * stride;
+                        if top < self.scroll_fridge {
+                            self.scroll_fridge = top;
+                        }
+                        if top + row_h > self.scroll_fridge + view_h {
+                            self.scroll_fridge = top + row_h - view_h;
+                        }
                     }
                 }
             }
         }
-        let pointer_pos = ui.ctx().pointer_hover_pos();
-        if let Some(pos) = pointer_pos {
-            if list_rect.contains(pos) {
-                let delta = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-                if delta.abs() > 0.01 {
-                    self.scroll_fridge -= delta;
-                }
-            }
-        }
+        let scroll_enabled =
+            self.fridge_close_confirm.is_none() && !self.sleep_active && self.recording.is_none();
+        scroll_begin(
+            ui,
+            &mut self.list_scroll,
+            SCROLL_FRIDGE,
+            view,
+            track,
+            &mut self.scroll_fridge,
+            view_h,
+            total_h,
+            scroll_enabled,
+        );
         self.scroll_fridge = self.scroll_fridge.clamp(0.0, max_scroll);
+        let blocked = self.list_scroll.click_blocked(SCROLL_FRIDGE);
+        let pointer_pos = ui.ctx().pointer_hover_pos();
+        // 交互裁切到列表视口，避免半截滚出视口的行抢到上方控件的点击
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(prev_clip.intersect(view));
 
         if entries.is_empty() {
             p.text(
@@ -669,7 +684,10 @@ impl App {
                 let hovered = pointer_pos
                     .map(|pos| rr.contains(pos) && view.contains(pos))
                     .unwrap_or(false);
-                if resp.clicked() && pointer_pos.map(|pos| view.contains(pos)).unwrap_or(false) {
+                if resp.clicked()
+                    && !blocked
+                    && pointer_pos.map(|pos| view.contains(pos)).unwrap_or(false)
+                {
                     self.nav.focus(rid);
                     self.pending_actions.push(rid);
                 }
@@ -724,14 +742,17 @@ impl App {
                 );
                 focus_ring(ui, &clipped, rid, rr, 10.0, focused);
             }
-            scrollbar(
-                &p,
-                Rect::from_min_max(Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0), Pos2::new(list_rect.right(), list_rect.bottom() - 8.0)),
-                self.scroll_fridge,
-                view_h,
-                total_h,
-            );
         }
+        ui.set_clip_rect(prev_clip);
+        scroll_draw(
+            &p,
+            &self.list_scroll,
+            SCROLL_FRIDGE,
+            track,
+            self.scroll_fridge,
+            view_h,
+            total_h,
+        );
 
         if self.fridge_close_confirm.is_some() {
             self.freeze_rect = None;
@@ -1002,7 +1023,10 @@ impl App {
         } else if notice_mode {
             notice.clone()
         } else if let Some(t) = &target {
-            format!("当前目标「{}」", t.display_title())
+            match self.limiter.profile_fps_for(&t.exe_path) {
+                Some(last) => format!("当前目标「{}」 · 上次 {} FPS", t.display_title(), last),
+                None => format!("当前目标「{}」", t.display_title()),
+            }
         } else {
             String::new()
         };
@@ -1023,12 +1047,67 @@ impl App {
     // ============================================================ 设置
 
     pub fn page_settings(&mut self, ui: &mut Ui, area: Rect) {
-        let p = ui.painter().clone();
-        // 不画顶部标题行：直接就是主体内容
-        let body = area;
-        let cw = body.width();
+        let outer = area;
         let ctx = ui.ctx().clone();
         let rec_ok = self.recording.is_none();
+        let cw = outer.width();
+        // 设置页整页可滚动（底部「打开数据目录 / 退出工具箱」固定）；适配 720p 等较矮屏幕
+        let viewport = Rect::from_min_max(
+            outer.min,
+            Pos2::new(outer.right(), outer.bottom() - 50.0),
+        );
+        let view_h = viewport.height();
+        let total_h = 528.0f32;
+        let track = Rect::from_min_max(
+            Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
+            Pos2::new(outer.right(), viewport.bottom() - 2.0),
+        );
+        let scroll_enabled = self.vk_modal.is_none() && self.recording.is_none();
+        if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
+            if let Some(cur) = self.nav.current() {
+                let focus_y = match cur {
+                    ids::SET_HOTKEY_PANEL_KEY | ids::SET_HOTKEY_PANEL_VK => Some(6.0f32),
+                    ids::SET_HOTKEY_PANEL_PAD => Some(58.0f32),
+                    ids::SET_ANIMATIONS => Some(130.0f32),
+                    ids::LIMIT_REMEMBER => Some(178.0f32),
+                    ids::SET_AUTOSTART => Some(226.0f32),
+                    ids::SET_DISPLAY => Some(274.0f32),
+                    ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => Some(334.0f32),
+                    ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some(379.0f32),
+                    ids::SET_AUTO_UPDATE => Some(436.0f32),
+                    ids::SET_UPDATE_ACTION => Some(481.0f32),
+                    _ => None,
+                };
+                if let Some(top) = focus_y {
+                    let max_scroll = (total_h - view_h).max(0.0);
+                    if top < self.scroll_settings {
+                        self.scroll_settings = top;
+                    } else if top + 46.0 > self.scroll_settings + view_h {
+                        self.scroll_settings = (top + 46.0 - view_h).clamp(0.0, max_scroll);
+                    }
+                    self.scroll_settings = self.scroll_settings.clamp(0.0, max_scroll);
+                }
+            }
+        }
+        scroll_begin(
+            ui,
+            &mut self.list_scroll,
+            SCROLL_SETTINGS,
+            viewport,
+            track,
+            &mut self.scroll_settings,
+            view_h,
+            total_h,
+            scroll_enabled,
+        );
+        let blocked = self.list_scroll.click_blocked(SCROLL_SETTINGS);
+        let orig_clip = ui.clip_rect();
+        let p_full = ui.painter().clone();
+        let clip = orig_clip.intersect(viewport);
+        ui.set_clip_rect(clip);
+        let p = ui.painter().with_clip_rect(clip);
+        // 不画顶部标题行：直接就是主体内容
+        let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键（手柄只保留一套） ----------
         let open_card = Rect::from_min_size(body.min, egui::vec2(cw, 120.0));
@@ -1073,27 +1152,27 @@ impl App {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_PAD);
         }
 
-        // ---------- 外观与行为：动画 / 自动恢复锁帧 / 开机自启 ----------
+        // ---------- 外观与行为：动画 / 自动恢复锁帧 / 开机自启 / 显示屏幕 ----------
         let beh_card = Rect::from_min_size(
-            Pos2::new(body.left(), open_card.bottom() + 8.0),
-            egui::vec2(cw, 164.0),
+            Pos2::new(body.left(), open_card.bottom() + 6.0),
+            egui::vec2(cw, 198.0),
         );
         panel_card(&p, beh_card, CARD2, BORDER);
         let row = |i: usize| {
             Rect::from_min_size(
-                Pos2::new(beh_card.left() + 8.0, beh_card.top() + 6.0 + i as f32 * 52.0),
-                egui::vec2(cw - 16.0, 48.0),
+                Pos2::new(beh_card.left() + 8.0, beh_card.top() + 4.0 + i as f32 * 48.0),
+                egui::vec2(cw - 16.0, 44.0),
             )
         };
 
         // 1) 动画效果
         let g3 = row(0);
         p.rect(g3, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let gi3 = Rect::from_min_size(Pos2::new(g3.left() + 10.0, g3.top() + 9.0), egui::vec2(30.0, 30.0));
+        let gi3 = Rect::from_min_size(Pos2::new(g3.left() + 10.0, g3.top() + 7.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi3, Rounding::same(8.0), BLUE_BG);
         draw_icon(&p, "bolt", gi3.center(), 7.3, BLUE, 1.8);
         p.text(Pos2::new(g3.left() + 48.0, g3.center().y), Align2::LEFT_CENTER, "动画效果", bold(12.5), TEXT);
-        let sw3 = Rect::from_min_size(Pos2::new(g3.right() - 8.0 - 54.0, g3.top() + 6.0), egui::vec2(54.0, 36.0));
+        let sw3 = Rect::from_min_size(Pos2::new(g3.right() - 8.0 - 54.0, g3.top() + 4.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::SET_ANIMATIONS, sw3, self.settings.animations, true) {
             self.pending_actions.push(ids::SET_ANIMATIONS);
         }
@@ -1101,11 +1180,11 @@ impl App {
         // 2) 自动恢复锁帧
         let g4 = row(1);
         p.rect(g4, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let gi4 = Rect::from_min_size(Pos2::new(g4.left() + 10.0, g4.top() + 9.0), egui::vec2(30.0, 30.0));
+        let gi4 = Rect::from_min_size(Pos2::new(g4.left() + 10.0, g4.top() + 7.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi4, Rounding::same(8.0), AMBER_BG);
         draw_icon(&p, "clock", gi4.center(), 7.3, AMBER, 1.8);
         p.text(Pos2::new(g4.left() + 48.0, g4.center().y), Align2::LEFT_CENTER, "自动恢复锁帧", bold(12.5), TEXT);
-        let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 6.0), egui::vec2(54.0, 36.0));
+        let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 4.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw4, self.settings.limit_remember, true) {
             self.pending_actions.push(ids::LIMIT_REMEMBER);
         }
@@ -1113,25 +1192,82 @@ impl App {
         // 3) 开机自启（当前用户 Run 注册表项，无需管理员）
         let g5 = row(2);
         p.rect(g5, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let gi5 = Rect::from_min_size(Pos2::new(g5.left() + 10.0, g5.top() + 9.0), egui::vec2(30.0, 30.0));
+        let gi5 = Rect::from_min_size(Pos2::new(g5.left() + 10.0, g5.top() + 7.0), egui::vec2(30.0, 30.0));
         p.rect_filled(gi5, Rounding::same(8.0), GREEN_BG);
         draw_icon(&p, "power", gi5.center(), 7.3, GREEN, 1.8);
         p.text(Pos2::new(g5.left() + 48.0, g5.center().y), Align2::LEFT_CENTER, "开机自启", bold(12.5), TEXT);
-        let sw5 = Rect::from_min_size(Pos2::new(g5.right() - 8.0 - 54.0, g5.top() + 6.0), egui::vec2(54.0, 36.0));
+        let sw5 = Rect::from_min_size(Pos2::new(g5.right() - 8.0 - 54.0, g5.top() + 4.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::SET_AUTOSTART, sw5, self.settings.autostart, true) {
             self.pending_actions.push(ids::SET_AUTOSTART);
         }
 
+        // 4) 显示屏幕：点击循环切换面板所在显示器
+        let g6 = row(3);
+        let row6_resp = ui.interact(g6, Id::new(ids::SET_DISPLAY), Sense::click());
+        let focused6 = self.nav.register(ids::SET_DISPLAY, g6);
+        let hovered6 = row6_resp.hovered() && !blocked;
+        let ptr_in6 = ui
+            .ctx()
+            .pointer_interact_pos()
+            .map(|pos| viewport.contains(pos))
+            .unwrap_or(false);
+        if row6_resp.clicked() && !blocked && ptr_in6 {
+            self.nav.focus(ids::SET_DISPLAY);
+            self.pending_actions.push(ids::SET_DISPLAY);
+        }
+        p.rect(
+            g6,
+            Rounding::same(9.0),
+            if hovered6 { CARD_HOVER } else { Color32::TRANSPARENT },
+            Stroke::new(1.0_f32, if focused6 { FOCUS_BORDER } else { BORDER }),
+        );
+        let gi6 = Rect::from_min_size(Pos2::new(g6.left() + 10.0, g6.top() + 7.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi6, Rounding::same(8.0), PURPLE_BG);
+        draw_icon(&p, "window", gi6.center(), 7.3, PURPLE, 1.8);
+        p.text(Pos2::new(g6.left() + 48.0, g6.center().y), Align2::LEFT_CENTER, "显示屏幕", bold(12.5), TEXT);
+        let displays = native::list_displays();
+        let stored_disp = self.settings.panel_display.trim().to_string();
+        let cur_label = displays
+            .iter()
+            .find(|d| {
+                if stored_disp.is_empty() {
+                    d.primary
+                } else {
+                    d.device.eq_ignore_ascii_case(&stored_disp)
+                }
+            })
+            .map(|d| d.label.clone())
+            .unwrap_or_else(|| "主屏".to_string());
+        let arrow_x = g6.right() - 20.0;
+        draw_icon(
+            &p,
+            "chevron_right",
+            Pos2::new(arrow_x, g6.center().y),
+            5.2,
+            if hovered6 { TEXT } else { TEXT3 },
+            1.7,
+        );
+        text_elided(
+            &p,
+            Pos2::new(g6.left() + 48.0, g6.center().y),
+            Align2::RIGHT_CENTER,
+            &cur_label,
+            prop(11.2),
+            if hovered6 { TEXT } else { TEXT2 },
+            (arrow_x - 10.0 - (g6.left() + 48.0)).max(80.0),
+        );
+        focus_ring(ui, &p, ids::SET_DISPLAY, g6, 9.0, focused6);
+
         // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------
         let pause_card = Rect::from_min_size(
             Pos2::new(body.left(), beh_card.bottom() + 6.0),
-            egui::vec2(cw, 108.0),
+            egui::vec2(cw, 96.0),
         );
         panel_card(&p, pause_card, CARD2, BORDER);
         let prow = |i: usize| {
             Rect::from_min_size(
-                Pos2::new(pause_card.left() + 8.0, pause_card.top() + 4.0 + i as f32 * 48.0),
-                egui::vec2(cw - 16.0, 44.0),
+                Pos2::new(pause_card.left() + 8.0, pause_card.top() + 4.0 + i as f32 * 45.0),
+                egui::vec2(cw - 16.0, 42.0),
             )
         };
         let hold_secs = self.settings.hold_secs();
@@ -1143,7 +1279,7 @@ impl App {
         for (i, (icon, color, bg, label, val, minus_id, plus_id, min_v, max_v)) in pause_rows.iter().enumerate() {
             let g = prow(i);
             p.rect(g, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-            let gi = Rect::from_min_size(Pos2::new(g.left() + 10.0, g.top() + 7.0), egui::vec2(30.0, 30.0));
+            let gi = Rect::from_min_size(Pos2::new(g.left() + 10.0, g.top() + 6.0), egui::vec2(30.0, 30.0));
             p.rect_filled(gi, Rounding::same(8.0), *bg);
             draw_icon(&p, icon, gi.center(), 7.3, *color, 1.8);
             p.text(Pos2::new(g.left() + 48.0, g.center().y), Align2::LEFT_CENTER, *label, bold(12.5), TEXT);
@@ -1166,23 +1302,23 @@ impl App {
         // ---------- 自动更新 / 软件更新 ----------
         let update_card = Rect::from_min_size(
             Pos2::new(body.left(), pause_card.bottom() + 6.0),
-            egui::vec2(cw, 108.0),
+            egui::vec2(cw, 96.0),
         );
         panel_card(&p, update_card, CARD2, BORDER);
         let urow = |i: usize| {
             Rect::from_min_size(
-                Pos2::new(update_card.left() + 8.0, update_card.top() + 4.0 + i as f32 * 48.0),
-                egui::vec2(cw - 16.0, 44.0),
+                Pos2::new(update_card.left() + 8.0, update_card.top() + 4.0 + i as f32 * 45.0),
+                egui::vec2(cw - 16.0, 42.0),
             )
         };
         // 1) 自动更新开关
         let gu1 = urow(0);
         p.rect(gu1, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let giu1 = Rect::from_min_size(Pos2::new(gu1.left() + 10.0, gu1.top() + 7.0), egui::vec2(30.0, 30.0));
+        let giu1 = Rect::from_min_size(Pos2::new(gu1.left() + 10.0, gu1.top() + 6.0), egui::vec2(30.0, 30.0));
         p.rect_filled(giu1, Rounding::same(8.0), PURPLE_BG);
         draw_icon(&p, "refresh", giu1.center(), 7.3, PURPLE, 1.8);
         p.text(Pos2::new(gu1.left() + 48.0, gu1.center().y), Align2::LEFT_CENTER, "自动更新", bold(12.5), TEXT);
-        let swu = Rect::from_min_size(Pos2::new(gu1.right() - 8.0 - 54.0, gu1.top() + 4.0), egui::vec2(54.0, 36.0));
+        let swu = Rect::from_min_size(Pos2::new(gu1.right() - 8.0 - 54.0, gu1.top() + 3.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::SET_AUTO_UPDATE, swu, self.settings.auto_update, true) {
             self.pending_actions.push(ids::SET_AUTO_UPDATE);
         }
@@ -1190,7 +1326,7 @@ impl App {
         // 2) 软件更新：状态 + 操作按钮（检查更新 / 下载更新 / 重启更新）
         let gu2 = urow(1);
         p.rect(gu2, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let giu2 = Rect::from_min_size(Pos2::new(gu2.left() + 10.0, gu2.top() + 7.0), egui::vec2(30.0, 30.0));
+        let giu2 = Rect::from_min_size(Pos2::new(gu2.left() + 10.0, gu2.top() + 6.0), egui::vec2(30.0, 30.0));
         p.rect_filled(giu2, Rounding::same(8.0), BLUE_BG);
         draw_icon(&p, "download", giu2.center(), 7.3, BLUE, 1.8);
 
@@ -1202,10 +1338,10 @@ impl App {
             Pos2::new(gu2.right() - 8.0 - 104.0, gu2.top() + 6.0),
             egui::vec2(104.0, 32.0),
         );
-        p.text(Pos2::new(gu2.left() + 48.0, gu2.top() + 14.0), Align2::LEFT_CENTER, "软件更新", bold(12.2), TEXT);
+        p.text(Pos2::new(gu2.left() + 48.0, gu2.top() + 13.0), Align2::LEFT_CENTER, "软件更新", bold(12.2), TEXT);
         text_elided(
             &p,
-            Pos2::new(gu2.left() + 48.0, gu2.top() + 31.0),
+            Pos2::new(gu2.left() + 48.0, gu2.top() + 30.0),
             Align2::LEFT_CENTER,
             &up_status,
             prop(9.0),
@@ -1231,16 +1367,26 @@ impl App {
             self.pending_actions.push(ids::SET_UPDATE_ACTION);
         }
 
-        // ---------- 底部按钮 ----------
-        let btn_y = body.bottom() - 42.0;
+        // ---------- 恢复裁切，绘制滚动条与固定底部按钮 ----------
+        ui.set_clip_rect(orig_clip);
+        scroll_draw(
+            &p_full,
+            &self.list_scroll,
+            SCROLL_SETTINGS,
+            track,
+            self.scroll_settings,
+            view_h,
+            total_h,
+        );
+        let btn_y = outer.bottom() - 42.0;
 
         let bw = (cw - 8.0) / 2.0;
-        let open_b = Rect::from_min_size(Pos2::new(body.left(), btn_y), egui::vec2(bw, 42.0));
+        let open_b = Rect::from_min_size(Pos2::new(outer.left(), btn_y), egui::vec2(bw, 42.0));
         let exit_b = Rect::from_min_size(Pos2::new(open_b.right() + 8.0, btn_y), egui::vec2(bw, 42.0));
-        if button(ui, &p, &mut self.nav, ids::SET_OPEN_DATA, open_b, true, BtnKind::Ghost, Some("folder"), "打开数据目录") {
+        if button(ui, &p_full, &mut self.nav, ids::SET_OPEN_DATA, open_b, true, BtnKind::Ghost, Some("folder"), "打开数据目录") {
             self.pending_actions.push(ids::SET_OPEN_DATA);
         }
-        if button(ui, &p, &mut self.nav, ids::SET_EXIT, exit_b, true, BtnKind::Ghost, Some("exit"), "退出工具箱") {
+        if button(ui, &p_full, &mut self.nav, ids::SET_EXIT, exit_b, true, BtnKind::Ghost, Some("exit"), "退出工具箱") {
             self.pending_actions.push(ids::SET_EXIT);
         }
         if self.vk_modal.is_some() {

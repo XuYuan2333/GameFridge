@@ -108,6 +108,53 @@ impl Default for Trigger {
     }
 }
 
+/// 内置「工具箱动作」：在工具箱内点击磁贴时触发的动作，可与键盘 / 鼠标 / 延迟动作自由组合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOp {
+    /// 冻结当前目标
+    FreezeTarget,
+    /// 解冻当前目标
+    ThawTarget,
+    /// 开启 / 停止锁帧
+    ToggleLimit,
+    /// 设置锁帧帧率（不改变开关状态）
+    SetFps { fps: i32 },
+    /// 静音 / 恢复当前目标声音
+    ToggleMute,
+    /// 上一页
+    PagePrev,
+    /// 下一页
+    PageNext,
+    /// 恢复自动识别目标
+    AutoTarget,
+    /// 刷新目标 / 进程
+    RefreshTarget,
+}
+
+impl ToolOp {
+    pub fn label(&self) -> String {
+        match self {
+            ToolOp::FreezeTarget => "冻结当前目标".to_string(),
+            ToolOp::ThawTarget => "解冻当前目标".to_string(),
+            ToolOp::ToggleLimit => "开关锁帧".to_string(),
+            ToolOp::SetFps { fps } => format!("设置帧率 {} FPS", fps),
+            ToolOp::ToggleMute => "静音 / 恢复声音".to_string(),
+            ToolOp::PagePrev => "上一页".to_string(),
+            ToolOp::PageNext => "下一页".to_string(),
+            ToolOp::AutoTarget => "恢复自动目标".to_string(),
+            ToolOp::RefreshTarget => "刷新目标".to_string(),
+        }
+    }
+}
+
+/// 磁贴后台线程 → 界面线程的消息：工具箱动作必须回到 UI 线程改界面状态。
+#[derive(Clone, Copy, Debug)]
+pub enum MacroMsg {
+    Tool(ToolOp),
+    Done,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MacroAction {
@@ -119,6 +166,8 @@ pub enum MacroAction {
     Wheel { delta: i32 },
     /// 延迟毫秒
     Delay { ms: u32 },
+    /// 工具箱内置动作（冻结 / 锁帧 / 静音 / 切页等）
+    Toolbox { op: ToolOp },
 }
 
 impl Default for MacroAction {
@@ -136,8 +185,14 @@ pub struct Macro {
     /// 自定义名称；留空时列表默认显示绑定操作的组合键（文件磁贴显示文件名）
     pub name: String,
     pub actions: Vec<MacroAction>,
-    /// 文件磁贴：非空时点击即用系统默认程序打开（等价于双击），忽略 actions
+    /// 文件 / 文件夹磁贴：非空时点击即用系统默认程序打开（等价于双击），忽略 actions
     pub file_path: String,
+    /// 文件磁贴是否指向文件夹（兼容旧数据：默认 false）
+    #[serde(default)]
+    pub file_is_dir: bool,
+    /// 文件磁贴启动参数（可选；文件夹忽略）
+    #[serde(default)]
+    pub file_args: String,
 }
 
 pub fn is_file_macro(m: &Macro) -> bool {
@@ -180,6 +235,8 @@ impl MacroStore {
                     name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
                     file_path: String::new(),
+                    file_is_dir: false,
+                    file_args: String::new(),
                 },
                 Macro {
                     id: 2,
@@ -187,6 +244,8 @@ impl MacroStore {
                     name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_WIN, vk: 0x44 }],
                     file_path: String::new(),
+                    file_is_dir: false,
+                    file_args: String::new(),
                 },
                 Macro {
                     id: 3,
@@ -194,6 +253,8 @@ impl MacroStore {
                     name: String::new(),
                     actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x25 }],
                     file_path: String::new(),
+                    file_is_dir: false,
+                    file_args: String::new(),
                 },
             ],
         }
@@ -219,12 +280,13 @@ impl MacroStore {
             name: String::new(),
             actions: vec![MacroAction::Key { mods: MOD_ALT, vk: 0x09 }],
             file_path: String::new(),
+            file_is_dir: false,
+            file_args: String::new(),
         });
         id
     }
 
-    /// 新建文件磁贴：点击即可用默认程序打开该文件（相当于双击）。
-    pub fn add_file_macro(&mut self, path: String) -> u64 {
+    fn push_file_macro(&mut self, path: String, is_dir: bool) -> u64 {
         if self.next_id == 0 {
             self.next_id = self.macros.iter().map(|m| m.id).max().unwrap_or(0) + 1;
         }
@@ -236,8 +298,20 @@ impl MacroStore {
             name: String::new(),
             actions: Vec::new(),
             file_path: path,
+            file_is_dir: is_dir,
+            file_args: String::new(),
         });
         id
+    }
+
+    /// 新建文件磁贴：点击即可用默认程序打开该文件（相当于双击）。
+    pub fn add_file_macro(&mut self, path: String) -> u64 {
+        self.push_file_macro(path, false)
+    }
+
+    /// 新建文件夹磁贴：点击即打开该文件夹（相当于双击）。
+    pub fn add_folder_macro(&mut self, path: String) -> u64 {
+        self.push_file_macro(path, true)
     }
 
     pub fn remove_macro(&mut self, id: u64) -> bool {
@@ -379,6 +453,7 @@ pub fn action_text(a: &MacroAction) -> String {
             }
         }
         MacroAction::Delay { ms } => format!("延迟 {} ms", ms),
+        MacroAction::Toolbox { op } => op.label(),
     }
 }
 
@@ -388,6 +463,7 @@ pub fn action_kind_label(a: &MacroAction) -> &'static str {
         MacroAction::Mouse { .. } => "鼠标",
         MacroAction::Wheel { .. } => "滚轮",
         MacroAction::Delay { .. } => "延迟",
+        MacroAction::Toolbox { .. } => "工具箱",
     }
 }
 
@@ -429,23 +505,36 @@ pub fn open_file(path: &str) -> bool {
     crate::native::shell_open_file(path)
 }
 
-fn execute_macro(m: &Macro) {
-    if !m.file_path.is_empty() {
-        let _ = open_file(&m.file_path);
-    } else {
-        execute(&m.actions);
+/// 打开文件 / 文件夹磁贴（文件附带启动参数；文件夹忽略参数）。
+pub fn open_file_macro(m: &Macro) -> bool {
+    if m.file_path.trim().is_empty() {
+        return false;
     }
+    let args = if m.file_is_dir { "" } else { m.file_args.trim() };
+    crate::native::shell_open_file_args(&m.file_path, args)
 }
 
-pub fn run_by_id(macros: &[Macro], id: u64) {
-    if let Some(m) = macros.iter().find(|m| m.id == id) {
-        let m = m.clone();
-        // 单独线程执行（128 KB 栈足够），点击后立刻返回，不阻塞界面
-        let _ = thread::Builder::new()
-            .name("macro-run".into())
-            .stack_size(128 * 1024)
-            .spawn(move || execute_macro(&m));
-    }
+/// 后台线程顺序执行磁贴动作：键盘 / 鼠标 / 延迟和以前一样在子线程执行，
+/// 工具箱动作通过 channel 发回界面线程执行（保持先后顺序且不卡界面）。
+pub fn spawn_actions(actions: &[MacroAction], tx: std::sync::mpsc::Sender<MacroMsg>) -> bool {
+    let actions = actions.to_vec();
+    thread::Builder::new()
+        .name("macro-run".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            for a in &actions {
+                match a {
+                    MacroAction::Toolbox { op } => {
+                        if tx.send(MacroMsg::Tool(*op)).is_err() {
+                            return;
+                        }
+                    }
+                    other => execute(std::slice::from_ref(other)),
+                }
+            }
+            let _ = tx.send(MacroMsg::Done);
+        })
+        .is_ok()
 }
 
 // ============================================================ Win32 输入注入与按键状态
@@ -650,6 +739,8 @@ pub fn execute(actions: &[MacroAction]) {
             MacroAction::Delay { ms } => {
                 thread::sleep(Duration::from_millis((*ms).min(3000) as u64));
             }
+            // 工具箱动作由界面线程执行（spawn_actions 负责发送），这里不重复处理
+            MacroAction::Toolbox { .. } => {}
         }
     }
 }

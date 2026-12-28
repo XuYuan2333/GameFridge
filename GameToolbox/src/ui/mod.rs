@@ -57,6 +57,7 @@ pub mod ids {
     pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
     pub const SET_EXIT: u64 = 44;
     pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
+    pub const SET_DISPLAY: u64 = 46;
     pub const SET_ANIMATIONS: u64 = 47;
 
     // ---- 宏磁贴页 ----
@@ -76,6 +77,11 @@ pub mod ids {
     pub const MACRO_FILE_REPLACE: u64 = 63;
     pub const MACRO_EDIT_MODE: u64 = 64;
     pub const MACRO_MODAL_VK: u64 = 67;
+    pub const MACRO_ADD_FOLDER: u64 = 68;
+    pub const MACRO_ADD_ACTION_TOOL: u64 = 70;
+    pub const MACRO_FPS_MINUS: u64 = 71;
+    pub const MACRO_FPS_PLUS: u64 = 72;
+    pub const MACRO_FPS_OK: u64 = 73;
     pub const VK_CANCEL: u64 = 69;
     pub const SET_HOTKEY_PANEL_VK: u64 = 74;
     pub const MACRO_NAME_EDIT: u64 = 75;
@@ -88,6 +94,9 @@ pub mod ids {
     pub const SET_AUTOSTART: u64 = 82;
     pub const SET_AUTO_UPDATE: u64 = 83;
     pub const SET_UPDATE_ACTION: u64 = 84;
+    pub const MACRO_ARGS_EDIT: u64 = 85;
+    pub const MACRO_ARGS_OK: u64 = 86;
+    pub const MACRO_ARGS_CANCEL: u64 = 87;
 
     // ---- 进程页 ----
     pub const PROC_SEARCH: u64 = 90;
@@ -101,6 +110,7 @@ pub mod ids {
     pub const PROC_SEARCH_CANCEL: u64 = 98;
     pub const PROC_SEARCH_BACKSPACE: u64 = 99;
     pub const PROC_SEARCH_CLEARBUF: u64 = 100;
+    pub const PROC_SORT: u64 = 101;
 
     pub const PROC_ROW_BASE: u64 = 0x4000_0000;
     pub const PROC_CORE_BASE: u64 = 0x5200_0000;
@@ -121,6 +131,8 @@ pub mod ids {
     pub const MACRO_PAD_CHIP_BASE: u64 = 0x3800_0000;
     pub const MACRO_PRESET_BASE: u64 = 0x3900_0000;
     pub const MACRO_MOUSE_OPT_BASE: u64 = 0x3A00_0000;
+    pub const MACRO_TOOL_OPT_BASE: u64 = 0x3B00_0000;
+    pub const MACRO_FPS_PRESET_BASE: u64 = 0x3C00_0000;
 
     pub fn macro_tile(id: u64) -> u64 {
         MACRO_TILE_BASE + id
@@ -154,6 +166,12 @@ pub mod ids {
     }
     pub fn macro_mouse_opt(idx: usize) -> u64 {
         MACRO_MOUSE_OPT_BASE + idx as u64
+    }
+    pub fn macro_tool_opt(idx: usize) -> u64 {
+        MACRO_TOOL_OPT_BASE + idx as u64
+    }
+    pub fn macro_fps_preset(idx: usize) -> u64 {
+        MACRO_FPS_PRESET_BASE + idx as u64
     }
     pub fn proc_row(pid: u32) -> u64 {
         PROC_ROW_BASE + pid as u64
@@ -310,11 +328,15 @@ pub struct App {
     pub cpu_tune: CpuTune,
     pub nav: Nav,
     pub page: Page,
+    /// 列表触摸 / 鼠标拖动惯性 + 滚动条拖动状态（各列表共用）
+    pub list_scroll: widgets::ListScroll,
+    pub scroll_settings: f32,
 
     // 进程页（全量进程 + 搜索 + 按 exe 记忆的 CPU 核心规则）
     pub process_filter: process_page::ProcessFilter,
     pub process_query: String,
     pub process_scroll: f32,
+    pub process_sort: process_page::ProcessSort,
     pub process_detail: Option<process_page::ProcessDetail>,
     pub process_search_modal: bool,
     pub process_search_buf: String,
@@ -372,6 +394,12 @@ pub struct App {
     pub macro_modal: Option<usize>,
     /// 延迟动作弹窗：(下标, 草稿毫秒)
     pub macro_delay_modal: Option<(usize, u32)>,
+    /// 工具箱动作 · 帧率设置弹窗：(动作下标, 草稿帧率)
+    pub macro_fps_modal: Option<(usize, i32)>,
+    /// 文件磁贴启动参数弹窗：磁贴 id / 草稿文本 / 焦点待置
+    pub args_modal: Option<u64>,
+    pub args_buf: String,
+    pub args_focus_pending: bool,
     /// 虚拟键盘弹窗的目标（键盘动作）；None = 未打开
     pub vk_modal: Option<RecordTarget>,
     /// 虚拟键盘已选中的修饰键位掩码（MOD_*）
@@ -390,6 +418,10 @@ pub struct App {
     pad_rx: mpsc::Receiver<PadAction>,
 
     pub pending_actions: Vec<u64>,
+    /// 磁贴后台线程：工具箱动作消息回传给界面线程执行
+    macro_tool_tx: mpsc::Sender<macros::MacroMsg>,
+    macro_tool_rx: mpsc::Receiver<macros::MacroMsg>,
+    pub macro_running: usize,
     last_scan: Instant,
     /// 首页内存监控环：系统物理内存已用 / 总量（约 1 秒刷新一次）
     pub mem_used: u64,
@@ -463,6 +495,7 @@ impl App {
         input::spawn_pad_thread(ctx.clone(), pad_tx, hk_tx, hotkey_cfg.clone());
 
         let (sleep_tx, sleep_rx) = mpsc::channel::<SleepOutcome>();
+        let (macro_tool_tx, macro_tool_rx) = mpsc::channel::<macros::MacroMsg>();
 
         Self {
             settings,
@@ -472,9 +505,12 @@ impl App {
             cpu_tune,
             nav: Nav::new(),
             page: Page::Home,
+            list_scroll: widgets::ListScroll::new(),
+            scroll_settings: 0.0,
             process_filter: process_page::ProcessFilter::All,
             process_query: String::new(),
             process_scroll: 0.0,
+            process_sort: process_page::ProcessSort::Memory,
             process_detail: None,
             process_search_modal: false,
             process_search_buf: String::new(),
@@ -512,6 +548,10 @@ impl App {
             scroll_macro: 0.0,
             macro_modal: None,
             macro_delay_modal: None,
+            macro_fps_modal: None,
+            args_modal: None,
+            args_buf: String::new(),
+            args_focus_pending: false,
             vk_modal: None,
             vk_mods: 0,
             name_modal: None,
@@ -524,6 +564,9 @@ impl App {
             tray_rx,
             pad_rx,
             pending_actions: Vec::new(),
+            macro_tool_tx,
+            macro_tool_rx,
+            macro_running: 0,
             last_scan: Instant::now(),
             mem_used,
             mem_total,
@@ -543,9 +586,9 @@ impl App {
 
     // ------------------------------------------------------------ 面板显示 / 隐藏
 
-    fn panel_geometry() -> (i32, i32, i32, i32) {
-        // 用完整屏幕区域（包含底部任务栏）：面板 100% 高 + 置顶，覆盖任务栏
-        let wa = native::full_screen_rect();
+    fn panel_geometry(&self) -> (i32, i32, i32, i32) {
+        // 用所选显示器的完整屏幕区域（包含底部任务栏）：面板 100% 高 + 置顶，覆盖任务栏
+        let wa = native::full_screen_rect_for(&self.settings.panel_display);
         let wa_w = (wa.right - wa.left).max(1);
         let wa_h = (wa.bottom - wa.top).max(1);
         // 右侧约 32% 宽（大字体版），小屏保底 460px，最大 760px
@@ -569,7 +612,9 @@ impl App {
             Page::Process => ids::PROC_SEARCH,
             Page::Macros => {
                 if self.macro_editing.is_some() {
-                    if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
+                    if self.macro_fps_modal.is_some() {
+                        ids::MACRO_FPS_OK
+                    } else if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
                         ids::MACRO_MODAL_CANCEL
                     } else {
                         ids::MACRO_EDIT_BACK
@@ -664,7 +709,7 @@ impl App {
         // 面板可见期间：游戏拿到的 XInput 输入被清零（只让手柄操作工具箱）
         crate::padblock::set_active(true);
         self.request_padblock(ctx);
-        let (x, y, w, h) = Self::panel_geometry();
+        let (x, y, w, h) = self.panel_geometry();
         let anim = theme::animations_enabled();
         let from = if self.visible && self.closing { self.slide_t } else { 0.0 };
 
@@ -711,11 +756,16 @@ impl App {
         // 收起时清掉弹窗 / 编辑器临时状态，下次打开回到干净的当前页
         self.macro_modal = None;
         self.macro_delay_modal = None;
+        self.macro_fps_modal = None;
         self.vk_modal = None;
         self.vk_mods = 0;
         self.name_modal = None;
         self.name_buf.clear();
         self.name_focus_pending = false;
+        self.args_modal = None;
+        self.args_buf.clear();
+        self.args_focus_pending = false;
+        self.list_scroll.cancel_all();
         self.macro_editing = None;
         self.macro_edit_mode = false;
         self.last_macro_editing = false;
@@ -750,7 +800,7 @@ impl App {
         // 面板收起：立即放行游戏的手柄输入
         crate::padblock::set_active(false);
         if self.hwnd != 0 {
-            let (_, _, w, h) = Self::panel_geometry();
+            let (_, _, w, h) = self.panel_geometry();
             unsafe {
                 native::hide_panel_window(self.hwnd as native::HWND, w, h);
             }
@@ -799,7 +849,7 @@ impl App {
         self.splash_mode = false;
         self.splash_window_ready = false;
         if self.hwnd != 0 {
-            let (_, _, w, h) = Self::panel_geometry();
+            let (_, _, w, h) = self.panel_geometry();
             unsafe {
                 native::set_noactivate(self.hwnd as native::HWND, false);
                 native::hide_panel_window(self.hwnd as native::HWND, w, h);
@@ -872,12 +922,26 @@ impl App {
         res
     }
 
+    /// 弹出系统「选择文件夹」对话框（守护逻辑同 pick_file_guarded）。
+    pub fn pick_folder_guarded(&mut self) -> Option<String> {
+        let res = if self.hwnd != 0 {
+            native::pick_folder_dialog(self.hwnd as native::HWND)
+        } else {
+            None
+        };
+        self.focus_guard_until = Instant::now() + Duration::from_millis(420);
+        if self.hwnd != 0 {
+            native::force_foreground(self.hwnd as native::HWND);
+        }
+        res
+    }
+
     /// 每帧推进面板滑入 / 滑出动画；同时低频重新置顶，确保覆盖任务栏。
     fn tick_panel_anim(&mut self, ctx: &Context) {
         if self.hwnd == 0 || !self.visible {
             return;
         }
-        let (x, y, w, _h) = Self::panel_geometry();
+        let (x, y, w, _h) = self.panel_geometry();
         if self.closing || self.slide_t < 1.0 {
             let anim = theme::animations_enabled();
             let to = if self.closing { 0.0 } else { 1.0 };
@@ -947,8 +1011,11 @@ impl App {
                 self.process_focus_pending = false;
             } else {
                 self.process_scroll = 0.0;
+                self.list_scroll.cancel_for(widgets::SCROLL_PROCESS);
                 self.cpu_tune.request_scan();
             }
+            self.scroll_settings = 0.0;
+            self.list_scroll.cancel_all();
             self.page = page;
             self.page_slide = if theme::animations_enabled() {
                 Some((Instant::now(), dir))
@@ -957,6 +1024,13 @@ impl App {
             };
             self.scroll_fridge = 0.0;
             self.scroll_macro = 0.0;
+            self.macro_modal = None;
+            self.macro_delay_modal = None;
+            self.macro_fps_modal = None;
+            self.vk_modal = None;
+            self.args_modal = None;
+            self.args_buf.clear();
+            self.args_focus_pending = false;
             if self.recording.is_some() {
                 self.recording = None;
                 self.pad_capture_seen = 0;
@@ -1388,7 +1462,90 @@ impl App {
         }
     }
 
+    /// 接收磁贴后台线程发回的工具箱动作并在界面线程顺序执行（保持与键盘/延迟动作的先后顺序）。
+    fn poll_macro_runtime(&mut self, ctx: &Context) {
+        let mut msgs: Vec<macros::MacroMsg> = Vec::new();
+        while let Ok(m) = self.macro_tool_rx.try_recv() {
+            msgs.push(m);
+        }
+        let mut any_tool = false;
+        for msg in msgs {
+            match msg {
+                macros::MacroMsg::Tool(op) => {
+                    self.apply_tool_op(op, ctx);
+                    any_tool = true;
+                }
+                macros::MacroMsg::Done => {
+                    self.macro_running = self.macro_running.saturating_sub(1);
+                }
+            }
+        }
+        if self.macro_running > 0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        } else if any_tool {
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_tool_op(&mut self, op: macros::ToolOp, ctx: &Context) {
+        match op {
+            macros::ToolOp::FreezeTarget => {
+                if self.monitor.frozen.is_some() {
+                    self.toast("当前目标已在冰箱中", false);
+                } else if self.monitor.target().is_none() {
+                    self.toast("没有可冻结的目标", true);
+                } else {
+                    self.start_freeze(false, ctx);
+                }
+            }
+            macros::ToolOp::ThawTarget => {
+                if let Some(rec) = self.monitor.frozen.clone() {
+                    if !self.fridge.busy {
+                        self.fridge.start_thaw(rec);
+                    }
+                } else {
+                    self.toast("当前没有冻结的目标", true);
+                }
+            }
+            macros::ToolOp::ToggleLimit => {
+                self.action_limit(ctx);
+            }
+            macros::ToolOp::SetFps { fps } => {
+                let fps = store::clamp_fps_to_refresh(fps, self.display_hz);
+                self.limiter.set_target_fps(fps, &mut self.settings);
+                if !self.limiter.active {
+                    let target = self.monitor.target().cloned();
+                    self.limiter.remember_target_fps(target.as_ref());
+                }
+                self.toast(format!("锁帧帧率已设为 {} FPS", fps), false);
+            }
+            macros::ToolOp::ToggleMute => {
+                self.action_mute(ctx);
+            }
+            macros::ToolOp::PagePrev => {
+                self.cycle_page(-1);
+            }
+            macros::ToolOp::PageNext => {
+                self.cycle_page(1);
+            }
+            macros::ToolOp::AutoTarget => {
+                self.monitor.clear_manual(&self.settings);
+                self.toast("已切换为自动识别目标", false);
+            }
+            macros::ToolOp::RefreshTarget => {
+                self.do_refresh();
+                if self.page == Page::Process {
+                    self.cpu_tune.request_scan();
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn poll_async(&mut self, ctx: &Context) {
+        // ---- 磁贴后台线程：工具箱动作 / 完成通知 ----
+        self.poll_macro_runtime(ctx);
+
         // ---- 休眠遮罩结果（取消 / 唤醒 / 失败） ----
         self.poll_sleep(ctx);
 
@@ -1559,6 +1716,15 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 启动参数弹窗：手柄 A 保存 / B 取消，其它输入屏蔽（文字由系统键盘 / 屏幕键盘输入）
+        if self.args_modal.is_some() {
+            match ia {
+                InputAction::Accept => self.confirm_args_modal(ctx),
+                InputAction::Back => self.cancel_args_modal(ctx),
+                _ => {}
+            }
+            return;
+        }
         // 磁贴命名弹窗：手柄 A 保存 / B 取消，其它输入屏蔽（文字由系统键盘 / 屏幕键盘输入）
         if self.name_modal.is_some() {
             match ia {
@@ -1705,6 +1871,11 @@ impl App {
             self.cancel_fridge_close(ctx);
             return;
         }
+        // 启动参数弹窗：B 取消并回到启动参数按钮
+        if self.args_modal.is_some() {
+            self.cancel_args_modal(ctx);
+            return;
+        }
         // 磁贴命名弹窗：B 取消并回到名称按钮
         if self.name_modal.is_some() {
             self.cancel_name_modal(ctx);
@@ -1732,8 +1903,11 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        // 磁贴动作 / 延迟弹窗：B 关闭弹窗，回到动作行
-        if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
+        // 磁贴动作 / 延迟 / 帧率弹窗：B 关闭弹窗，回到动作行
+        if self.macro_modal.is_some()
+            || self.macro_delay_modal.is_some()
+            || self.macro_fps_modal.is_some()
+        {
             self.handle_macro_action(ids::MACRO_MODAL_CANCEL, ctx);
             return;
         }
@@ -1758,6 +1932,13 @@ impl App {
 
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
+            return;
+        }
+        // ---- 启动参数弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
+        if self.args_modal.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.cancel_args_modal(ctx);
+            }
             return;
         }
         // ---- 磁贴命名弹窗：文字与 Enter 交给输入框处理（避免打断中文输入法上屏），这里只拦截 Esc 取消 ----
@@ -2106,10 +2287,46 @@ impl App {
             ids::LIMIT_MINUS => {
                 let fps = store::prev_fps_preset(self.limiter.target_fps, self.display_hz);
                 self.limiter.set_target_fps(fps, &mut self.settings);
+                if !self.limiter.active {
+                    let target = self.monitor.target().cloned();
+                    self.limiter.remember_target_fps(target.as_ref());
+                }
             }
             ids::LIMIT_PLUS => {
                 let fps = store::next_fps_preset(self.limiter.target_fps, self.display_hz);
                 self.limiter.set_target_fps(fps, &mut self.settings);
+                if !self.limiter.active {
+                    let target = self.monitor.target().cloned();
+                    self.limiter.remember_target_fps(target.as_ref());
+                }
+            }
+            ids::SET_DISPLAY => {
+                let displays = native::list_displays();
+                if displays.len() <= 1 {
+                    self.toast("仅检测到 1 台显示器", false);
+                } else {
+                    let stored = self.settings.panel_display.trim().to_string();
+                    let cur = displays
+                        .iter()
+                        .position(|d| !stored.is_empty() && d.device.eq_ignore_ascii_case(&stored))
+                        .or_else(|| displays.iter().position(|d| d.primary))
+                        .unwrap_or(0);
+                    let next = displays[(cur + 1) % displays.len()].clone();
+                    self.settings.panel_display = if next.primary {
+                        String::new()
+                    } else {
+                        next.device.clone()
+                    };
+                    self.settings.save();
+                    if self.visible && !self.closing && !self.splash_mode && self.hwnd != 0 {
+                        let (x, y, w, h) = self.panel_geometry();
+                        unsafe {
+                            native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, false);
+                        }
+                    }
+                    self.toast(format!("面板已切换到 {}", next.label), false);
+                    ctx.request_repaint();
+                }
             }
             ids::LIMIT_REMEMBER => {
                 let on = !self.settings.limit_remember;
@@ -2195,7 +2412,7 @@ impl App {
                     self.page_slide = None;
                     self.macro_view_anim = None;
                     if self.visible && !self.closing {
-                        let (x, y, _, _) = Self::panel_geometry();
+                        let (x, y, _, _) = self.panel_geometry();
                         unsafe {
                             native::move_panel_window(self.hwnd as native::HWND, x, y);
                         }
@@ -2307,6 +2524,9 @@ impl App {
         }
         if self.name_modal.is_some() {
             self.draw_name_modal(ui, ctx, content);
+        }
+        if self.args_modal.is_some() {
+            self.draw_args_modal(ui, ctx, content);
         }
     }
 
@@ -2673,7 +2893,7 @@ impl App {
                     ctx.request_repaint();
                     return;
                 }
-                let (_, _, w, h) = Self::panel_geometry();
+                let (_, _, w, h) = self.panel_geometry();
                 unsafe {
                     native::hide_panel_window(self.hwnd as native::HWND, w, h);
                 }
@@ -2717,10 +2937,21 @@ impl App {
             self.monitor.refresh(&self.settings, false);
         }
         {
+            // 直接借用 monitor 的窗口列表与冻结记录，避免每帧克隆造成内存抖动
+            let target_pid = self.monitor.target().map(|t| t.pid).unwrap_or(0);
+            let sync_changed = match self.monitor.target() {
+                Some(t) => self.limiter.sync_target_profile(Some(t), &mut self.settings),
+                None => self.limiter.sync_target_profile(None, &mut self.settings),
+            };
+            if sync_changed {
+                ctx.request_repaint();
+            }
             let Monitor {
                 entries, frozen, ..
             } = &self.monitor;
-            let changed = self.limiter.tick(entries, frozen.as_ref(), &mut self.settings);
+            let changed = self
+                .limiter
+                .tick(entries, frozen.as_ref(), target_pid, &mut self.settings);
             if changed {
                 self.drain_limiter_toasts();
             }
@@ -2749,8 +2980,18 @@ impl App {
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
-            let fast = self.limiter.active || self.limiter.busy || self.fridge.busy || self.sleep_after_freeze;
-            let hidden_delay = if self.sleep_after_freeze { 30 } else if fast { 250 } else { 900 };
+            let fast = self.limiter.active
+                || self.limiter.busy
+                || self.fridge.busy
+                || self.sleep_after_freeze
+                || self.macro_running > 0;
+            let hidden_delay = if self.sleep_after_freeze || self.macro_running > 0 {
+                25
+            } else if fast {
+                250
+            } else {
+                900
+            };
             ctx.request_repaint_after(Duration::from_millis(hidden_delay));
             return;
         }
@@ -2765,6 +3006,8 @@ impl App {
         // 记录弹窗出现时刻，用于弹窗入场动画
         let mk = if self.name_modal.is_some() {
             5
+        } else if self.args_modal.is_some() {
+            9
         } else if self.process_search_modal {
             7
         } else if self.process_detail.is_some() {
@@ -2775,6 +3018,8 @@ impl App {
             1
         } else if self.macro_delay_modal.is_some() {
             2
+        } else if self.macro_fps_modal.is_some() {
+            8
         } else if self.fridge_close_confirm.is_some() {
             3
         } else {
@@ -2834,8 +3079,12 @@ impl App {
             || self.recording.is_some()
             || self.macro_modal.is_some()
             || self.macro_delay_modal.is_some()
+            || self.macro_fps_modal.is_some()
             || self.vk_modal.is_some()
             || self.name_modal.is_some()
+            || self.args_modal.is_some()
+            || self.macro_running > 0
+            || self.list_scroll.is_animating()
             || self.fridge_close_confirm.is_some()
             || self.process_detail.is_some()
             || self.process_search_modal
@@ -2844,9 +3093,18 @@ impl App {
                 .as_ref()
                 .map(|(_, _, at)| at.elapsed() < Duration::from_millis(4300))
                 .unwrap_or(false);
-        let delay = if self.recording.is_some() || animating || self.freeze_hold.is_some() {
+        let delay = if self.recording.is_some()
+            || animating
+            || self.freeze_hold.is_some()
+            || self.list_scroll.is_animating()
+        {
             15
-        } else if self.name_modal.is_some() || self.process_search_modal {
+        } else if self.macro_running > 0 {
+            20
+        } else if self.name_modal.is_some()
+            || self.args_modal.is_some()
+            || self.process_search_modal
+        {
             60
         } else if self.sleep_after_freeze {
             30
