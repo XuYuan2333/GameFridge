@@ -148,10 +148,11 @@ impl ToolOp {
     }
 }
 
-/// 磁贴后台线程 → 界面线程的消息：工具箱动作必须回到 UI 线程改界面状态。
-#[derive(Clone, Copy, Debug)]
+/// 磁贴后台线程 → 界面线程的消息：工具箱动作必须回到 UI 线程改界面状态，
+/// 并等界面执行完回执后再继续下一个动作，保证与键盘/鼠标/延迟动作的先后顺序。
+#[derive(Debug)]
 pub enum MacroMsg {
-    Tool(ToolOp),
+    Tool(ToolOp, std::sync::mpsc::Sender<()>),
     Done,
 }
 
@@ -515,7 +516,7 @@ pub fn open_file_macro(m: &Macro) -> bool {
 }
 
 /// 后台线程顺序执行磁贴动作：键盘 / 鼠标 / 延迟和以前一样在子线程执行，
-/// 工具箱动作通过 channel 发回界面线程执行（保持先后顺序且不卡界面）。
+/// 工具箱动作通过 channel 发回界面线程执行并等待回执（保持先后顺序且不卡界面）。
 pub fn spawn_actions(actions: &[MacroAction], tx: std::sync::mpsc::Sender<MacroMsg>) -> bool {
     let actions = actions.to_vec();
     thread::Builder::new()
@@ -525,8 +526,14 @@ pub fn spawn_actions(actions: &[MacroAction], tx: std::sync::mpsc::Sender<MacroM
             for a in &actions {
                 match a {
                     MacroAction::Toolbox { op } => {
-                        if tx.send(MacroMsg::Tool(*op)).is_err() {
-                            return;
+                        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+                        if tx.send(MacroMsg::Tool(*op, ack_tx)).is_err() {
+                            break;
+                        }
+                        // 界面线程执行完该动作才继续，避免与后续输入/延迟乱序；
+                        // 界面长时间被系统对话框阻塞时放弃，不再继续后面的动作。
+                        if ack_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                            break;
                         }
                     }
                     other => execute(std::slice::from_ref(other)),

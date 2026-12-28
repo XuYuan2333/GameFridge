@@ -38,15 +38,21 @@ pub enum SleepOutcome {
     SleepFailed,
 }
 
-/// 启动倒计时遮罩（`countdown_secs` 秒，设置页可调）。重复调用会被忽略（前一个倒计时仍有效）。
-pub fn start_countdown(ctx: egui::Context, tx: Sender<SleepOutcome>, countdown_secs: f32) {
+/// 启动倒计时遮罩（`countdown_secs` 秒，设置页可调）；`screen` 为要覆盖的显示器全屏矩形（含任务栏）。
+/// 重复调用会被忽略（前一个倒计时仍有效）。
+pub fn start_countdown(
+    ctx: egui::Context,
+    tx: Sender<SleepOutcome>,
+    countdown_secs: f32,
+    screen: native::RECT,
+) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
     CANCEL_FLAG.store(false, Ordering::SeqCst);
     let total = countdown_secs.clamp(1.0, 60.0);
     thread::spawn(move || {
-        let outcome = run_overlay(&ctx, &tx, total);
+        let outcome = run_overlay(&ctx, &tx, total, screen);
         ACTIVE.store(false, Ordering::SeqCst);
         let _ = tx.send(outcome);
         ctx.request_repaint();
@@ -604,12 +610,16 @@ fn key_down_vk(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-fn run_overlay(_ctx: &egui::Context, _tx: &Sender<SleepOutcome>, countdown_secs: f32) -> SleepOutcome {
+fn run_overlay(
+    _ctx: &egui::Context,
+    _tx: &Sender<SleepOutcome>,
+    countdown_secs: f32,
+    rect: native::RECT,
+) -> SleepOutcome {
     unsafe {
         // 遮罩线程独立做 Per-Monitor V2 感知，全屏矩形与像素尺寸按物理像素计（避免 150% 缩放全屏错位）。
         let _ = SetThreadDpiAwarenessContext(-4);
     }
-    let rect = native::full_screen_rect();
     let w = (rect.right - rect.left).max(640);
     let h = (rect.bottom - rect.top).max(480);
     let x = rect.left;

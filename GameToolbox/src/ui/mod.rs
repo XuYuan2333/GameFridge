@@ -430,6 +430,9 @@ pub struct App {
     /// 当前主显示器刷新率（Hz）：用于生成锁帧预设挡位与限制最高锁帧值
     pub display_hz: u32,
     last_hz_check: Instant,
+    /// 上一帧的缩放比例：跨不同 DPI 显示器移动面板 / 运行时改缩放后重新贴齐当前屏幕的物理尺寸
+    last_ppp: f32,
+    pending_dpi_reapply: bool,
     // 自动更新（读取 GitHub latest.json / 下载 Release / 重启替换）
     pub updater: crate::updater::Updater,
 
@@ -472,7 +475,7 @@ impl App {
         let (mem_used, mem_total) = native::system_memory_usage().unwrap_or((0, 0));
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
-        let limiter = FrameLimiter::new(&settings);
+        let limiter = FrameLimiter::new(&settings, display_hz);
         let cpu_tune = CpuTune::new();
 
         let (pad_tx, pad_rx) = mpsc::channel::<PadAction>();
@@ -573,6 +576,8 @@ impl App {
             last_mem: Instant::now(),
             display_hz,
             last_hz_check: Instant::now(),
+            last_ppp: ctx.pixels_per_point(),
+            pending_dpi_reapply: false,
             updater: crate::updater::Updater::new(),
             freeze_rect: None,
             freeze_hold: None,
@@ -675,6 +680,7 @@ impl App {
     fn refresh_display_hz(&mut self) {
         self.last_hz_check = Instant::now();
         let hz = native::display_refresh_hz();
+        self.limiter.set_refresh_hz(hz);
         if hz == self.display_hz {
             return;
         }
@@ -683,6 +689,42 @@ impl App {
         if clamped != self.limiter.target_fps {
             self.limiter.set_target_fps(clamped, &mut self.settings);
         }
+    }
+
+    /// 面板显示中缩放比例变化（切到不同 DPI 的显示器 / 系统缩放调整）：
+    /// winit 会按系统建议尺寸回调窗口，这里重新按当前所选显示器的物理尺寸贴齐。
+    fn sync_dpi_geometry(&mut self, ctx: &Context) {
+        let ppp = ctx.pixels_per_point();
+        if (ppp - self.last_ppp).abs() > 0.01 {
+            self.last_ppp = ppp;
+            if self.visible
+                && !self.closing
+                && !self.splash_mode
+                && !self.sleep_active
+            {
+                self.pending_dpi_reapply = true;
+            }
+        }
+        if !self.pending_dpi_reapply {
+            return;
+        }
+        if self.hwnd == 0
+            || !self.visible
+            || self.closing
+            || self.splash_mode
+            || self.sleep_active
+        {
+            self.pending_dpi_reapply = false;
+            return;
+        }
+        // 面板正在滑入时等动画结束再贴齐，避免打断动画
+        if self.slide_t < 0.999 {
+            return;
+        }
+        self.pending_dpi_reapply = false;
+        let (x, y, w, h) = self.panel_geometry();
+        native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, false);
+        ctx.request_repaint();
     }
 
     fn show_panel(&mut self, ctx: &Context) {
@@ -1301,7 +1343,9 @@ impl App {
             self.hide_panel(ctx);
         }
         let wait_secs = self.settings.sleep_wait_secs() as f32;
-        sleep::start_countdown(ctx.clone(), self.sleep_tx.clone(), wait_secs);
+        // 遮罩覆盖当前面板所在的显示器（与所选「显示屏幕」一致），而不是固定主屏
+        let screen = native::full_screen_rect_for(&self.settings.panel_display);
+        sleep::start_countdown(ctx.clone(), self.sleep_tx.clone(), wait_secs, screen);
         ctx.request_repaint();
     }
 
@@ -1471,8 +1515,10 @@ impl App {
         let mut any_tool = false;
         for msg in msgs {
             match msg {
-                macros::MacroMsg::Tool(op) => {
+                macros::MacroMsg::Tool(op, ack) => {
                     self.apply_tool_op(op, ctx);
+                    // 执行完当前工具动作后通知后台线程继续下一个动作（保证磁贴动作顺序）
+                    let _ = ack.send(());
                     any_tool = true;
                 }
                 macros::MacroMsg::Done => {
@@ -2916,6 +2962,8 @@ impl App {
 
         // 1.2) 面板滑入 / 滑出动画 + 覆盖任务栏的周期性置顶
         self.tick_panel_anim(ctx);
+        // 1.21) 跨 DPI 显示器 / 系统缩放变化后把面板重新贴齐屏幕物理尺寸
+        self.sync_dpi_geometry(ctx);
 
         // 1.25) 点击工具箱以外（窗口失焦）→ 直接收起
         self.check_outside_focus(ctx);

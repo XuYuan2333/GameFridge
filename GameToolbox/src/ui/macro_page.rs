@@ -6,7 +6,8 @@ use super::widgets::*;
 use super::*;
 use crate::macros::{self, MacroAction, MouseButton, ToolOp, KEY_PRESETS, MAX_ACTIONS};
 use crate::store::{
-    clamp_fps_to_refresh, next_fps_preset, prev_fps_preset, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    clamp_fps_to_refresh, fps_presets_for_refresh, next_fps_preset, prev_fps_preset, MOD_ALT,
+    MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 use egui::{Align2, Area, Color32, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
@@ -25,7 +26,26 @@ const TOOL_OPS: [(&str, Option<ToolOp>); 9] = [
     ("恢复自动目标", Some(ToolOp::AutoTarget)),
     ("刷新目标", Some(ToolOp::RefreshTarget)),
 ];
-const TOOL_FPS_PRESETS: [i32; 4] = [30, 45, 60, 90];
+/// 帧率弹窗的快捷挡位：从当前屏幕可用挡位里均匀取最多 4 个，避免 60Hz 屏出现重复的 60 FPS，
+/// 同时让 120Hz 屏能直接选到 90 / 120 等高档位。
+const MACRO_FPS_PRESET_SLOTS: usize = 4;
+fn macro_fps_presets(refresh_hz: u32) -> Vec<i32> {
+    let all = fps_presets_for_refresh(refresh_hz);
+    if all.len() <= MACRO_FPS_PRESET_SLOTS {
+        return all;
+    }
+    let last = all.len() - 1;
+    let mut out: Vec<i32> = Vec::with_capacity(MACRO_FPS_PRESET_SLOTS);
+    for i in 0..MACRO_FPS_PRESET_SLOTS {
+        let idx =
+            (i * last + (MACRO_FPS_PRESET_SLOTS - 1) / 2) / (MACRO_FPS_PRESET_SLOTS - 1);
+        let v = all[idx.min(last)];
+        if out.last() != Some(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
 
 const VK_MOD_LABELS: [(&str, u32); 4] = [
     ("Ctrl", MOD_CONTROL),
@@ -310,7 +330,7 @@ impl App {
             return;
         }
         if self.macro_store.macros.is_empty() {
-            self.toast("还没有磁贴，请先点「添加磁贴」或「添加文件」", false);
+            self.toast("还没有磁贴，请先添加", false);
             return;
         }
         let cur_mid = self.nav.current().and_then(|id| {
@@ -430,6 +450,9 @@ impl App {
     pub fn handle_macro_action(&mut self, id: u64, ctx: &Context) -> bool {
         // ---- 文件磁贴启动参数弹窗优先处理 ----
         if self.args_modal.is_some() {
+            if id == ids::PANEL_HIDE {
+                return false; // 右上角隐藏按钮始终可用，由 handle_action 关闭面板并清掉未保存的草稿
+            }
             if id == ids::MACRO_ARGS_OK {
                 self.confirm_args_modal(ctx);
             } else if id == ids::MACRO_ARGS_CANCEL {
@@ -458,6 +481,9 @@ impl App {
             return true;
         }
         if self.name_modal.is_some() {
+            if id == ids::PANEL_HIDE {
+                return false; // 同参数弹窗：隐藏按钮不被弹窗拦截，未保存的名称草稿随面板关闭丢弃
+            }
             if id == ids::MACRO_NAME_OK {
                 self.confirm_name_modal(ctx);
             } else if id == ids::MACRO_NAME_CANCEL {
@@ -505,6 +531,9 @@ impl App {
             || self.macro_delay_modal.is_some()
             || self.macro_fps_modal.is_some();
         if self.vk_modal.is_some() {
+            if id == ids::PANEL_HIDE {
+                return false; // 虚拟键盘弹出时仍可用右上角按钮收起整个面板
+            }
             return true;
         }
 
@@ -580,8 +609,8 @@ impl App {
         }
         if let Some(k) = ids::dyn_off(id, ids::MACRO_FPS_PRESET_BASE) {
             if let Some((idx, _)) = self.macro_fps_modal {
-                if let Some(p) = TOOL_FPS_PRESETS.get(k) {
-                    self.macro_fps_modal = Some((idx, clamp_fps_to_refresh(*p, self.display_hz)));
+                if let Some(p) = macro_fps_presets(self.display_hz).get(k).copied() {
+                    self.macro_fps_modal = Some((idx, clamp_fps_to_refresh(p, self.display_hz)));
                 }
             }
             ctx.request_repaint();
@@ -1696,6 +1725,7 @@ impl App {
                 let te = egui::TextEdit::singleline(&mut buf)
                     .id(edit_id)
                     .frame(false)
+                    .char_limit(24)
                     .desired_width(f32::INFINITY)
                     .vertical_align(egui::Align::Center)
                     .font(prop(14.0))
@@ -2134,6 +2164,7 @@ impl App {
                 let te = egui::TextEdit::singleline(&mut buf)
                     .id(edit_id)
                     .frame(false)
+                    .char_limit(200)
                     .desired_width(f32::INFINITY)
                     .vertical_align(egui::Align::Center)
                     .font(prop(13.0))
@@ -2211,10 +2242,14 @@ impl App {
                 }
 
                 let gap = 6.0;
-                let pw = (cw - 36.0 - gap * 3.0) / 4.0;
-                for (i, preset) in TOOL_FPS_PRESETS.iter().enumerate() {
+                let presets = macro_fps_presets(self.display_hz);
+                let n = presets.len().max(1) as f32;
+                let pw = ((cw - 36.0 - gap * (n - 1.0)) / n).clamp(24.0, 92.0);
+                let total_w = pw * n + gap * (n - 1.0);
+                let start_x = card.center().x - total_w * 0.5;
+                for (i, preset) in presets.iter().enumerate() {
                     let pv = clamp_fps_to_refresh(*preset, self.display_hz);
-                    let r = Rect::from_min_size(Pos2::new(card.left() + 18.0 + i as f32 * (pw + gap), card.top() + 148.0), egui::vec2(pw, 34.0));
+                    let r = Rect::from_min_size(Pos2::new(start_x + i as f32 * (pw + gap), card.top() + 148.0), egui::vec2(pw, 34.0));
                     if chip(ui, &p, nav, ids::macro_fps_preset(i), r, &format!("{} FPS", pv), fps == pv, GREEN) {
                         clicks.push(ids::macro_fps_preset(i));
                     }

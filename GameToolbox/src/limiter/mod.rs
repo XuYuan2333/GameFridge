@@ -123,6 +123,7 @@ pub struct FrameLimiter {
 
     profiles: FpsStore,
     last_target_exe: String,
+    refresh_hz: u32,
 
     shm: Option<Shm>,
     toasts: Vec<(String, bool)>,
@@ -142,10 +143,13 @@ pub struct FrameLimiter {
 }
 
 impl FrameLimiter {
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(settings: &Settings, refresh_hz: u32) -> Self {
         let profiles = FpsStore::load_or_migrate(settings);
         let limiter = Self {
-            target_fps: clamp_fps(settings.limit_fps),
+            target_fps: store::clamp_fps_to_refresh(
+                clamp_fps(settings.limit_fps),
+                refresh_hz,
+            ),
             active: false,
             busy: false,
             busy_text: String::new(),
@@ -158,6 +162,7 @@ impl FrameLimiter {
             measured_fps: 0.0,
             profiles,
             last_target_exe: String::new(),
+            refresh_hz: refresh_hz.clamp(MIN_FPS as u32, MAX_FPS as u32),
             shm: None,
             toasts: Vec::new(),
             anti_cheat_cache: HashMap::new(),
@@ -209,9 +214,18 @@ impl FrameLimiter {
         }
     }
 
-    /// 该 exe 记住的上次锁帧帧率（用于锁帧页「上次 N FPS」展示）。
+    /// 当前显示器刷新率（用于把记住的帧率夹到本机屏幕可用的上限内）。
+    pub fn set_refresh_hz(&mut self, refresh_hz: u32) {
+        self.refresh_hz = refresh_hz.clamp(MIN_FPS as u32, MAX_FPS as u32);
+    }
+
+    fn clamp_to_refresh(&self, fps: i32) -> i32 {
+        store::clamp_fps_to_refresh(clamp_fps(fps), self.refresh_hz)
+    }
+
+    /// 该 exe 记住的上次锁帧帧率（用于锁帧页「上次 N FPS」展示；按当前屏幕刷新率取有效值）。
     pub fn profile_fps_for(&self, exe_path: &str) -> Option<i32> {
-        self.profiles.get(exe_path)
+        self.profiles.get(exe_path).map(|fps| self.clamp_to_refresh(fps))
     }
 
     /// 记录当前目标的帧率（用户调整目标帧率但尚未开启锁帧时调用）。
@@ -241,7 +255,7 @@ impl FrameLimiter {
             return false;
         }
         if let Some(fps) = self.profiles.get(&exe) {
-            let fps = clamp_fps(fps);
+            let fps = self.clamp_to_refresh(fps);
             if fps != self.target_fps {
                 self.target_fps = fps;
                 settings.limit_fps = fps;
@@ -297,7 +311,7 @@ impl FrameLimiter {
                     }
                     let entry = t.clone();
                     if let Some(fps) = self.profiles.get(&entry.exe_path) {
-                        self.target_fps = clamp_fps(fps);
+                        self.target_fps = self.clamp_to_refresh(fps);
                         settings.limit_fps = self.target_fps;
                         settings.save();
                     }
@@ -363,11 +377,34 @@ impl FrameLimiter {
 
     /// 冰箱页「结束任务」关闭了正在锁帧的游戏：先恢复锁帧运行时，避免内置引擎报“不再响应”。
     pub fn stop_for_closed_pid(&mut self, pid: u32) {
-        if !self.active || self.active_pid != pid {
+        let was_active = self.active && self.active_pid == pid;
+        let was_busy = self.busy && self.pending.as_ref().map(|p| p.pid) == Some(pid);
+        if !was_active && !was_busy {
             return;
         }
-        let title = self.active_title.clone();
-        self.stop_runtime();
+        // 被结束任务 / 已关闭的进程：本次运行实例不再自动恢复锁帧
+        self.auto_blocked_pid = pid;
+        let title = if was_active {
+            self.active_title.clone()
+        } else {
+            self.pending
+                .as_ref()
+                .map(|p| p.display_title())
+                .unwrap_or_default()
+        };
+        if was_active {
+            self.stop_runtime();
+        }
+        if was_busy {
+            if let Some(s) = &self.shm {
+                s.set_target_fps(0);
+            }
+            self.busy = false;
+            self.busy_text.clear();
+            self.pending = None;
+            self.start_phase = 0;
+            self.inject_rx = None;
+        }
         if !title.is_empty() {
             self.notify(format!("「{}」已关闭，锁帧已停止", title), false);
         }
@@ -643,6 +680,10 @@ impl FrameLimiter {
 
     fn on_game_gone(&mut self) {
         let title = self.active_title.clone();
+        // 已退出的进程本次实例不再自动恢复，避免同一 tick 里拿旧监控快照再次开始启动/注入
+        if self.active_pid != 0 {
+            self.auto_blocked_pid = self.active_pid;
+        }
         if let Some(s) = &self.shm {
             s.set_target_fps(0);
         }
@@ -677,16 +718,22 @@ impl FrameLimiter {
         }
         // 只在「当前目标」是记住过的游戏时自动恢复；目标不在列表时退回前台窗口。
         // 不随便挑后台的已记住程序，避免把别的游戏/启动器误锁帧。
+        // 监控窗口列表可能比进程晚一拍更新：候选进程必须仍存活，避免对刚退出/已结束的 PID 注入。
         let mut candidate: Option<(WindowEntry, i32)> = None;
         if target_pid != 0 {
             if let Some(e) = entries.iter().find(|e| e.pid == target_pid) {
-                if let Some(fps) = self.profiles.get(&e.exe_path) {
-                    candidate = Some((e.clone(), fps));
+                if native::is_process_alive(e.pid, &e.name) {
+                    if let Some(fps) = self.profiles.get(&e.exe_path) {
+                        candidate = Some((e.clone(), fps));
+                    }
                 }
             }
         }
         if candidate.is_none() {
             for e in entries.iter().filter(|e| e.is_foreground) {
+                if !native::is_process_alive(e.pid, &e.name) {
+                    continue;
+                }
                 if let Some(fps) = self.profiles.get(&e.exe_path) {
                     candidate = Some((e.clone(), fps));
                     break;
@@ -703,7 +750,7 @@ impl FrameLimiter {
         if frozen.map(|f| f.pid == entry.pid).unwrap_or(false) {
             return false;
         }
-        let fps = clamp_fps(fps);
+        let fps = self.clamp_to_refresh(fps);
         if self.target_fps != fps {
             self.target_fps = fps;
             settings.limit_fps = fps;

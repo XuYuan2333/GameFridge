@@ -280,7 +280,7 @@ impl App {
             &mut self.nav,
             ids::PROC_SORT,
             sort_rect,
-            true,
+            self.process_filter == ProcessFilter::All,
             BtnKind::Ghost,
             Some("tune"),
             self.process_sort.label(),
@@ -1124,6 +1124,7 @@ impl App {
             ids::PROC_FILTER_ALL => {
                 if self.process_filter != ProcessFilter::All {
                     self.process_filter = ProcessFilter::All;
+                    self.list_scroll.cancel_for(SCROLL_PROCESS);
                     self.process_scroll = 0.0;
                     self.nav.reset_base();
                     self.nav.focus(ids::PROC_FILTER_ALL);
@@ -1134,6 +1135,7 @@ impl App {
             ids::PROC_FILTER_MEM => {
                 if self.process_filter != ProcessFilter::Memorized {
                     self.process_filter = ProcessFilter::Memorized;
+                    self.list_scroll.cancel_for(SCROLL_PROCESS);
                     self.process_scroll = 0.0;
                     self.nav.reset_base();
                     self.nav.focus(ids::PROC_FILTER_MEM);
@@ -1142,11 +1144,13 @@ impl App {
                 true
             }
             ids::PROC_SORT => {
-                self.process_sort = self.process_sort.next();
-                self.process_scroll = 0.0;
-                self.list_scroll.cancel_for(SCROLL_PROCESS);
-                self.nav.focus(ids::PROC_SORT);
-                ctx.request_repaint();
+                if self.process_filter == ProcessFilter::All {
+                    self.process_sort = self.process_sort.next();
+                    self.process_scroll = 0.0;
+                    self.list_scroll.cancel_for(SCROLL_PROCESS);
+                    self.nav.focus(ids::PROC_SORT);
+                    ctx.request_repaint();
+                }
                 true
             }
             _ if ids::is_proc_row(id) => {

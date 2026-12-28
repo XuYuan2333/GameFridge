@@ -384,12 +384,16 @@ impl ListScroll {
         if self.inertia.as_ref().map(|i| i.id == id).unwrap_or(false) {
             self.inertia = None;
         }
+        if self.block_click.map(|(bid, _)| bid == id).unwrap_or(false) {
+            self.block_click = None;
+        }
     }
 
     pub fn cancel_all(&mut self) {
         self.gesture = None;
         self.inertia = None;
         self.thumb = None;
+        self.block_click = None;
     }
 }
 
@@ -601,7 +605,12 @@ pub fn scroll_begin(
         st.thumb = None;
         st.inertia = None;
         if had_inertia_here {
+            // 轻点只是为了让惯性滚动停下：这一下不当成行点击
             st.block_click = Some((id, now));
+        } else {
+            // 拖动松手后的 120ms 屏蔽只防“同一次手势的松手误触”；
+            // 用户已经发起新的按下，说明是新的一次点击，不应被吞掉
+            st.block_click = None;
         }
     }
 }

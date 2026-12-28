@@ -1,9 +1,9 @@
 {
-  "version": "0.12.0",
+  "version": "0.12.1",
   "asset": "GameToolbox.exe",
-  "sha256": "bac970a7be13467e7d61af20c9717516f6116871be85895bec04827ce53bb756",
-  "size": 3997184,
-  "tag": "v0.12.0",
-  "notes": "磁贴新增 9 种工具箱动作；锁帧按 exe 记忆多游戏；冰箱/进程/磁贴/设置列表支持触屏拖动、惯性与可拖滚动条；进程页显示 CPU 占用并可按内存/CPU/名称排序；文件磁贴支持文件夹与启动参数；设置页新增显示屏幕切换",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.12.0"
+  "sha256": "6be112b697cf4a68005041d9e24d526a22fef0b1d6cdfdca42718638858693d3",
+  "size": 4008960,
+  "tag": "v0.12.1",
+  "notes": "代码审查修复：锁帧自动恢复不再对已退出进程误注入；磁贴工具箱动作与键鼠/延迟严格保序；帧率弹窗预设随刷新率动态不重复；弹窗隐藏按钮生效、输入限长；触屏轻点不再被吞；进程已记忆筛选禁用排序并清理惯性；跨 DPI 显示器自动贴齐面板；休眠遮罩覆盖所选显示器",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.12.1"
 }
