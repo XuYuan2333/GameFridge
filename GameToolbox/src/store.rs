@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.9.1";
+pub const APP_VERSION: &str = "0.9.2";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 10;
@@ -82,6 +82,8 @@ pub struct Settings {
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
+    /// 开机自启（Windows 当前用户 Run 注册表项）
+    pub autostart: bool,
     /// 长按冻结进入自动休眠所需秒数（1–10，默认 3）
     pub freeze_hold_secs: u32,
     /// 冻结完成后休眠倒计时等待秒数（1–15，默认 3）
@@ -103,6 +105,7 @@ impl Default for Settings {
             panel_pad_mask: PAD_START | PAD_BACK | PAD_X,
             hotkey_rev: HOTKEY_REV,
             animations: true,
+            autostart: false,
             freeze_hold_secs: 3,
             sleep_wait_secs: 3,
         }

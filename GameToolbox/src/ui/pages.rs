@@ -16,6 +16,79 @@ fn fmt_mb(bytes: u64) -> String {
     }
 }
 
+/// 内存监控环：进度弧 + 中央百分比 + 下方 已用/总量 GB。
+fn draw_memory_ring(p: &egui::Painter, card: Rect, used: u64, total: u64) {
+    let center = card.center();
+    let has = total > 0;
+    let frac = if has {
+        (used as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = (frac * 100.0).round() as u32;
+    let accent = if pct >= 90 {
+        RED
+    } else if pct >= 70 {
+        AMBER
+    } else {
+        BLUE
+    };
+    let r = 39.0_f32;
+    let w = 6.0_f32;
+
+    // 内圈略暗的底盘 + 轨道
+    p.circle_filled(center, r - w * 0.5, mix(CARD2, CARD, 0.55));
+    p.circle_stroke(center, r, Stroke::new(w, alpha(BORDER_LIGHT, 175)));
+
+    if has && frac > 0.002 {
+        if frac >= 0.995 {
+            p.circle_stroke(center, r, Stroke::new(w, accent));
+        } else {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = frac * std::f32::consts::TAU;
+            let steps = ((64.0 * frac).ceil() as usize).max(6);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = start + sweep * (i as f32 / steps as f32);
+                pts.push(center + egui::vec2(a.cos(), a.sin()) * r);
+            }
+            p.add(egui::Shape::line(pts, Stroke::new(w, accent)));
+            let cap = w * 0.5;
+            p.circle_filled(center + egui::vec2(start.cos(), start.sin()) * r, cap, accent);
+            let end = start + sweep;
+            p.circle_filled(center + egui::vec2(end.cos(), end.sin()) * r, cap, accent);
+        }
+    }
+
+    let pct_text = if has { format!("{}%", pct) } else { "--".to_string() };
+    p.text(
+        Pos2::new(center.x, center.y - 8.0),
+        Align2::CENTER_CENTER,
+        pct_text,
+        bold(15.0),
+        TEXT,
+    );
+    let gb_text = if has {
+        let to_gb = |b: u64| b as f64 / 1024.0 / 1024.0 / 1024.0;
+        let used_gb = to_gb(used);
+        let used_s = if used_gb < 9.95 {
+            format!("{:.1}", used_gb)
+        } else {
+            format!("{:.0}", used_gb)
+        };
+        format!("{}/{} GB", used_s, format!("{:.0}", to_gb(total)))
+    } else {
+        "内存".to_string()
+    };
+    p.text(
+        Pos2::new(center.x, center.y + 13.0),
+        Align2::CENTER_CENTER,
+        &gb_text,
+        prop(8.9),
+        TEXT2,
+    );
+}
+
 /// 目标/列表共用的精简元信息：平台 · 最小化 · 内存（不显示 PID / exe 名）
 fn target_meta(e: &crate::native::WindowEntry) -> String {
     let mut s = String::new();
@@ -236,8 +309,15 @@ impl App {
         let target_pid = target.as_ref().map(|t| t.pid).unwrap_or(0);
         let muted = self.muted_on && self.muted_pid == target_pid && target_pid != 0;
 
-        // ---------- 当前目标卡片 ----------
-        let card = Rect::from_min_size(body.min, egui::vec2(cw, 106.0));
+        // ---------- 顶部：当前目标卡片 + 内存监控环 ----------
+        let top_h = 112.0;
+        let mem_w = (cw * 0.34).clamp(92.0, 112.0);
+        let game_w = (cw - mem_w - 10.0).max(150.0);
+        let card = Rect::from_min_size(body.min, egui::vec2(game_w, top_h));
+        let mem_card = Rect::from_min_size(
+            Pos2::new(card.right() + 10.0, body.top()),
+            egui::vec2(mem_w, top_h),
+        );
         let is_frozen = frozen.is_some();
         let accent = if is_frozen { AMBER } else { BLUE };
         panel_card(
@@ -246,15 +326,15 @@ impl App {
             if is_frozen { mix(CARD2, AMBER_BG, 0.45) } else { CARD2 },
             if is_frozen { alpha(AMBER, 150) } else { BORDER },
         );
-        let tile_rect = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 16.0), egui::vec2(46.0, 46.0));
-        p.rect_filled(tile_rect, Rounding::same(11.0), alpha(accent, 30));
+        let tile_rect = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 12.0), egui::vec2(38.0, 38.0));
+        p.rect_filled(tile_rect, Rounding::same(10.0), alpha(accent, 30));
         draw_icon(
             &p,
             if is_frozen { "snow" } else { "gamepad" },
             tile_rect.center(),
-            11.5,
+            9.8,
             accent,
-            2.0,
+            1.9,
         );
 
         let (title, sub, state_tag): (String, String, Option<(&str, Color32, Color32)>) = if let Some(f) = &frozen {
@@ -275,24 +355,32 @@ impl App {
         } else {
             ("未检测到游戏".to_string(), String::new(), None)
         };
-        let text_left = card.left() + 70.0;
-        let reserved = if state_tag.is_some() { 74.0 } else { 4.0 };
-        let title_y = if sub.is_empty() { card.top() + 53.0 } else { card.top() + 36.0 };
-        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(14.0), TEXT, cw - 70.0 - reserved);
+        let text_left = card.left() + 12.0;
+        let text_w = (game_w - 24.0).max(40.0);
+        let title_y = if sub.is_empty() { card.top() + 68.0 } else { card.top() + 64.0 };
+        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, text_w);
         if !sub.is_empty() {
-            text_elided(&p, Pos2::new(text_left, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.5), TEXT2, cw - 70.0 - 6.0);
+            text_elided(&p, Pos2::new(text_left, card.top() + 87.0), Align2::LEFT_CENTER, &sub, prop(10.2), TEXT2, text_w);
         }
         if let Some((tag, bg, fg)) = state_tag {
-            pill(&p, Pos2::new(card.right() - 12.0, title_y), Align2::RIGHT_CENTER, tag, bg, fg, 9.8);
+            pill(&p, Pos2::new(card.right() - 12.0, card.top() + 31.0), Align2::RIGHT_CENTER, tag, bg, fg, 9.8);
         }
 
-        // ---------- 快捷操作 2×2 磁贴 ----------
-        let sec_y = card.bottom() + 18.0;
-        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT2);
+        // 内存监控环：中间显示使用率，下方显示 已用/总量 GB
+        panel_card(&p, mem_card, CARD2, BORDER);
+        draw_memory_ring(&p, mem_card, self.mem_used, self.mem_total);
 
-        let tiles_top = sec_y + 20.0;
-        let bottom_need = 60.0;
-        let th = (((body.bottom() - tiles_top - bottom_need) - 10.0) / 2.0).clamp(102.0, 128.0);
+        // ---------- 快捷操作 2×2 磁贴 ----------
+        let sec_y = card.bottom() + 16.0;
+        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT2);
+        p.line_segment(
+            [Pos2::new(body.left() + 76.0, sec_y), Pos2::new(body.right(), sec_y)],
+            Stroke::new(1.0_f32, alpha(BORDER, 170)),
+        );
+
+        let tiles_top = sec_y + 19.0;
+        let btn_y = body.bottom() - 42.0;
+        let th = (((btn_y - 12.0 - tiles_top) - 10.0) / 2.0).clamp(96.0, 188.0);
         let tw = (cw - 10.0) / 2.0;
 
         let r1 = Rect::from_min_size(Pos2::new(body.left(), tiles_top), egui::vec2(tw, th));
@@ -300,7 +388,7 @@ impl App {
         let r3 = Rect::from_min_size(Pos2::new(body.left(), r1.bottom() + 10.0), egui::vec2(tw, th));
         let r4 = Rect::from_min_size(Pos2::new(r3.right() + 10.0, r1.bottom() + 10.0), egui::vec2(tw, th));
 
-        // 1) 游戏冰箱（点按 = 冻结/解冻；长按 3 秒 = 冻结完成后自动休眠）
+        // 1) 游戏冰箱（点按 = 冻结/解冻；长按 = 冻结完成后自动休眠）
         let limiter_conflict = limiter_active && limiter_pid == target_pid && target_pid != 0;
         let can_long_home = !fridge_busy && !is_frozen && target.is_some() && !limiter_conflict;
         self.freeze_rect = Some((ids::HOME_FREEZE, r1, can_long_home));
@@ -405,7 +493,7 @@ impl App {
         }
 
         // ---------- 刷新 / 设置 ----------
-        let row_y = r3.bottom() + 10.0;
+        let row_y = (r3.bottom() + 12.0).min(body.bottom() - 42.0);
         let bw = (cw - 8.0) / 2.0;
         let b1 = Rect::from_min_size(Pos2::new(body.left(), row_y), egui::vec2(bw, 42.0));
         let b2 = Rect::from_min_size(Pos2::new(b1.right() + 8.0, row_y), egui::vec2(bw, 42.0));
@@ -415,7 +503,6 @@ impl App {
         if button(ui, &p, &mut self.nav, ids::HOME_GOTO_SETTINGS, b2, true, BtnKind::Ghost, Some("gear"), "设置") {
             self.pending_actions.push(ids::HOME_GOTO_SETTINGS);
         }
-
     }
 
     // ============================================================ 游戏冰箱
@@ -1006,10 +1093,10 @@ impl App {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_PAD);
         }
 
-        // ---------- 外观与行为：动画 / 自动恢复锁帧 ----------
+        // ---------- 外观与行为：动画 / 自动恢复锁帧 / 开机自启 ----------
         let beh_card = Rect::from_min_size(
             Pos2::new(body.left(), open_card.bottom() + 8.0),
-            egui::vec2(cw, 116.0),
+            egui::vec2(cw, 164.0),
         );
         panel_card(&p, beh_card, CARD2, BORDER);
         let row = |i: usize| {
@@ -1041,6 +1128,18 @@ impl App {
         let sw4 = Rect::from_min_size(Pos2::new(g4.right() - 8.0 - 54.0, g4.top() + 6.0), egui::vec2(54.0, 36.0));
         if toggle(ui, &p, &mut self.nav, ids::LIMIT_REMEMBER, sw4, self.settings.limit_remember, true) {
             self.pending_actions.push(ids::LIMIT_REMEMBER);
+        }
+
+        // 3) 开机自启（当前用户 Run 注册表项，无需管理员）
+        let g5 = row(2);
+        p.rect(g5, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let gi5 = Rect::from_min_size(Pos2::new(g5.left() + 10.0, g5.top() + 9.0), egui::vec2(30.0, 30.0));
+        p.rect_filled(gi5, Rounding::same(8.0), GREEN_BG);
+        draw_icon(&p, "power", gi5.center(), 7.3, GREEN, 1.8);
+        p.text(Pos2::new(g5.left() + 48.0, g5.center().y), Align2::LEFT_CENTER, "开机自启", bold(12.5), TEXT);
+        let sw5 = Rect::from_min_size(Pos2::new(g5.right() - 8.0 - 54.0, g5.top() + 6.0), egui::vec2(54.0, 36.0));
+        if toggle(ui, &p, &mut self.nav, ids::SET_AUTOSTART, sw5, self.settings.autostart, true) {
+            self.pending_actions.push(ids::SET_AUTOSTART);
         }
 
         // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------

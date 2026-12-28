@@ -289,6 +289,7 @@ extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetActiveProcessorCount(group: u16) -> u32;
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> BOOL;
+    fn GlobalMemoryStatusEx(buf: *mut c_void) -> BOOL;
     pub fn LoadLibraryW(path: *const u16) -> HANDLE;
     pub fn GetModuleHandleW(name: *const u16) -> HANDLE;
     pub fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut c_void;
@@ -401,6 +402,15 @@ extern "system" {
         class_len: *mut u32,
         last_write_time: *mut c_void,
     ) -> i32;
+    fn RegSetValueExW(
+        hkey: HANDLE,
+        value_name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: HANDLE, value_name: *const u16) -> i32;
     fn RegCloseKey(hkey: HANDLE) -> i32;
 }
 
@@ -1144,6 +1154,106 @@ pub fn nominal_cpu_mhz() -> Option<u32> {
 
 pub fn reg_read_hkcu(subkey: &str, value_name: &str) -> Option<String> {
     reg_read(HKEY_CURRENT_USER, subkey, value_name)
+}
+
+// ---------------- 开机自启（当前用户 Run 注册表项，无需管理员权限） ----------------
+
+const AUTOSTART_RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "GameToolbox";
+
+/// 写入 Run 项的完整命令行：`"<当前 exe>" --autostart`（开机启动时静默驻留托盘，不播启动提示）。
+pub fn autostart_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" --autostart", exe.to_string_lossy()))
+}
+
+pub fn autostart_enabled() -> bool {
+    reg_read_hkcu(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME).is_some()
+}
+
+/// 注册表里的启动命令是否仍指向当前 exe（程序被移动目录后需要刷新）。
+pub fn autostart_is_current() -> bool {
+    match (reg_read_hkcu(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME), autostart_command()) {
+        (Some(reg), Some(cur)) => reg == cur,
+        _ => false,
+    }
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let cmd = if on {
+        Some(autostart_command().ok_or_else(|| "无法获取当前程序路径".to_string())?)
+    } else {
+        None
+    };
+    unsafe {
+        let mut hkey: HANDLE = std::ptr::null_mut();
+        // KEY_SET_VALUE = 0x0002（Run 项已存在，HKCU 下普通权限可写）
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER as HANDLE,
+            wide(AUTOSTART_RUN_KEY).as_ptr(),
+            0,
+            0x0002,
+            &mut hkey,
+        );
+        if rc != 0 || hkey.is_null() {
+            return Err(format!("打开启动项失败（Win32={}）", rc));
+        }
+        let rc = if let Some(cmd) = cmd {
+            let data: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            RegSetValueExW(
+                hkey,
+                wide(AUTOSTART_VALUE_NAME).as_ptr(),
+                0,
+                1, // REG_SZ
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteValueW(hkey, wide(AUTOSTART_VALUE_NAME).as_ptr())
+        };
+        RegCloseKey(hkey);
+        if rc != 0 && !(!on && rc == 2) {
+            return Err(format!(
+                "{}启动项失败（Win32={}）",
+                if on { "写入" } else { "删除" },
+                rc
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 系统物理内存（已用字节, 总量字节）；取不到时返回 None。
+pub fn system_memory_usage() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    let mut m = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m as *mut MemoryStatusEx as *mut c_void) };
+    if ok == 0 || m.ull_total_phys == 0 {
+        return None;
+    }
+    let avail = m.ull_avail_phys.min(m.ull_total_phys);
+    Some((m.ull_total_phys - avail, m.ull_total_phys))
 }
 
 /// 枚举 HKLM 某个键下的直接子键名（用于 GOG 游戏列表）。

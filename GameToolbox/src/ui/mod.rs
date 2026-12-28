@@ -83,6 +83,7 @@ pub mod ids {
     pub const SET_HOLD_PLUS: u64 = 79;
     pub const SET_SLEEP_MINUS: u64 = 80;
     pub const SET_SLEEP_PLUS: u64 = 81;
+    pub const SET_AUTOSTART: u64 = 82;
 
     pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
@@ -324,6 +325,10 @@ pub struct App {
 
     pub pending_actions: Vec<u64>,
     last_scan: Instant,
+    /// 首页内存监控环：系统物理内存已用 / 总量（约 1 秒刷新一次）
+    pub mem_used: u64,
+    pub mem_total: u64,
+    last_mem: Instant,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -343,8 +348,19 @@ impl App {
         // 手柄独占共享内存：必须在任何面板显示 / 注入之前创建。
         crate::padblock::init();
 
-        let settings = Settings::load();
+        let launched_by_autostart = std::env::args().any(|a| a == "--autostart");
+        let mut settings = Settings::load();
+        // 开机自启以注册表实际状态为准；若程序移动了目录（命令仍指向旧 exe）则刷新为当前路径
+        let auto_on = native::autostart_enabled();
+        if auto_on && !native::autostart_is_current() {
+            let _ = native::set_autostart(true);
+        }
+        if settings.autostart != auto_on {
+            settings.autostart = auto_on;
+            settings.save();
+        }
         theme::set_animations(settings.animations);
+        let (mem_used, mem_total) = native::system_memory_usage().unwrap_or((0, 0));
         let mut monitor = Monitor::new();
         monitor.refresh(&settings, true);
         let limiter = FrameLimiter::new(&settings);
@@ -392,7 +408,7 @@ impl App {
             focus_guard_until: Instant::now(),
             hwnd,
             first_frame: true,
-            splash_mode: true,
+            splash_mode: !launched_by_autostart,
             splash_start: Instant::now(),
             splash_window_ready: false,
             page_slide: None,
@@ -425,6 +441,9 @@ impl App {
             pad_rx,
             pending_actions: Vec::new(),
             last_scan: Instant::now(),
+            mem_used,
+            mem_total,
+            last_mem: Instant::now(),
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -533,6 +552,11 @@ impl App {
             self.prev_fg = native::foreground_window();
             // 在面板抢走焦点之前先抓一次前景：小巧的窗口化游戏不靠“全屏 / 大内存”也能被记成当前目标
             self.monitor.refresh(&self.settings, false);
+        }
+        if let Some((used, total)) = native::system_memory_usage() {
+            self.mem_used = used;
+            self.mem_total = total;
+            self.last_mem = Instant::now();
         }
         // 面板可见期间：游戏拿到的 XInput 输入被清零（只让手柄操作工具箱）
         crate::padblock::set_active(true);
@@ -1900,6 +1924,21 @@ impl App {
                     ctx.request_repaint();
                 }
             }
+            ids::SET_AUTOSTART => {
+                let want = !self.settings.autostart;
+                match native::set_autostart(want) {
+                    Ok(()) => {
+                        self.settings.autostart = want;
+                        self.settings.save();
+                        self.toast(if want { "已开启开机自启" } else { "已关闭开机自启" }, false);
+                    }
+                    Err(e) => {
+                        self.settings.autostart = native::autostart_enabled();
+                        self.settings.save();
+                        self.toast(format!("开机自启设置失败：{}", e), true);
+                    }
+                }
+            }
             ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
             ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad, ctx),
             ids::SET_ANIMATIONS => {
@@ -2428,6 +2467,14 @@ impl App {
             let changed = self.limiter.tick(entries, frozen.as_ref(), &mut self.settings);
             if changed {
                 self.drain_limiter_toasts();
+            }
+        }
+        // 3.1) 首页内存监控：展开在首页时约 1 秒刷新一次（单次 Win32 查询，开销可忽略）
+        if self.visible && !self.closing && self.page == Page::Home && self.last_mem.elapsed() >= Duration::from_millis(1000) {
+            self.last_mem = Instant::now();
+            if let Some((used, total)) = native::system_memory_usage() {
+                self.mem_used = used;
+                self.mem_total = total;
             }
         }
         // 3.2) CPU 核心控制：仅进程亲和性，目标切换 / 冻结自动恢复，应用与维持均走后台线程
