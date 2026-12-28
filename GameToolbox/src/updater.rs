@@ -325,7 +325,6 @@ fn manifest_urls() -> Vec<String> {
         format!("https://gh-proxy.com/{raw}"),
         format!("https://gh-proxy.org/{raw}"),
         format!("https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/latest.json"),
-        format!("https://fastgit.cc/{raw}"),
         raw,
     ]
 }

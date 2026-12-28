@@ -1,7 +1,7 @@
 {
   "version": "0.10.0",
   "asset": "GameToolbox.exe",
-  "sha256": "90b9e55ad643f0d5021631ca995c1b200bf3f557e27535e3b4eda367dc20cc94",
+  "sha256": "12330bcaa0c0b0aa3e51843ce3c161001239aaff771323ab4f1deaa6e31e40ab",
   "size": 3779072,
   "tag": "v0.10.0",
   "notes": "动态锁帧挡位（按屏幕刷新率 30–刷新率）+ 设置页自动更新（多线路加速 + SHA-256 校验 + 重启替换）",
