@@ -1,9 +1,9 @@
 {
-  "version": "0.10.0",
+  "version": "0.10.1",
   "asset": "GameToolbox.exe",
-  "sha256": "12330bcaa0c0b0aa3e51843ce3c161001239aaff771323ab4f1deaa6e31e40ab",
-  "size": 3779072,
-  "tag": "v0.10.0",
+  "sha256": "c0e993c25fc44dc35937569d988ddea501626423556dff3cf0471788f422473c",
+  "size": 3780096,
+  "tag": "v0.10.1",
   "notes": "动态锁帧挡位（按屏幕刷新率 30–刷新率）+ 设置页自动更新（多线路加速 + SHA-256 校验 + 重启替换）",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.10.0"
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.10.1"
 }

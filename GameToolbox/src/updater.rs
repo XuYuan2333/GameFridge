@@ -321,11 +321,17 @@ fn short_err(e: &str) -> String {
 
 fn manifest_urls() -> Vec<String> {
     let raw = format!("https://raw.githubusercontent.com/{REPO}/{BRANCH}/latest.json");
+    // 时间戳参数绕开加速线路 / CDN 对 latest.json 的旧缓存
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bust = format!("?t={}", ts);
     vec![
-        format!("https://gh-proxy.com/{raw}"),
-        format!("https://gh-proxy.org/{raw}"),
-        format!("https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/latest.json"),
-        raw,
+        format!("https://gh-proxy.com/{raw}{bust}"),
+        format!("https://gh-proxy.org/{raw}{bust}"),
+        format!("https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/latest.json{bust}"),
+        format!("{raw}{bust}"),
     ]
 }
 
