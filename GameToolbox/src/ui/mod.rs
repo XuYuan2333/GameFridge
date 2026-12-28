@@ -27,11 +27,12 @@ use theme::*;
 
 pub mod ids {
     pub const NAV_HOME: u64 = 1;
-    pub const NAV_GAME: u64 = 2;
-    pub const NAV_PROCESS: u64 = 3;
+    pub const NAV_FRIDGE: u64 = 2;
+    pub const NAV_LIMITER: u64 = 3;
     pub const NAV_SETTINGS: u64 = 4;
     pub const PANEL_HIDE: u64 = 5;
     pub const NAV_MACROS: u64 = 6;
+    pub const NAV_PROCESS: u64 = 7;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
@@ -51,8 +52,6 @@ pub mod ids {
     pub const LIMIT_MINUS: u64 = 31;
     pub const LIMIT_PLUS: u64 = 32;
     pub const LIMIT_REMEMBER: u64 = 35;
-    pub const GAME_TAB_FREEZE: u64 = 33;
-    pub const GAME_TAB_LIMIT: u64 = 34;
 
     pub const SET_OPEN_DATA: u64 = 42;
     pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
@@ -235,7 +234,8 @@ pub mod ids {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
-    Game,
+    Fridge,
+    Limiter,
     Process,
     Macros,
     Settings,
@@ -245,27 +245,23 @@ impl Page {
     pub fn index(self) -> i32 {
         match self {
             Page::Home => 0,
-            Page::Game => 1,
-            Page::Process => 2,
-            Page::Macros => 3,
-            Page::Settings => 4,
+            Page::Fridge => 1,
+            Page::Limiter => 2,
+            Page::Process => 3,
+            Page::Macros => 4,
+            Page::Settings => 5,
         }
     }
     pub fn from_index(i: i32) -> Page {
-        match i.rem_euclid(5) {
+        match i.rem_euclid(6) {
             0 => Page::Home,
-            1 => Page::Game,
-            2 => Page::Process,
-            3 => Page::Macros,
+            1 => Page::Fridge,
+            2 => Page::Limiter,
+            3 => Page::Process,
+            4 => Page::Macros,
             _ => Page::Settings,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GameTab {
-    Freeze,
-    Limit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -314,7 +310,6 @@ pub struct App {
     pub cpu_tune: CpuTune,
     pub nav: Nav,
     pub page: Page,
-    pub game_tab: GameTab,
 
     // 进程页（全量进程 + 搜索 + 按 exe 记忆的 CPU 核心规则）
     pub process_filter: process_page::ProcessFilter,
@@ -477,7 +472,6 @@ impl App {
             cpu_tune,
             nav: Nav::new(),
             page: Page::Home,
-            game_tab: GameTab::Freeze,
             process_filter: process_page::ProcessFilter::All,
             process_query: String::new(),
             process_scroll: 0.0,
@@ -564,17 +558,14 @@ impl App {
     fn default_focus(&self, page: Page) -> u64 {
         match page {
             Page::Home => ids::HOME_FREEZE,
-            Page::Game => {
-                if self.game_tab == GameTab::Freeze {
-                    if self.monitor.frozen.is_some() {
-                        ids::FRIDGE_THAW
-                    } else {
-                        ids::FRIDGE_TOGGLE
-                    }
+            Page::Fridge => {
+                if self.monitor.frozen.is_some() {
+                    ids::FRIDGE_THAW
                 } else {
-                    ids::LIMIT_TOGGLE
+                    ids::FRIDGE_TOGGLE
                 }
             }
+            Page::Limiter => ids::LIMIT_TOGGLE,
             Page::Process => ids::PROC_SEARCH,
             Page::Macros => {
                 if self.macro_editing.is_some() {
@@ -946,7 +937,7 @@ impl App {
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
             let dir = if page.index() > self.page.index() { 1.0 } else { -1.0 };
-            if page != Page::Game {
+            if page != Page::Fridge {
                 self.fridge_close_confirm = None;
             }
             if page != Page::Process {
@@ -994,22 +985,6 @@ impl App {
         }
     }
 
-    /// 打开「游戏」页的指定分段（冻结 / 锁帧），用于首页快捷跳转与分段切换。
-    pub fn goto_game(&mut self, tab: GameTab) {
-        let changed_tab = self.game_tab != tab;
-        self.game_tab = tab;
-        if self.page == Page::Game {
-            if changed_tab {
-                self.scroll_fridge = 0.0;
-                self.nav.reset_base();
-                let f = self.default_focus(Page::Game);
-                self.nav.focus(f);
-            }
-        } else {
-            self.goto(Page::Game);
-        }
-    }
-
     pub fn do_refresh(&mut self) {
         // 重新识别：后台重扫游戏库（Steam / Epic / GOG / Xbox），并强制刷新窗口列表
         self.monitor.rescan_library();
@@ -1023,7 +998,7 @@ impl App {
     }
 
     fn page_x(&mut self, ctx: &Context) {
-        if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+        if self.page == Page::Fridge {
             if self.monitor.manual_pid != 0 {
                 self.monitor.clear_manual(&self.settings);
                 self.toast("已切换为自动识别目标", false);
@@ -1037,11 +1012,8 @@ impl App {
     fn page_y(&mut self, ctx: &Context) {
         match self.page {
             Page::Home => self.do_refresh(),
-            Page::Game => {
-                if self.game_tab == GameTab::Freeze {
-                    self.open_fridge_close_confirm(ctx);
-                }
-            }
+            Page::Fridge => self.open_fridge_close_confirm(ctx),
+            Page::Limiter => {}
             Page::Process => {}
             Page::Macros => {
                 // Y：在磁贴列表页切换「编辑模式」（上方编辑 / 下方删除；B 退出）
@@ -1127,7 +1099,7 @@ impl App {
                 self.monitor.refresh(&self.settings, true);
                 self.drain_limiter_toasts();
                 self.nav.reset_base();
-                let f = self.default_focus(Page::Game);
+                let f = self.default_focus(Page::Fridge);
                 self.nav.focus(f);
                 self.toast(format!("已结束任务：{}", title), false);
             }
@@ -1455,7 +1427,7 @@ impl App {
                         self.toast(format!("冻结失败：{}", error), true);
                     }
                     self.monitor.refresh(&self.settings, true);
-                    if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+                    if self.page == Page::Fridge {
                         self.nav.focus(if ok { ids::FRIDGE_THAW } else { ids::FRIDGE_TOGGLE });
                     }
                     if ok && want_sleep {
@@ -1472,7 +1444,7 @@ impl App {
                         self.toast("解冻失败：进程可能已退出，或需要管理员权限", true);
                     }
                     self.monitor.refresh(&self.settings, true);
-                    if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+                    if self.page == Page::Fridge {
                         self.nav.focus(if ok { ids::FRIDGE_TOGGLE } else { ids::FRIDGE_THAW });
                     }
                     ctx.request_repaint();
@@ -1567,7 +1539,7 @@ impl App {
                 PadAction::Right => Some(InputAction::Dir(NavDir::Right)),
                 PadAction::A => Some(InputAction::Accept),
                 PadAction::B => Some(InputAction::Back),
-                PadAction::X => Some(if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+                PadAction::X => Some(if self.page == Page::Fridge {
                     InputAction::AuxX
                 } else {
                     InputAction::Refresh
@@ -1900,15 +1872,18 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Home));
             }
             if k(Key::Num2) {
-                actions.push(InputAction::GotoPage(Page::Game));
+                actions.push(InputAction::GotoPage(Page::Fridge));
             }
             if k(Key::Num3) {
-                actions.push(InputAction::GotoPage(Page::Process));
+                actions.push(InputAction::GotoPage(Page::Limiter));
             }
             if k(Key::Num4) {
-                actions.push(InputAction::GotoPage(Page::Macros));
+                actions.push(InputAction::GotoPage(Page::Process));
             }
             if k(Key::Num5) {
+                actions.push(InputAction::GotoPage(Page::Macros));
+            }
+            if k(Key::Num6) {
                 actions.push(InputAction::GotoPage(Page::Settings));
             }
         });
@@ -2102,17 +2077,16 @@ impl App {
         match id {
             ids::PANEL_HIDE => self.hide_panel(ctx),
             ids::NAV_HOME => self.goto(Page::Home),
-            ids::NAV_GAME => self.goto(Page::Game),
+            ids::NAV_FRIDGE => self.goto(Page::Fridge),
+            ids::NAV_LIMITER => self.goto(Page::Limiter),
             ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
-            ids::GAME_TAB_FREEZE => self.goto_game(GameTab::Freeze),
-            ids::GAME_TAB_LIMIT => self.goto_game(GameTab::Limit),
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
             ids::HOME_LIMIT | ids::LIMIT_TOGGLE => self.action_limit(ctx),
             ids::HOME_MUTE => self.action_mute(ctx),
-            ids::HOME_FPS => self.goto_game(GameTab::Limit),
+            ids::HOME_FPS => self.goto(Page::Limiter),
             ids::HOME_REFRESH | ids::FRIDGE_REFRESH => self.do_refresh(),
             ids::HOME_GOTO_SETTINGS => self.goto(Page::Settings),
 
@@ -2318,7 +2292,8 @@ impl App {
         }
         match self.page {
             Page::Home => self.page_home(ui, page_area),
-            Page::Game => self.page_game(ui, page_area),
+            Page::Fridge => self.page_fridge(ui, page_area),
+            Page::Limiter => self.page_limiter(ui, page_area),
             Page::Process => self.page_process(ui, page_area),
             Page::Macros => self.page_macros(ui, ctx, page_area),
             Page::Settings => self.page_settings(ui, page_area),
@@ -2383,14 +2358,15 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let items: [(u64, &str, &str, Page); 5] = [
+        let items: [(u64, &str, &str, Page); 6] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
-            (ids::NAV_GAME, "gamepad", "游戏", Page::Game),
+            (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
+            (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
             (ids::NAV_PROCESS, "cpu", "进程", Page::Process),
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let tw = rect.width() / 5.0;
+        let tw = rect.width() / 6.0;
         for (i, (id, icon, label, page)) in items.iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 4.0),
