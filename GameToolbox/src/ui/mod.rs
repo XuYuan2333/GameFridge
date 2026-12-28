@@ -57,7 +57,6 @@ pub mod ids {
     pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
     pub const SET_EXIT: u64 = 44;
     pub const SET_HOTKEY_PANEL_PAD: u64 = 45;
-    pub const SET_DISPLAY: u64 = 46;
     pub const SET_ANIMATIONS: u64 = 47;
 
     // ---- 宏磁贴页 ----
@@ -133,7 +132,18 @@ pub mod ids {
     pub const MACRO_MOUSE_OPT_BASE: u64 = 0x3A00_0000;
     pub const MACRO_TOOL_OPT_BASE: u64 = 0x3B00_0000;
     pub const MACRO_FPS_PRESET_BASE: u64 = 0x3C00_0000;
+    pub const SET_DISPLAY_BASE: u64 = 0x5400_0000;
 
+    pub fn display_card(idx: usize) -> u64 {
+        SET_DISPLAY_BASE + idx as u64
+    }
+    pub fn display_idx(id: u64) -> Option<usize> {
+        if id >= SET_DISPLAY_BASE && id < SET_DISPLAY_BASE + 0x100 {
+            Some((id - SET_DISPLAY_BASE) as usize)
+        } else {
+            None
+        }
+    }
     pub fn macro_tile(id: u64) -> u64 {
         MACRO_TILE_BASE + id
     }
@@ -2346,32 +2356,32 @@ impl App {
                     self.limiter.remember_target_fps(target.as_ref());
                 }
             }
-            ids::SET_DISPLAY => {
+            _ if ids::display_idx(id).is_some() => {
+                let idx = ids::display_idx(id).unwrap_or(0);
                 let displays = native::list_displays();
                 if displays.len() <= 1 {
                     self.toast("仅检测到 1 台显示器", false);
-                } else {
+                } else if let Some(next) = displays.get(idx).cloned() {
                     let stored = self.settings.panel_display.trim().to_string();
-                    let cur = displays
-                        .iter()
-                        .position(|d| !stored.is_empty() && d.device.eq_ignore_ascii_case(&stored))
-                        .or_else(|| displays.iter().position(|d| d.primary))
-                        .unwrap_or(0);
-                    let next = displays[(cur + 1) % displays.len()].clone();
-                    self.settings.panel_display = if next.primary {
+                    let new_stored = if next.primary {
                         String::new()
                     } else {
                         next.device.clone()
                     };
-                    self.settings.save();
-                    if self.visible && !self.closing && !self.splash_mode && self.hwnd != 0 {
-                        let (x, y, w, h) = self.panel_geometry();
-                        unsafe {
-                            native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, false);
+                    let same = stored.is_empty() == new_stored.is_empty()
+                        && (stored.is_empty() || stored.eq_ignore_ascii_case(&new_stored));
+                    if !same {
+                        self.settings.panel_display = new_stored;
+                        self.settings.save();
+                        if self.visible && !self.closing && !self.splash_mode && self.hwnd != 0 {
+                            let (x, y, w, h) = self.panel_geometry();
+                            unsafe {
+                                native::show_panel_window(self.hwnd as native::HWND, x, y, w, h, false);
+                            }
                         }
+                        self.toast(format!("面板已切换到 {}", next.label), false);
+                        ctx.request_repaint();
                     }
-                    self.toast(format!("面板已切换到 {}", next.label), false);
-                    ctx.request_repaint();
                 }
             }
             ids::LIMIT_REMEMBER => {

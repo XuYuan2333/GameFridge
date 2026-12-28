@@ -1057,7 +1057,37 @@ impl App {
             Pos2::new(outer.right(), outer.bottom() - 50.0),
         );
         let view_h = viewport.height();
-        let total_h = 528.0f32;
+        // 显示器选择：直接列出每块屏幕的示意图卡片，点击选中（不再单行循环切换）
+        const OPEN_H: f32 = 120.0;
+        const CARD_GAP: f32 = 6.0;
+        const BEH_TOP: f32 = OPEN_H + CARD_GAP;
+        const BEH_H: f32 = 150.0;
+        const DISP_TOP: f32 = BEH_TOP + BEH_H + CARD_GAP;
+        const DISP_HEADER: f32 = 40.0;
+        const DISP_CARD_H: f32 = 92.0;
+        const DISP_CARD_GAP: f32 = 8.0;
+        const DISP_PAD: f32 = 8.0;
+        let displays = native::list_displays();
+        let stored_disp = self.settings.panel_display.trim().to_string();
+        let selected_disp = displays
+            .iter()
+            .position(|d| {
+                if stored_disp.is_empty() {
+                    d.primary
+                } else {
+                    d.device.eq_ignore_ascii_case(&stored_disp)
+                }
+            })
+            .or_else(|| displays.iter().position(|d| d.primary))
+            .unwrap_or(0);
+        let disp_n = displays.len().max(1);
+        let disp_rows = (disp_n + 1) / 2;
+        let disp_grid_h = disp_rows as f32 * DISP_CARD_H
+            + (disp_rows as f32 - 1.0).max(0.0) * DISP_CARD_GAP;
+        let disp_h = DISP_HEADER + disp_grid_h + DISP_PAD;
+        let pause_top = DISP_TOP + disp_h + CARD_GAP;
+        let update_top = pause_top + 96.0 + CARD_GAP;
+        let total_h = update_top + 96.0;
         let track = Rect::from_min_max(
             Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
             Pos2::new(outer.right(), viewport.bottom() - 2.0),
@@ -1065,25 +1095,30 @@ impl App {
         let scroll_enabled = self.vk_modal.is_none() && self.recording.is_none();
         if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
             if let Some(cur) = self.nav.current() {
-                let focus_y = match cur {
-                    ids::SET_HOTKEY_PANEL_KEY | ids::SET_HOTKEY_PANEL_VK => Some(6.0f32),
-                    ids::SET_HOTKEY_PANEL_PAD => Some(58.0f32),
-                    ids::SET_ANIMATIONS => Some(130.0f32),
-                    ids::LIMIT_REMEMBER => Some(178.0f32),
-                    ids::SET_AUTOSTART => Some(226.0f32),
-                    ids::SET_DISPLAY => Some(274.0f32),
-                    ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => Some(334.0f32),
-                    ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some(379.0f32),
-                    ids::SET_AUTO_UPDATE => Some(436.0f32),
-                    ids::SET_UPDATE_ACTION => Some(481.0f32),
+                let focus_target = match cur {
+                    ids::SET_HOTKEY_PANEL_KEY | ids::SET_HOTKEY_PANEL_VK => Some((6.0f32, 46.0f32)),
+                    ids::SET_HOTKEY_PANEL_PAD => Some((58.0f32, 46.0f32)),
+                    ids::SET_ANIMATIONS => Some((BEH_TOP + 4.0, 46.0)),
+                    ids::LIMIT_REMEMBER => Some((BEH_TOP + 52.0, 46.0)),
+                    ids::SET_AUTOSTART => Some((BEH_TOP + 100.0, 46.0)),
+                    _ if ids::display_idx(cur).is_some() => {
+                        let i = ids::display_idx(cur).unwrap_or(0).min(disp_n - 1);
+                        let row = i / 2;
+                        let top = DISP_TOP + DISP_HEADER + row as f32 * (DISP_CARD_H + DISP_CARD_GAP);
+                        Some((top, DISP_CARD_H + 8.0))
+                    }
+                    ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => Some((pause_top + 4.0, 46.0)),
+                    ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some((pause_top + 49.0, 46.0)),
+                    ids::SET_AUTO_UPDATE => Some((update_top + 4.0, 46.0)),
+                    ids::SET_UPDATE_ACTION => Some((update_top + 49.0, 46.0)),
                     _ => None,
                 };
-                if let Some(top) = focus_y {
+                if let Some((top, h)) = focus_target {
                     let max_scroll = (total_h - view_h).max(0.0);
                     if top < self.scroll_settings {
                         self.scroll_settings = top;
-                    } else if top + 46.0 > self.scroll_settings + view_h {
-                        self.scroll_settings = (top + 46.0 - view_h).clamp(0.0, max_scroll);
+                    } else if top + h > self.scroll_settings + view_h {
+                        self.scroll_settings = top + h - view_h;
                     }
                     self.scroll_settings = self.scroll_settings.clamp(0.0, max_scroll);
                 }
@@ -1110,7 +1145,7 @@ impl App {
         let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键（手柄只保留一套） ----------
-        let open_card = Rect::from_min_size(body.min, egui::vec2(cw, 120.0));
+        let open_card = Rect::from_min_size(body.min, egui::vec2(cw, OPEN_H));
         panel_card(&p, open_card, CARD2, BORDER);
         let r1 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 6.0), egui::vec2(cw - 16.0, 50.0));
         let r2 = Rect::from_min_size(Pos2::new(open_card.left() + 8.0, open_card.top() + 58.0), egui::vec2(cw - 16.0, 50.0));
@@ -1152,10 +1187,10 @@ impl App {
             self.pending_actions.push(ids::SET_HOTKEY_PANEL_PAD);
         }
 
-        // ---------- 外观与行为：动画 / 自动恢复锁帧 / 开机自启 / 显示屏幕 ----------
+        // ---------- 外观与行为：动画 / 自动恢复锁帧 / 开机自启 ----------
         let beh_card = Rect::from_min_size(
-            Pos2::new(body.left(), open_card.bottom() + 6.0),
-            egui::vec2(cw, 198.0),
+            Pos2::new(body.left(), open_card.bottom() + CARD_GAP),
+            egui::vec2(cw, BEH_H),
         );
         panel_card(&p, beh_card, CARD2, BORDER);
         let row = |i: usize| {
@@ -1201,66 +1236,146 @@ impl App {
             self.pending_actions.push(ids::SET_AUTOSTART);
         }
 
-        // 4) 显示屏幕：点击循环切换面板所在显示器
-        let g6 = row(3);
-        let row6_resp = ui.interact(g6, Id::new(ids::SET_DISPLAY), Sense::click());
-        let focused6 = self.nav.register(ids::SET_DISPLAY, g6);
-        let hovered6 = row6_resp.hovered() && !blocked;
-        let ptr_in6 = ui
-            .ctx()
-            .pointer_interact_pos()
-            .map(|pos| viewport.contains(pos))
-            .unwrap_or(false);
-        if row6_resp.clicked() && !blocked && ptr_in6 {
-            self.nav.focus(ids::SET_DISPLAY);
-            self.pending_actions.push(ids::SET_DISPLAY);
-        }
-        p.rect(
-            g6,
-            Rounding::same(9.0),
-            if hovered6 { CARD_HOVER } else { Color32::TRANSPARENT },
-            Stroke::new(1.0_f32, if focused6 { FOCUS_BORDER } else { BORDER }),
+        // ---------- 显示屏幕：列出各显示器的示意图卡片，点击直接选择面板所在屏幕 ----------
+        let disp_card = Rect::from_min_size(
+            Pos2::new(body.left(), beh_card.bottom() + CARD_GAP),
+            egui::vec2(cw, disp_h),
         );
-        let gi6 = Rect::from_min_size(Pos2::new(g6.left() + 10.0, g6.top() + 7.0), egui::vec2(30.0, 30.0));
+        panel_card(&p, disp_card, CARD2, BORDER);
+        let gi6 = Rect::from_min_size(
+            Pos2::new(disp_card.left() + 10.0, disp_card.top() + 7.0),
+            egui::vec2(26.0, 26.0),
+        );
         p.rect_filled(gi6, Rounding::same(8.0), PURPLE_BG);
-        draw_icon(&p, "window", gi6.center(), 7.3, PURPLE, 1.8);
-        p.text(Pos2::new(g6.left() + 48.0, g6.center().y), Align2::LEFT_CENTER, "显示屏幕", bold(12.5), TEXT);
-        let displays = native::list_displays();
-        let stored_disp = self.settings.panel_display.trim().to_string();
-        let cur_label = displays
-            .iter()
-            .find(|d| {
-                if stored_disp.is_empty() {
-                    d.primary
-                } else {
-                    d.device.eq_ignore_ascii_case(&stored_disp)
-                }
-            })
-            .map(|d| d.label.clone())
-            .unwrap_or_else(|| "主屏".to_string());
-        let arrow_x = g6.right() - 20.0;
-        draw_icon(
-            &p,
-            "chevron_right",
-            Pos2::new(arrow_x, g6.center().y),
-            5.2,
-            if hovered6 { TEXT } else { TEXT3 },
-            1.7,
+        draw_icon(&p, "window", gi6.center(), 6.4, PURPLE, 1.7);
+        p.text(
+            Pos2::new(disp_card.left() + 44.0, disp_card.top() + 20.0),
+            Align2::LEFT_CENTER,
+            "显示屏幕",
+            bold(12.5),
+            TEXT,
         );
-        text_elided(
-            &p,
-            Pos2::new(g6.left() + 48.0, g6.center().y),
-            Align2::RIGHT_CENTER,
-            &cur_label,
-            prop(11.2),
-            if hovered6 { TEXT } else { TEXT2 },
-            (arrow_x - 10.0 - (g6.left() + 48.0)).max(80.0),
-        );
-        focus_ring(ui, &p, ids::SET_DISPLAY, g6, 9.0, focused6);
+
+        let grid_top = disp_card.top() + DISP_HEADER;
+        let inner_left = disp_card.left() + 8.0;
+        let inner_w = cw - 16.0;
+        let col_w = ((inner_w - DISP_CARD_GAP) * 0.5).max(120.0);
+        if displays.is_empty() {
+            p.text(
+                Pos2::new(disp_card.center().x, grid_top + DISP_CARD_H * 0.5),
+                Align2::CENTER_CENTER,
+                "未检测到显示器",
+                prop(11.5),
+                TEXT2,
+            );
+        }
+        for (i, d) in displays.iter().enumerate() {
+            let row = i / 2;
+            let col = i % 2;
+            let row_count = (displays.len() - row * 2).min(2);
+            let row_w = row_count as f32 * col_w + (row_count as f32 - 1.0) * DISP_CARD_GAP;
+            let row_x = inner_left + ((inner_w - row_w) * 0.5).max(0.0);
+            let card = Rect::from_min_size(
+                Pos2::new(
+                    row_x + col as f32 * (col_w + DISP_CARD_GAP),
+                    grid_top + row as f32 * (DISP_CARD_H + DISP_CARD_GAP),
+                ),
+                egui::vec2(col_w, DISP_CARD_H),
+            );
+            let id = ids::display_card(i);
+            let resp = ui.interact(card, Id::new(id), Sense::click());
+            let focused = self.nav.register(id, card);
+            let hovered = resp.hovered() && !blocked;
+            let ptr_in = ui
+                .ctx()
+                .pointer_interact_pos()
+                .map(|pos| viewport.contains(pos))
+                .unwrap_or(false);
+            if resp.clicked() && !blocked && ptr_in {
+                self.nav.focus(id);
+                self.pending_actions.push(id);
+            }
+            let selected = i == selected_disp;
+            let hover_t = anim_bool(ui.ctx(), Id::new(("display_hover", i)), hovered, 0.10);
+            let sel_t = anim_bool(ui.ctx(), Id::new(("display_sel", i)), selected, 0.16);
+            let fill = mix(mix(CARD, CARD_HOVER, hover_t), PURPLE, 0.14 * sel_t);
+            let stroke = mix(mix(BORDER, BORDER_LIGHT, hover_t), PURPLE, sel_t);
+            p.rect(card, Rounding::same(10.0), fill, Stroke::new(1.0 + 0.5 * sel_t, stroke));
+
+            // 显示器示意图：按真实宽高比画屏幕 + 支架
+            let ratio = (d.width as f32 / d.height.max(1) as f32).clamp(1.0, 2.8);
+            let max_w = (col_w - 36.0).clamp(40.0, 64.0);
+            let max_h = 30.0f32;
+            let (sw, sh) = if ratio >= max_w / max_h {
+                (max_w, max_w / ratio)
+            } else {
+                (max_h * ratio, max_h)
+            };
+            let stand_h = 5.0;
+            let frame_c = Pos2::new(card.center().x, card.top() + 24.0 - stand_h * 0.5);
+            let frame = Rect::from_center_size(frame_c, egui::vec2(sw + 5.0, sh + 5.0));
+            p.rect(
+                frame,
+                Rounding::same(3.0),
+                mix(CARD3, PURPLE_BG, 0.25 * sel_t),
+                Stroke::new(1.2 + 0.3 * sel_t, mix(BORDER_LIGHT, PURPLE, sel_t)),
+            );
+            let screen = frame.shrink(2.2);
+            p.rect_filled(
+                screen,
+                Rounding::same(1.4),
+                mix(mix(BG_TOP, CARD3, 0.55), PURPLE, 0.18 * sel_t),
+            );
+            // 屏幕内一点高光，让示意图不显得死板
+            let glint = Rect::from_min_size(
+                Pos2::new(screen.left() + 2.5, screen.top() + 2.2),
+                egui::vec2((screen.width() * 0.34).max(5.0), 1.8),
+            );
+            p.rect_filled(glint, Rounding::same(0.9), alpha(TEXT, 34));
+            let stand_col = mix(BORDER_LIGHT, PURPLE, sel_t);
+            let neck = Rect::from_center_size(
+                Pos2::new(card.center().x, frame.bottom() + 2.2),
+                egui::vec2(7.0, 4.0),
+            );
+            p.rect_filled(neck, Rounding::same(1.0), alpha(stand_col, 200));
+            let base = Rect::from_center_size(
+                Pos2::new(card.center().x, frame.bottom() + 4.8),
+                egui::vec2(23.0, 2.2),
+            );
+            p.rect_filled(base, Rounding::same(1.1), alpha(stand_col, 220));
+
+            let name = if d.primary {
+                "主屏".to_string()
+            } else {
+                format!("显示器 {}", i + 1)
+            };
+            p.text(
+                Pos2::new(card.center().x, card.top() + 62.0),
+                Align2::CENTER_CENTER,
+                &name,
+                bold(11.8),
+                if selected { TEXT } else { TEXT2 },
+            );
+            p.text(
+                Pos2::new(card.center().x, card.top() + 77.5),
+                Align2::CENTER_CENTER,
+                format!("{}×{}", d.width, d.height),
+                prop(9.4),
+                TEXT3,
+            );
+
+            if sel_t > 0.02 {
+                let a = (sel_t * 255.0) as u8;
+                let badge = Pos2::new(card.right() - 13.0, card.top() + 13.0);
+                p.circle_filled(badge, 7.5, alpha(PURPLE, a));
+                draw_icon(&p, "check", badge, 3.2, alpha(Color32::WHITE, a), 1.6);
+            }
+            focus_ring(ui, &p, id, card, 10.0, focused);
+        }
 
         // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------
         let pause_card = Rect::from_min_size(
-            Pos2::new(body.left(), beh_card.bottom() + 6.0),
+            Pos2::new(body.left(), disp_card.bottom() + CARD_GAP),
             egui::vec2(cw, 96.0),
         );
         panel_card(&p, pause_card, CARD2, BORDER);
@@ -1301,7 +1416,7 @@ impl App {
 
         // ---------- 自动更新 / 软件更新 ----------
         let update_card = Rect::from_min_size(
-            Pos2::new(body.left(), pause_card.bottom() + 6.0),
+            Pos2::new(body.left(), pause_card.bottom() + CARD_GAP),
             egui::vec2(cw, 96.0),
         );
         panel_card(&p, update_card, CARD2, BORDER);

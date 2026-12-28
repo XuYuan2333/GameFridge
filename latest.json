@@ -1,9 +1,9 @@
 {
-  "version": "0.12.1",
+  "version": "0.12.2",
   "asset": "GameToolbox.exe",
-  "sha256": "6be112b697cf4a68005041d9e24d526a22fef0b1d6cdfdca42718638858693d3",
-  "size": 4008960,
-  "tag": "v0.12.1",
-  "notes": "代码审查修复：锁帧自动恢复不再对已退出进程误注入；磁贴工具箱动作与键鼠/延迟严格保序；帧率弹窗预设随刷新率动态不重复；弹窗隐藏按钮生效、输入限长；触屏轻点不再被吞；进程已记忆筛选禁用排序并清理惯性；跨 DPI 显示器自动贴齐面板；休眠遮罩覆盖所选显示器",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.12.1"
+  "sha256": "cdb327662a0f261e7b494d4e3eee73302b156d7cbfce5df63f64c644bcfdfe51",
+  "size": 4014080,
+  "tag": "v0.12.2",
+  "notes": "显示屏幕选择优化：设置页改为独立卡片，按真实宽高比列出每台显示器示意图，点击卡片直接切换面板所在屏幕并持久化；修复旧单行右侧文字错位，多屏两列自动换行，设置页滚动与焦点滚入同步适配",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.12.2"
 }
