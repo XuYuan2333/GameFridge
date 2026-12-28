@@ -1,9 +1,9 @@
 {
-  "version": "0.10.1",
+  "version": "0.10.2",
   "asset": "GameToolbox.exe",
-  "sha256": "c0e993c25fc44dc35937569d988ddea501626423556dff3cf0471788f422473c",
-  "size": 3780096,
-  "tag": "v0.10.1",
-  "notes": "动态锁帧挡位（按屏幕刷新率 30–刷新率）+ 设置页自动更新（多线路加速 + SHA-256 校验 + 重启替换）",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.10.1"
+  "sha256": "e2e2392601ae91751403e47312f3f3b7dd2d13e32ee3c7ff6cb992bf99d795cf",
+  "size": 3787776,
+  "tag": "v0.10.2",
+  "notes": "CPU 核心控制改为实时读取本机物理核拓扑：档位按实际核心数动态生成（最多 8 列自动换行），每 3 秒重读并在拓扑变化时自动收口 / 重新应用亲和性",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.10.2"
 }

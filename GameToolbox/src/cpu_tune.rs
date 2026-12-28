@@ -1,5 +1,5 @@
 //! CPU 核心控制（无驱动，仅进程亲和性）：
-//!   - 把游戏限制在指定数量的物理核（同核 SMT 成对保留），核心数量 1–8 可调；
+//!   - 把游戏限制在指定数量的物理核（同核 SMT 成对保留），核心档位按本机实际物理核动态生成；
 //!   - 不修改 Windows 电源方案、不碰频率、不注入进程；
 //!   - 按游戏 exe 持久化核心数量到 cpu.json，游戏切换 / 退出 / 冻结时恢复；
 //!   - 亲和性应用与周期维持全部丢到后台工作线程，界面线程只做轻量读取与状态展示。
@@ -11,8 +11,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// 核心数量手动可选范围 8 到 1，不超过本机物理核心数。
-pub const MAX_CORE_SELECT: u8 = 8;
+/// 旧式进程亲和性掩码是 usize（x64 为 64 位），单个处理器组最多 64 个逻辑处理器。
+const MAX_AFFINITY_BITS: usize = 64;
+/// 重新读取 CPU 拓扑的间隔：运行期 CPU 核心变化（如系统配置改变）时自动跟随。
+const TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -65,6 +67,17 @@ fn norm_key(s: &str) -> String {
     s.trim().replace('/', "\\").to_lowercase()
 }
 
+/// 读取当前系统物理核掩码：最多 64 个逻辑处理器（与旧式进程亲和性掩码宽度一致），至少 1 核。
+fn read_topology() -> Vec<u64> {
+    let mut physical = native::physical_core_masks();
+    physical.retain(|m| *m != 0);
+    physical.truncate(MAX_AFFINITY_BITS);
+    if physical.is_empty() {
+        physical.push(1);
+    }
+    physical
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JobKind {
     User,
@@ -88,6 +101,7 @@ struct CoreDone {
 pub struct CpuTune {
     store: CpuStore,
     physical: Vec<u64>,
+    last_topology_at: Instant,
     target_pid: u32,
     target_exe: String,
     suspended_pid: u32,
@@ -134,10 +148,7 @@ impl CpuTune {
             store.original_scheme.clear();
             store.save();
         }
-        let mut physical = native::physical_core_masks();
-        if physical.len() > 64 {
-            physical.truncate(64);
-        }
+        let physical = read_topology();
         let (job_tx, job_rx) = mpsc::channel::<CoreJob>();
         let (done_tx, done_rx) = mpsc::channel::<CoreDone>();
         let spawned = thread::Builder::new()
@@ -160,6 +171,7 @@ impl CpuTune {
         Self {
             store,
             physical,
+            last_topology_at: Instant::now(),
             target_pid: 0,
             target_exe: String::new(),
             suspended_pid: 0,
@@ -180,11 +192,31 @@ impl CpuTune {
     }
 
     pub fn all_cores(&self) -> u8 {
-        self.physical.len().clamp(1, 255) as u8
+        self.physical.len().clamp(1, MAX_AFFINITY_BITS) as u8
     }
 
     fn clamp_cores(&self, cores: u8) -> u8 {
         cores.clamp(1, self.all_cores().max(1))
+    }
+
+    /// 重新读取本机物理核拓扑；返回是否发生变化。
+    fn refresh_topology(&mut self) -> bool {
+        self.last_topology_at = Instant::now();
+        let old_all = self.all_cores();
+        let fresh = read_topology();
+        if fresh == self.physical {
+            return false;
+        }
+        let was_all = self.session_cores >= old_all;
+        self.physical = fresh;
+        let all = self.all_cores();
+        // 原方案是“全部核心”时跟随新拓扑；原方案是限制核心时按新核心数重新收口。
+        self.session_cores = if was_all {
+            all
+        } else {
+            self.session_cores.min(all).max(1)
+        };
+        true
     }
 
     /// 目标游戏当前选择的核心数（未接入时读取已保存方案，默认全部物理核）。
@@ -246,6 +278,15 @@ impl CpuTune {
         mask as usize
     }
 
+    /// 恢复目标进程原始亲和性时，剔除当前系统拓扑里不存在的位。
+    fn restore_mask(&self) -> usize {
+        let all = self.all_mask();
+        self.orig_affinity
+            .map(|m| m & all)
+            .filter(|m| *m != 0)
+            .unwrap_or(all)
+    }
+
     fn send_job(&self, pid: u32, mask: usize, kind: JobKind) -> bool {
         if pid == 0 || mask == 0 {
             return false;
@@ -282,7 +323,8 @@ impl CpuTune {
             .iter()
             .filter(|m| (**m as usize & mask) != 0)
             .count() as u8;
-        let mut ids: Vec<u32> = (0..64u32).filter(|b| mask & (1usize << b) != 0).collect();
+        let mut ids: Vec<u32> =
+            (0..usize::BITS).filter(|b| mask & (1usize << b) != 0).collect();
         ids.sort_unstable();
         let mut parts: Vec<String> = Vec::new();
         let mut i = 0usize;
@@ -327,7 +369,7 @@ impl CpuTune {
     fn stop_session(&mut self) {
         let pid = self.target_pid;
         if pid != 0 {
-            let restore_mask = self.orig_affinity.unwrap_or_else(|| self.all_mask());
+            let restore_mask = self.restore_mask();
             if restore_mask != 0 {
                 // 恢复原亲和性同样放到后台线程，不阻塞切页 / 游戏退出
                 self.send_job(pid, restore_mask, JobKind::Restore);
@@ -347,6 +389,8 @@ impl CpuTune {
     }
 
     fn attach(&mut self, t: &WindowEntry) {
+        // 接入新游戏前重新读一次实际物理核，保证档位与当前机器一致。
+        self.refresh_topology();
         let all = self.all_cores();
         let cores = self
             .store
@@ -391,7 +435,7 @@ impl CpuTune {
 
         if cores >= all {
             // 恢复完整物理核（保留当前进程亲和的原始上限）
-            let mask = self.orig_affinity.unwrap_or_else(|| self.all_mask());
+            let mask = self.restore_mask();
             let _ = self.send_job(t.pid, mask, JobKind::User);
         } else {
             if self.orig_affinity.is_none() {
@@ -401,7 +445,12 @@ impl CpuTune {
             let _ = self.send_job(t.pid, mask, JobKind::User);
         }
         self.last_enforce_at = Instant::now();
-        self.notify(format!("已限制为 {} 核", cores), false);
+        let msg = if cores >= all {
+            format!("已恢复全部 {} 核", cores)
+        } else {
+            format!("已限制为 {} 核", cores)
+        };
+        self.notify(msg, false);
     }
 
     /// 每帧由 UI 轻调用：没有目标时自动复原；目标切换 / 冻结时恢复；其余时间异步维持亲和性。
@@ -435,6 +484,24 @@ impl CpuTune {
             return;
         }
         let now = Instant::now();
+        // 运行期每 3 秒重读一次物理核拓扑；若核心数变化，自动重新应用/恢复亲和性。
+        if now.duration_since(self.last_topology_at) >= TOPOLOGY_REFRESH_INTERVAL
+            && self.refresh_topology()
+        {
+            let all = self.all_cores();
+            let mask = if self.session_cores < all {
+                self.core_mask(self.session_cores)
+            } else {
+                self.restore_mask()
+            };
+            self.reassert_noticed = false;
+            self.last_enforce_at = now;
+            self.enforce_inflight = true;
+            if !self.send_job(self.target_pid, mask, JobKind::Enforce) {
+                self.enforce_inflight = false;
+            }
+            self.refresh_live();
+        }
         if now.duration_since(self.last_live_at) >= Duration::from_millis(450) {
             self.refresh_live();
         }
@@ -461,7 +528,7 @@ impl CpuTune {
         // 退出工具箱时必须同步恢复一次，保证工作线程先于本进程结束也不会把游戏留在限制核心状态
         let pid = self.target_pid;
         if pid != 0 {
-            let restore_mask = self.orig_affinity.unwrap_or_else(|| self.all_mask());
+            let restore_mask = self.restore_mask();
             if restore_mask != 0 {
                 let _ = native::set_process_affinity_all_threads(pid, restore_mask);
             }

@@ -2,9 +2,6 @@
 use super::theme::*;
 use super::widgets::*;
 use super::*;
-use crate::cpu_tune::{
-    MAX_CORE_SELECT,
-};
 use crate::monitor::Monitor;
 use crate::store::{fps_presets_for_refresh, HOLD_SECS_MAX, HOLD_SECS_MIN, MAX_FPS, MIN_FPS, SLEEP_WAIT_MAX, SLEEP_WAIT_MIN};
 use crate::updater::UpdateState;
@@ -594,12 +591,20 @@ impl App {
             }
         }
 
-        // CPU 核心控制（并入冰箱页）：核心数 8–1 手动选择 + 实时生效核心
-        let cpu_card = Rect::from_min_size(Pos2::new(body.left(), card.bottom() + 10.0), egui::vec2(cw, 86.0));
+        // CPU 核心控制（并入冰箱页）：按本机实际物理核动态生成档位（最多 8 列，自动换行）
+        let all_cores = self.cpu_tune.all_cores().max(1);
+        let core_count = all_cores as usize;
+        let core_cols_n = core_count.min(8).max(1);
+        let core_rows = (core_count + core_cols_n - 1) / core_cols_n;
+        let core_cols = core_cols_n as f32;
+        let cpu_card_h = 42.0 + core_rows as f32 * 44.0;
+        let cpu_card = Rect::from_min_size(
+            Pos2::new(body.left(), card.bottom() + 10.0),
+            egui::vec2(cw, cpu_card_h),
+        );
         panel_card(&p, cpu_card, CARD2, BORDER);
         let cpu_has_target = target.is_some() && !is_frozen && !fridge_busy;
         let sel_cores = self.cpu_tune.cores_for(target.as_ref());
-        let all_cores = self.cpu_tune.all_cores();
         let live_txt = self.cpu_tune.live_text();
         let live_color = if self.cpu_tune.is_limited() { BLUE } else { TEXT2 };
         p.text(Pos2::new(cpu_card.left() + 12.0, cpu_card.top() + 19.0), Align2::LEFT_CENTER, "CPU 核心", bold(12.2), TEXT2);
@@ -614,14 +619,20 @@ impl App {
                 (cw - 122.0).max(80.0),
             );
         }
-        let max_core = all_cores.min(crate::cpu_tune::MAX_CORE_SELECT).max(1);
-        let core_opts: Vec<u8> = (1..=max_core).rev().collect();
+        let core_opts: Vec<u8> = (1..=all_cores).rev().collect();
         let cgap = 4.0;
-        let ccw = (cw - 24.0 - cgap * (core_opts.len() as f32 - 1.0)) / core_opts.len() as f32;
+        let rgap = 4.0;
+        let tile_h = 40.0;
+        let ccw = (cw - 24.0 - cgap * (core_cols - 1.0)) / core_cols;
         for (i, c) in core_opts.iter().enumerate() {
+            let col = i % (core_cols as usize);
+            let row = i / (core_cols as usize);
             let r = Rect::from_min_size(
-                Pos2::new(cpu_card.left() + 12.0 + i as f32 * (ccw + cgap), cpu_card.top() + 34.0),
-                egui::vec2(ccw, 40.0),
+                Pos2::new(
+                    cpu_card.left() + 12.0 + col as f32 * (ccw + cgap),
+                    cpu_card.top() + 34.0 + row as f32 * (tile_h + rgap),
+                ),
+                egui::vec2(ccw, tile_h),
             );
             let cid = ids::cpu_core(*c);
             if choice_tile(

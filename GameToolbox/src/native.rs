@@ -2051,19 +2051,20 @@ extern "system" {
     ) -> BOOL;
 }
 
-/// 查询当前系统的物理核列表（每个物理核返回其包含的 SMT 逻辑处理器掩码集合）。
-/// 不依赖 WMI / 驱动；单处理器组（Win掌机均为 group 0）内最多 64 个逻辑处理器。
+/// 实时查询当前系统的物理核列表（每个物理核返回其包含的 SMT 逻辑处理器掩码集合）。
+/// 不依赖 WMI / 驱动；遍历 `RelationProcessorCore` 的所有处理器组记录，单处理器组
+/// （Win 掌机均在 group 0）内最多 64 个逻辑处理器。调用方可在运行期重复调用以感知拓扑变化。
 pub fn physical_core_masks() -> Vec<u64> {
     const RELATION_PROCESSOR_CORE: u32 = 0;
     let mut masks: Vec<u64> = Vec::new();
     unsafe {
         let mut len: u32 = 0;
-        GetLogicalProcessorInformationEx(
+        let _ = GetLogicalProcessorInformationEx(
             RELATION_PROCESSOR_CORE,
             std::ptr::null_mut(),
             &mut len,
         );
-        if len >= 8 && len < 1024 * 1024 {
+        if len >= 8 && len < 4 * 1024 * 1024 {
             let mut buf = vec![0u8; len as usize];
             if GetLogicalProcessorInformationEx(
                 RELATION_PROCESSOR_CORE,
@@ -2071,6 +2072,9 @@ pub fn physical_core_masks() -> Vec<u64> {
                 &mut len,
             ) != 0
             {
+                let mask_bytes = std::mem::size_of::<usize>();
+                // GROUP_AFFINITY = Mask(usize) + Group(u16) + Reserved[3](6 bytes)，按 usize 对齐。
+                let ga_stride = mask_bytes + 8;
                 let mut off = 0usize;
                 while off + 8 <= buf.len() {
                     let size = u32::from_le_bytes([
@@ -2085,17 +2089,24 @@ pub fn physical_core_masks() -> Vec<u64> {
                     // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX:
                     //   Relationship(4) + Size(4) + PROCESSOR_RELATIONSHIP:
                     //   Flags(1) + EfficiencyClass(1) + Reserved[20] + GroupCount(2)
-                    //   + GROUP_AFFINITY GroupMask[0] (Mask: usize, Group: u16, Reserved[3])
-                    if size >= 8 + 24 + 8 && off + 32 + std::mem::size_of::<usize>() <= buf.len() {
-                        let group_count = u16::from_le_bytes([buf[off + 30], buf[off + 31]]);
-                        if group_count >= 1 {
-                            let mut mask_bytes = [0u8; 8];
-                            let mb = std::mem::size_of::<usize>();
-                            mask_bytes[..mb].copy_from_slice(&buf[off + 32..off + 32 + mb]);
-                            let mask = usize::from_le_bytes(mask_bytes) as u64;
-                            let group = u16::from_le_bytes([buf[off + 32 + mb], buf[off + 32 + mb + 1]]);
+                    //   + GROUP_AFFINITY GroupMask[GroupCount]（相对记录头 +32 开始）
+                    if size >= 32 + ga_stride && off + 32 + ga_stride <= buf.len() {
+                        let group_count =
+                            u16::from_le_bytes([buf[off + 30], buf[off + 31]]) as usize;
+                        for gi in 0..group_count.min(64) {
+                            let ga = off + 32 + gi * ga_stride;
+                            if ga + ga_stride > off + size || ga + mask_bytes + 2 > buf.len() {
+                                break;
+                            }
+                            let mut bytes = [0u8; 8];
+                            bytes[..mask_bytes].copy_from_slice(&buf[ga..ga + mask_bytes]);
+                            let mask = usize::from_le_bytes(bytes) as u64;
+                            let group =
+                                u16::from_le_bytes([buf[ga + mask_bytes], buf[ga + mask_bytes + 1]]);
+                            // 旧式进程亲和性 API 只作用于 group 0；掌机与常规桌面均为单组。
                             if mask != 0 && group == 0 {
                                 masks.push(mask);
+                                break;
                             }
                         }
                     }
@@ -2104,12 +2115,12 @@ pub fn physical_core_masks() -> Vec<u64> {
             }
         }
         if masks.is_empty() {
-            // 兜底：用当前进程可见的处理器掩码把每个逻辑处理器当成独立核心（无 SMT 设备也正确）
+            // 兜底：用系统可见的处理器掩码把每个逻辑处理器当成独立核心
             let h = GetCurrentProcess();
             let mut pm: usize = 0;
             let mut sm: usize = 0;
             if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 {
-                let bits = pm as u64;
+                let bits = sm as u64;
                 for b in 0..64u32 {
                     if bits & (1u64 << b) != 0 {
                         masks.push(1u64 << b);
@@ -2118,7 +2129,9 @@ pub fn physical_core_masks() -> Vec<u64> {
             }
         }
     }
-    masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|m| (m.trailing_zeros(), *m));
     masks
 }
 
