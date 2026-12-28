@@ -1,20 +1,30 @@
-//! CPU 核心控制（无驱动，仅进程亲和性）：
-//!   - 把游戏限制在指定数量的物理核（同核 SMT 成对保留），核心档位按本机实际物理核动态生成；
-//!   - 不修改 Windows 电源方案、不碰频率、不注入进程；
-//!   - 按游戏 exe 持久化核心数量到 cpu.json，游戏切换 / 退出 / 冻结时恢复；
-//!   - 亲和性应用与周期维持全部丢到后台工作线程，界面线程只做轻量读取与状态展示。
-use crate::native::{self, WindowEntry};
+//! 进程 CPU 核心控制（无驱动，仅进程亲和性）：
+//!   - 按 exe 完整路径记忆核心数量（规则存 %LOCALAPPDATA%\GameToolbox\cpu.json）；
+//!   - 规则对该 exe 的所有运行中进程生效：启动工具箱后后台扫描自动套用，新进程出现自动套用；
+//!   - 限制的是「物理核」数量（同核 SMT 成对保留），核心档位按本机实际物理核动态生成；
+//!   - 清除规则或退出工具箱时恢复各进程原始亲和性；系统关键进程禁止限制；
+//!   - 进程枚举、亲和性应用与周期维持全部放在后台工作线程，界面线程只做轻量状态读取。
+use crate::native::{self, ProcessInfo};
 use crate::store;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// 旧式进程亲和性掩码是 usize（x64 为 64 位），单个处理器组最多 64 个逻辑处理器。
 const MAX_AFFINITY_BITS: usize = 64;
 /// 重新读取 CPU 拓扑的间隔：运行期 CPU 核心变化（如系统配置改变）时自动跟随。
 const TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+/// 已限制进程的周期性重设间隔：覆盖引擎新建线程 / 改写线程亲和性的情况。
+const REASSERT_INTERVAL: Duration = Duration::from_secs(4);
+/// 后台扫描节奏：进程页可见时更快，托盘隐藏时放慢以省电。
+const SCAN_INTERVAL_PAGE: Duration = Duration::from_secs(2);
+const SCAN_INTERVAL_PANEL: Duration = Duration::from_secs(3);
+const SCAN_INTERVAL_HIDDEN: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -47,11 +57,8 @@ impl CpuStore {
             let _ = fs::write(dir.join("cpu.json"), json);
         }
     }
-    fn find(&self, exe_path: &str) -> Option<&CpuProfile> {
-        let key = norm_key(exe_path);
-        self.profiles
-            .iter()
-            .find(|p| norm_key(&p.exe_path) == key)
+    fn find_key(&self, key: &str) -> Option<&CpuProfile> {
+        self.profiles.iter().find(|p| norm_key(&p.exe_path) == key)
     }
     fn upsert(&mut self, p: CpuProfile) {
         let key = norm_key(&p.exe_path);
@@ -61,10 +68,65 @@ impl CpuStore {
             self.profiles.push(p);
         }
     }
+    fn remove_key(&mut self, key: &str) -> bool {
+        let before = self.profiles.len();
+        self.profiles.retain(|p| norm_key(&p.exe_path) != key);
+        self.profiles.len() != before
+    }
 }
 
 fn norm_key(s: &str) -> String {
     s.trim().replace('/', "\\").to_lowercase()
+}
+
+fn display_name(path: &str) -> String {
+    let s = path.trim().trim_end_matches(['\\', '/']);
+    s.rsplit(['\\', '/']).next().unwrap_or(s).to_string()
+}
+
+fn stem_lower(name: &str) -> String {
+    let n = name.trim();
+    let lower = n.to_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .map(|s| s.to_string())
+        .unwrap_or(lower)
+}
+
+/// 系统关键进程 / 工具箱自身：禁止限制核心，避免把系统外壳或关键服务掐死。
+fn is_critical_name(name: &str) -> bool {
+    const CRITICAL: &[&str] = &[
+        "system",
+        "idle",
+        "registry",
+        "memcompression",
+        "smss",
+        "csrss",
+        "wininit",
+        "winlogon",
+        "services",
+        "lsass",
+        "svchost",
+        "dwm",
+        "explorer",
+        "fontdrvhost",
+        "sihost",
+        "taskhostw",
+        "ctfmon",
+        "conhost",
+        "spoolsv",
+        "gametoolbox",
+        "gamefridge",
+    ];
+    let stem = stem_lower(name);
+    CRITICAL.iter().any(|p| *p == stem)
+}
+
+fn is_critical_process(name: &str, pid: u32, own_pid: u32) -> bool {
+    if pid != 0 && (pid <= 4 || pid == own_pid) {
+        return true;
+    }
+    is_critical_name(name)
 }
 
 /// 读取当前系统物理核掩码：最多 64 个逻辑处理器（与旧式进程亲和性掩码宽度一致），至少 1 核。
@@ -78,49 +140,94 @@ fn read_topology() -> Vec<u64> {
     physical
 }
 
+/// 进程页列表行（当前运行中的进程 + 其规则 / 生效状态）。
+#[derive(Clone, Debug)]
+pub struct ProcessRow {
+    pub pid: u32,
+    /// 快照中的 exe 文件名（含 .exe）。
+    pub name: String,
+    /// 完整 exe 路径；无权限读取时为空。
+    pub exe_path: String,
+    pub memory: u64,
+    /// 按 exe 路径记忆的核心数（全部核心 = None，表示未限制 / 无规则）。
+    pub rule_cores: Option<u8>,
+    /// 当前已成功应用的核心数；未限制或未生效时为 None。
+    pub live_cores: Option<u8>,
+    /// 系统关键进程或工具箱自身。
+    pub protected: bool,
+}
+
+/// 「已记忆」规则行（含当前未运行的 exe）。
+#[derive(Clone, Debug)]
+pub struct RuleRow {
+    pub exe_path: String,
+    pub name: String,
+    pub cores: u8,
+    pub running: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JobKind {
     User,
-    Attach,
+    Auto,
     Enforce,
     Restore,
+    /// 退出时唤醒并结束工作线程，保证不会在同步恢复后再套用限制
+    Stop,
 }
 
 struct CoreJob {
     pid: u32,
     mask: usize,
+    cores: u8,
     kind: JobKind,
 }
 
 struct CoreDone {
     pid: u32,
+    cores: u8,
     kind: JobKind,
     result: Result<(), String>,
+}
+
+enum ScanCmd {
+    Scan,
+}
+
+struct ManagedProc {
+    orig_affinity: usize,
+    exe_key: String,
+    cores: u8,
+    applied: bool,
+    pending: bool,
+    last_job: Instant,
+    last_fail: Instant,
+    fail_count: u32,
 }
 
 pub struct CpuTune {
     store: CpuStore,
     physical: Vec<u64>,
     last_topology_at: Instant,
-    target_pid: u32,
-    target_exe: String,
-    suspended_pid: u32,
-    orig_affinity: Option<usize>,
-    session_cores: u8,
+    own_pid: u32,
+
     /// 后台亲和性工作线程（无锁竞争，UI 线程只发消息）
     job_tx: Option<Sender<CoreJob>>,
     done_rx: Receiver<CoreDone>,
-    enforce_inflight: bool,
-    last_enforce_at: Instant,
+    job_stop: Arc<AtomicBool>,
+    job_thread: Option<JoinHandle<()>>,
+    /// 后台进程扫描线程
+    scan_tx: Option<Sender<ScanCmd>>,
+    scan_done_rx: Receiver<Vec<ProcessInfo>>,
+    scan_inflight: bool,
+    scan_pending: bool,
+    last_scan_at: Instant,
 
-    // 实时生效状态
-    live_mask: usize,
-    live_cores: u8,
-    live_logical: u8,
-    live_cpus: String,
-    last_live_at: Instant,
-    reassert_noticed: bool,
-
+    /// 已施加限制的进程：PID → 原始亲和性 / 规则信息
+    managed: HashMap<u32, ManagedProc>,
+    snapshot: Vec<ProcessInfo>,
+    rows: Vec<ProcessRow>,
+    auto_fail_notified: HashSet<String>,
     toasts: Vec<(String, bool)>,
 }
 
@@ -149,46 +256,82 @@ impl CpuTune {
             store.save();
         }
         let physical = read_topology();
+        let all = physical.len().clamp(1, 255) as u8;
+        // 旧版可能保存过「全部核心」或已经失效的规则：清理掉，只保留真正限制物理核的规则。
+        let before = store.profiles.len();
+        store.profiles.retain(|p| {
+            !p.exe_path.trim().is_empty() && p.cores >= 1 && p.cores < all
+        });
+        if store.profiles.len() != before {
+            store.save();
+        }
+
         let (job_tx, job_rx) = mpsc::channel::<CoreJob>();
         let (done_tx, done_rx) = mpsc::channel::<CoreDone>();
-        let spawned = thread::Builder::new()
+        let job_stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = job_stop.clone();
+        let job_thread = thread::Builder::new()
             .name("cpu-affinity".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
+                    if job.kind == JobKind::Stop || stop_worker.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let result = native::set_process_affinity_all_threads(job.pid, job.mask)
                         .map(|_| ())
                         .map_err(|e| e);
                     let _ = done_tx.send(CoreDone {
                         pid: job.pid,
+                        cores: job.cores,
                         kind: job.kind,
                         result,
                     });
                 }
             })
+            .ok();
+        let job_spawned = job_thread.is_some();
+
+        let (scan_tx, scan_rx) = mpsc::channel::<ScanCmd>();
+        let (scan_done_tx, scan_done_rx) = mpsc::channel::<Vec<ProcessInfo>>();
+        let scan_spawned = thread::Builder::new()
+            .name("proc-scan".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok(ScanCmd::Scan) = scan_rx.recv() {
+                    let list = native::list_processes();
+                    if scan_done_tx.send(list).is_err() {
+                        break;
+                    }
+                }
+            })
             .is_ok();
-        let all = physical.len().clamp(1, 255) as u8;
-        Self {
+
+        let scan_tx = if scan_spawned { Some(scan_tx) } else { None };
+        let own_pid = unsafe { native::GetCurrentProcessId() };
+        let mut me = Self {
             store,
             physical,
             last_topology_at: Instant::now(),
-            target_pid: 0,
-            target_exe: String::new(),
-            suspended_pid: 0,
-            orig_affinity: None,
-            session_cores: all,
-            job_tx: if spawned { Some(job_tx) } else { None },
+            own_pid,
+            job_tx: if job_spawned { Some(job_tx) } else { None },
             done_rx,
-            enforce_inflight: false,
-            last_enforce_at: Instant::now(),
-            live_mask: 0,
-            live_cores: 0,
-            live_logical: 0,
-            live_cpus: String::new(),
-            last_live_at: Instant::now() - Duration::from_secs(2),
-            reassert_noticed: false,
+            job_stop,
+            job_thread,
+            scan_tx,
+            scan_done_rx,
+            scan_inflight: false,
+            scan_pending: false,
+            last_scan_at: Instant::now() - SCAN_INTERVAL_HIDDEN,
+            managed: HashMap::new(),
+            snapshot: Vec::new(),
+            rows: Vec::new(),
+            auto_fail_notified: HashSet::new(),
             toasts: Vec::new(),
-        }
+        };
+        // 启动后立即在后台扫描一次，让已记忆规则自动套用到正在运行的进程。
+        me.start_scan();
+        me
     }
 
     pub fn all_cores(&self) -> u8 {
@@ -199,58 +342,66 @@ impl CpuTune {
         cores.clamp(1, self.all_cores().max(1))
     }
 
-    /// 重新读取本机物理核拓扑；返回是否发生变化。
-    fn refresh_topology(&mut self) -> bool {
-        self.last_topology_at = Instant::now();
-        let old_all = self.all_cores();
-        let fresh = read_topology();
-        if fresh == self.physical {
-            return false;
-        }
-        let was_all = self.session_cores >= old_all;
-        self.physical = fresh;
+    /// 按 exe 路径取当前生效规则核数（全部核心 / 无规则返回 None）。
+    fn effective_cores_by_key(&self, key: &str) -> Option<u8> {
         let all = self.all_cores();
-        // 原方案是“全部核心”时跟随新拓扑；原方案是限制核心时按新核心数重新收口。
-        self.session_cores = if was_all {
-            all
-        } else {
-            self.session_cores.min(all).max(1)
-        };
-        true
+        self.store.find_key(key).and_then(|p| {
+            if p.cores >= 1 && p.cores < all {
+                Some(self.clamp_cores(p.cores))
+            } else {
+                None
+            }
+        })
     }
 
-    /// 目标游戏当前选择的核心数（未接入时读取已保存方案，默认全部物理核）。
-    pub fn cores_for(&self, target: Option<&WindowEntry>) -> u8 {
+    pub fn rule_for_exe(&self, exe_path: &str) -> Option<u8> {
+        if exe_path.trim().is_empty() {
+            return None;
+        }
+        self.effective_cores_by_key(&norm_key(exe_path))
+    }
+
+    /// 当前运行中的进程列表（按工作集从大到小）。
+    pub fn rows(&self) -> &[ProcessRow] {
+        &self.rows
+    }
+
+    /// 已记忆规则（含当前未运行的 exe）。
+    pub fn rules(&self) -> Vec<RuleRow> {
         let all = self.all_cores();
-        if let Some(t) = target {
-            if t.pid == self.target_pid && self.target_pid != 0 {
-                return self.session_cores;
-            }
-            if let Some(p) = self.store.find(&t.exe_path) {
-                if p.cores > 0 {
-                    return self.clamp_cores(p.cores);
+        let mut out: Vec<RuleRow> = self
+            .store
+            .profiles
+            .iter()
+            .filter_map(|p| {
+                if p.exe_path.trim().is_empty() || p.cores < 1 || p.cores >= all {
+                    return None;
                 }
-            }
-        }
-        all
-    }
-
-    /// 冰箱页实时状态行：实际生效的物理核 / 逻辑处理器列表。
-    pub fn live_text(&self) -> String {
-        if self.target_pid == 0 {
-            return String::new();
-        }
-        if self.live_mask == 0 {
-            return "读取中…".to_string();
-        }
-        if self.live_cpus.is_empty() {
-            return format!("生效 {} 核", self.live_cores);
-        }
-        format!("生效 {} 核 · {}", self.live_cores, self.live_cpus)
-    }
-
-    pub fn is_limited(&self) -> bool {
-        self.target_pid != 0 && self.session_cores < self.all_cores()
+                let key = norm_key(&p.exe_path);
+                let running = self
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        r.pid != 0
+                            && !r.exe_path.is_empty()
+                            && norm_key(&r.exe_path) == key
+                    })
+                    .count() as u32;
+                Some(RuleRow {
+                    exe_path: p.exe_path.clone(),
+                    name: display_name(&p.exe_path),
+                    cores: self.clamp_cores(p.cores),
+                    running,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.exe_path.cmp(&b.exe_path))
+        });
+        out
     }
 
     pub fn take_toasts(&mut self) -> Vec<(String, bool)> {
@@ -278,268 +429,536 @@ impl CpuTune {
         mask as usize
     }
 
-    /// 恢复目标进程原始亲和性时，剔除当前系统拓扑里不存在的位。
-    fn restore_mask(&self) -> usize {
+    /// 恢复原始亲和性时剔除当前系统拓扑里不存在的位。
+    fn restore_mask_for(&self, orig: Option<usize>) -> usize {
         let all = self.all_mask();
-        self.orig_affinity
-            .map(|m| m & all)
-            .filter(|m| *m != 0)
-            .unwrap_or(all)
+        orig.map(|m| m & all).filter(|m| *m != 0).unwrap_or(all)
     }
 
-    fn send_job(&self, pid: u32, mask: usize, kind: JobKind) -> bool {
+    fn send_job(&self, pid: u32, mask: usize, cores: u8, kind: JobKind) -> bool {
         if pid == 0 || mask == 0 {
             return false;
         }
         let Some(tx) = &self.job_tx else {
             return false;
         };
-        tx.send(CoreJob { pid, mask, kind }).is_ok()
+        tx.send(CoreJob {
+            pid,
+            mask,
+            cores,
+            kind,
+        })
+        .is_ok()
     }
 
-    fn refresh_live(&mut self) {
-        if self.target_pid == 0 {
-            self.live_mask = 0;
-            self.live_cores = 0;
-            self.live_logical = 0;
-            self.live_cpus.clear();
+    fn start_scan(&mut self) -> bool {
+        if self.scan_inflight {
+            self.scan_pending = true;
+            return false;
+        }
+        let Some(tx) = &self.scan_tx else {
+            return false;
+        };
+        match tx.send(ScanCmd::Scan) {
+            Ok(()) => {
+                self.scan_inflight = true;
+                self.scan_pending = false;
+                self.last_scan_at = Instant::now();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 立即请求一次后台进程扫描（进入进程页 / 点击刷新时调用）。
+    pub fn request_scan(&mut self) {
+        if self.scan_inflight {
+            self.scan_pending = true;
         } else {
-            self.live_mask = native::get_process_affinity(self.target_pid).unwrap_or(0);
-            let (c, l, list) = self.compute_mask_summary(self.live_mask);
-            self.live_cores = c;
-            self.live_logical = l;
-            self.live_cpus = list;
+            let _ = self.start_scan();
         }
-        self.last_live_at = Instant::now();
     }
 
-    fn compute_mask_summary(&self, mask: usize) -> (u8, u8, String) {
-        if mask == 0 {
-            return (0, 0, String::new());
-        }
-        let logical = mask.count_ones() as u8;
-        let cores = self
-            .physical
-            .iter()
-            .filter(|m| (**m as usize & mask) != 0)
-            .count() as u8;
-        let mut ids: Vec<u32> =
-            (0..usize::BITS).filter(|b| mask & (1usize << b) != 0).collect();
-        ids.sort_unstable();
-        let mut parts: Vec<String> = Vec::new();
-        let mut i = 0usize;
-        while i < ids.len() {
-            let start = ids[i];
-            let mut end = start;
-            while i + 1 < ids.len() && ids[i + 1] == end + 1 {
-                i += 1;
-                end = ids[i];
+    fn drain_scan(&mut self) {
+        let mut got_any = false;
+        loop {
+            match self.scan_done_rx.try_recv() {
+                Ok(list) => {
+                    self.scan_inflight = false;
+                    self.snapshot = list;
+                    self.reconcile();
+                    self.rebuild_rows();
+                    got_any = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.scan_inflight = false;
+                    self.scan_tx = None;
+                    self.scan_pending = false;
+                    break;
+                }
             }
-            if end > start {
-                parts.push(format!("{}-{}", start, end));
-            } else {
-                parts.push(format!("{}", start));
-            }
-            i += 1;
         }
-        (cores, logical, format!("CPU {}", parts.join(",")))
+        if got_any && self.scan_pending {
+            self.scan_pending = false;
+            let _ = self.start_scan();
+        }
     }
 
     fn drain_done(&mut self) {
         loop {
-            match self.done_rx.try_recv() {
-                Ok(done) => {
-                    if done.kind == JobKind::Enforce {
-                        self.enforce_inflight = false;
+            let done = match self.done_rx.try_recv() {
+                Ok(d) => d,
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            };
+            if done.kind == JobKind::Restore {
+                if !self.managed.contains_key(&done.pid) {
+                    if let Some(row) = self.rows.iter_mut().find(|r| r.pid == done.pid) {
+                        row.live_cores = None;
                     }
-                    if done.pid == self.target_pid && self.target_pid != 0 {
-                        self.refresh_live();
-                        if let Err(err) = done.result {
-                            if matches!(done.kind, JobKind::User | JobKind::Attach) {
-                                self.notify(format!("CPU 核心设置失败：{}", err), true);
+                }
+                continue;
+            }
+            let mut toast: Option<(String, bool)> = None;
+            let mut found = false;
+            if let Some(m) = self.managed.get_mut(&done.pid) {
+                found = true;
+                m.pending = false;
+                match &done.result {
+                    Ok(_) => {
+                        m.applied = true;
+                        m.cores = done.cores;
+                        m.fail_count = 0;
+                    }
+                    Err(e) => {
+                        m.applied = false;
+                        m.last_fail = Instant::now();
+                        m.fail_count = m.fail_count.saturating_add(1);
+                        match done.kind {
+                            JobKind::User => {
+                                toast = Some((format!("限制核心失败：{}", e), true));
                             }
+                            JobKind::Auto if m.fail_count == 1 => {
+                                toast = Some((format!("自动应用核心限制失败：{}", e), true));
+                            }
+                            _ => {}
                         }
                     }
                 }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+            if found {
+                if let Some(row) = self.rows.iter_mut().find(|r| r.pid == done.pid) {
+                    row.live_cores = if done.result.is_ok() {
+                        Some(done.cores)
+                    } else {
+                        None
+                    };
+                }
+                if let Some((t, e)) = toast {
+                    self.notify(t, e);
+                }
             }
         }
     }
 
-    fn stop_session(&mut self) {
-        let pid = self.target_pid;
-        if pid != 0 {
-            let restore_mask = self.restore_mask();
-            if restore_mask != 0 {
-                // 恢复原亲和性同样放到后台线程，不阻塞切页 / 游戏退出
-                self.send_job(pid, restore_mask, JobKind::Restore);
-            }
+    fn note_auto_fail(&mut self, key: &str, name: &str, cores: u8) {
+        let k = format!("{}|{}", key, cores);
+        if self.auto_fail_notified.insert(k) {
+            self.notify(
+                format!(
+                    "自动限制「{}」为 {} 核失败：无法打开进程（可能需要管理员权限）",
+                    name, cores
+                ),
+                true,
+            );
         }
-        self.target_pid = 0;
-        self.target_exe.clear();
-        self.orig_affinity = None;
-        self.session_cores = self.all_cores();
-        self.live_mask = 0;
-        self.live_cores = 0;
-        self.live_logical = 0;
-        self.live_cpus.clear();
-        self.enforce_inflight = false;
-        self.reassert_noticed = false;
-        self.last_live_at = Instant::now() - Duration::from_secs(2);
     }
 
-    fn attach(&mut self, t: &WindowEntry) {
-        // 接入新游戏前重新读一次实际物理核，保证档位与当前机器一致。
-        self.refresh_topology();
+    /// 根据最新进程快照与规则表，决定哪些进程需要施加 / 重设 / 恢复亲和性。
+    fn reconcile(&mut self) {
+        let entries: Vec<(u32, String, String)> = self
+            .snapshot
+            .iter()
+            .map(|p| (p.pid, p.name.clone(), p.exe_path.clone()))
+            .collect();
+        let own = self.own_pid;
         let all = self.all_cores();
-        let cores = self
-            .store
-            .find(&t.exe_path)
-            .map(|p| self.clamp_cores(p.cores))
-            .unwrap_or(all);
-        self.target_pid = t.pid;
-        self.target_exe = t.exe_path.clone();
-        self.orig_affinity = native::get_process_affinity(t.pid);
-        self.session_cores = cores;
-        self.reassert_noticed = false;
-        self.enforce_inflight = false;
-        self.last_enforce_at = Instant::now();
-        if cores < all {
-            let mask = self.core_mask(cores);
-            let _ = self.send_job(t.pid, mask, JobKind::Attach);
+
+        // 1) 已消失 / 规则已删除 / 变成受保护进程：恢复原始亲和性或直接移除记录
+        let mut drop_pids: Vec<u32> = Vec::new();
+        let mut restores: Vec<(u32, usize)> = Vec::new();
+        for (&pid, m) in self.managed.iter() {
+            let entry = entries.iter().find(|(p, _, _)| *p == pid);
+            let still_valid = entry
+                .map(|(_, name, path)| {
+                    !path.is_empty()
+                        && norm_key(path) == m.exe_key
+                        && !is_critical_process(name, pid, own)
+                })
+                .unwrap_or(false);
+            let has_rule = still_valid && self.effective_cores_by_key(&m.exe_key).is_some();
+            if !has_rule {
+                drop_pids.push(pid);
+                if still_valid {
+                    let mask = self.restore_mask_for(Some(m.orig_affinity));
+                    if mask != 0 {
+                        restores.push((pid, mask));
+                    }
+                }
+            }
         }
-        self.refresh_live();
+        for pid in drop_pids {
+            self.managed.remove(&pid);
+            if let Some(row) = self.rows.iter_mut().find(|r| r.pid == pid) {
+                row.live_cores = None;
+            }
+        }
+        for (pid, mask) in restores {
+            self.send_job(pid, mask, 0, JobKind::Restore);
+        }
+
+        // 2) 规则匹配：新进程接入并立即套用；已有进程在规则变化 / 周期到达时重设
+        let mut jobs: Vec<(u32, usize, u8, JobKind)> = Vec::new();
+        for (pid, name, path) in &entries {
+            if *pid == 0 || *pid == own || path.is_empty() {
+                continue;
+            }
+            if is_critical_process(name, *pid, own) {
+                continue;
+            }
+            let key = norm_key(path);
+            let Some(cores) = self.effective_cores_by_key(&key) else {
+                continue;
+            };
+            if cores >= all {
+                continue;
+            }
+            let want = self.core_mask(cores);
+            let now = Instant::now();
+            if let Some(m) = self.managed.get_mut(pid) {
+                if m.exe_key != key {
+                    continue;
+                }
+                let rule_changed = m.cores != cores;
+                let retry_ok = m.fail_count == 0
+                    || now.duration_since(m.last_fail) >= Duration::from_secs(10);
+                let due = !m.pending
+                    && (rule_changed
+                        || (now.duration_since(m.last_job) >= REASSERT_INTERVAL && retry_ok));
+                if due {
+                    m.cores = cores;
+                    m.pending = true;
+                    m.last_job = now;
+                    jobs.push((*pid, want, cores, JobKind::Enforce));
+                }
+            } else {
+                let Some(orig) = native::get_process_affinity(*pid) else {
+                    self.note_auto_fail(&key, name, cores);
+                    continue;
+                };
+                self.managed.insert(
+                    *pid,
+                    ManagedProc {
+                        orig_affinity: orig,
+                        exe_key: key.clone(),
+                        cores,
+                        applied: false,
+                        pending: true,
+                        last_job: now,
+                        last_fail: now - Duration::from_secs(60),
+                        fail_count: 0,
+                    },
+                );
+                jobs.push((*pid, want, cores, JobKind::Auto));
+            }
+        }
+        for (pid, mask, cores, kind) in jobs {
+            self.send_job(pid, mask, cores, kind);
+        }
     }
 
-    /// 用户手动选择核心数：立即保存并异步应用到当前目标游戏。
-    pub fn apply_cores(&mut self, cores: u8, target: Option<&WindowEntry>) {
-        let Some(t) = target else {
-            self.notify("没有可设置的游戏目标", true);
-            return;
-        };
-        if t.pid != self.target_pid || self.target_pid == 0 {
-            if self.target_pid != 0 {
-                self.stop_session();
+    fn rebuild_rows(&mut self) {
+        let own = self.own_pid;
+        let all = self.all_cores();
+        let mut rows: Vec<ProcessRow> = Vec::with_capacity(self.snapshot.len());
+        for p in &self.snapshot {
+            let protected = is_critical_process(&p.name, p.pid, own);
+            let rule_cores = if !p.exe_path.is_empty() && !protected {
+                self.store
+                    .find_key(&norm_key(&p.exe_path))
+                    .and_then(|pr| {
+                        if pr.cores >= 1 && pr.cores < all {
+                            Some(self.clamp_cores(pr.cores))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            let live_cores = self
+                .managed
+                .get(&p.pid)
+                .filter(|m| m.applied)
+                .map(|m| m.cores);
+            rows.push(ProcessRow {
+                pid: p.pid,
+                name: p.name.clone(),
+                exe_path: p.exe_path.clone(),
+                memory: p.memory,
+                rule_cores,
+                live_cores,
+                protected,
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.memory
+                .cmp(&a.memory)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        self.rows = rows;
+    }
+
+    fn refresh_topology(&mut self) -> bool {
+        self.last_topology_at = Instant::now();
+        let fresh = read_topology();
+        if fresh == self.physical {
+            return false;
+        }
+        self.physical = fresh;
+        let all = self.all_cores();
+        let before = self.store.profiles.len();
+        self.store
+            .profiles
+            .retain(|p| !p.exe_path.trim().is_empty() && p.cores >= 1 && p.cores < all);
+        if self.store.profiles.len() != before {
+            self.store.save();
+        }
+        let pids: Vec<u32> = self.managed.keys().copied().collect();
+        for pid in pids {
+            let Some((key, orig)) = self
+                .managed
+                .get(&pid)
+                .map(|m| (m.exe_key.clone(), m.orig_affinity))
+            else {
+                continue;
+            };
+            if let Some(cores) = self.effective_cores_by_key(&key) {
+                let want = self.core_mask(cores);
+                if let Some(m) = self.managed.get_mut(&pid) {
+                    m.cores = cores;
+                    m.pending = true;
+                    m.last_job = Instant::now();
+                }
+                self.send_job(pid, want, cores, JobKind::Enforce);
+            } else {
+                self.managed.remove(&pid);
+                let mask = self.restore_mask_for(Some(orig));
+                if mask != 0 {
+                    self.send_job(pid, mask, 0, JobKind::Restore);
+                }
             }
-            self.attach(t);
+        }
+        true
+    }
+
+    /// 用户为某个 exe 设置核心数（N → 1），或选择全部核心 / 清除记忆恢复原亲和性。
+    /// 规则按 exe 路径记忆；对当前运行中的同路径进程立即异步应用。
+    pub fn set_rule(&mut self, exe_path: &str, cores: u8) {
+        let path = exe_path.trim();
+        if path.is_empty() {
+            self.notify("无法读取程序路径，不能记忆核心规则", true);
+            return;
+        }
+        let key = norm_key(path);
+        let name = display_name(path);
+        if is_critical_name(&name) {
+            self.notify("系统关键进程，禁止限制核心", true);
+            return;
         }
         let all = self.all_cores();
         let cores = self.clamp_cores(cores);
-        self.session_cores = cores;
-        self.reassert_noticed = false;
+        let pids: Vec<u32> = self
+            .rows
+            .iter()
+            .filter(|r| {
+                r.pid != 0
+                    && !r.protected
+                    && !r.exe_path.is_empty()
+                    && norm_key(&r.exe_path) == key
+            })
+            .map(|r| r.pid)
+            .collect();
+
+        if cores >= all {
+            // 选择「全部核心」= 清除该 exe 的记忆并恢复原亲和性
+            let had = self.store.remove_key(&key);
+            if had {
+                self.store.save();
+            }
+            self.auto_fail_notified
+                .retain(|k| !k.starts_with(&format!("{}|", key)));
+            let managed_pids: Vec<u32> = self
+                .managed
+                .iter()
+                .filter(|(_, m)| m.exe_key == key)
+                .map(|(pid, _)| *pid)
+                .collect();
+            let had_running = !pids.is_empty() || !managed_pids.is_empty();
+            for pid in managed_pids {
+                if let Some(m) = self.managed.remove(&pid) {
+                    let mask = self.restore_mask_for(Some(m.orig_affinity));
+                    if mask != 0 {
+                        self.send_job(pid, mask, 0, JobKind::Restore);
+                    }
+                }
+            }
+            self.rebuild_rows();
+            if had_running {
+                self.notify(format!("已恢复「{}」全部 {} 核", name, all), false);
+            } else {
+                self.notify(format!("已清除「{}」的核心记忆", name), false);
+            }
+            return;
+        }
+
+        // 保存规则（先落盘，确保下次启动 / 进程重启自动套用）
         self.store.upsert(CpuProfile {
-            exe_path: t.exe_path.clone(),
+            exe_path: path.to_string(),
             cores,
         });
         self.store.save();
+        self.auto_fail_notified
+            .retain(|k| !k.starts_with(&format!("{}|", key)));
 
-        if cores >= all {
-            // 恢复完整物理核（保留当前进程亲和的原始上限）
-            let mask = self.restore_mask();
-            let _ = self.send_job(t.pid, mask, JobKind::User);
-        } else {
-            if self.orig_affinity.is_none() {
-                self.orig_affinity = native::get_process_affinity(t.pid);
+        let mut applied = 0usize;
+        let mut failed = 0usize;
+        let mut last_err = String::new();
+        let now = Instant::now();
+        for pid in &pids {
+            let Some(orig) = native::get_process_affinity(*pid) else {
+                failed += 1;
+                last_err = "无法打开进程（可能需要管理员权限）".into();
+                continue;
+            };
+            if let Some(m) = self.managed.get_mut(pid) {
+                m.cores = cores;
+                m.pending = true;
+                m.last_job = now;
+                m.fail_count = 0;
+                m.applied = false;
+            } else {
+                self.managed.insert(
+                    *pid,
+                    ManagedProc {
+                        orig_affinity: orig,
+                        exe_key: key.clone(),
+                        cores,
+                        applied: false,
+                        pending: true,
+                        last_job: now,
+                        last_fail: now - Duration::from_secs(60),
+                        fail_count: 0,
+                    },
+                );
             }
             let mask = self.core_mask(cores);
-            let _ = self.send_job(t.pid, mask, JobKind::User);
+            if self.send_job(*pid, mask, cores, JobKind::User) {
+                applied += 1;
+            } else {
+                failed += 1;
+                last_err = "后台工作线程不可用".into();
+            }
         }
-        self.last_enforce_at = Instant::now();
-        let msg = if cores >= all {
-            format!("已恢复全部 {} 核", cores)
+        self.rebuild_rows();
+
+        if pids.is_empty() {
+            self.notify(
+                format!("已记忆「{}」{} 核（启动时自动应用）", name, cores),
+                false,
+            );
+        } else if applied > 0 {
+            if failed == 0 {
+                self.notify(format!("已限制「{}」为 {} 核", name, cores), false);
+            } else {
+                self.notify(
+                    format!(
+                        "已限制「{}」为 {} 核（{} 个实例权限不足）",
+                        name, cores, failed
+                    ),
+                    true,
+                );
+            }
         } else {
-            format!("已限制为 {} 核", cores)
-        };
-        self.notify(msg, false);
+            self.notify(
+                format!(
+                    "已记忆「{}」{} 核，但应用失败：{}",
+                    name, cores, last_err
+                ),
+                true,
+            );
+        }
     }
 
-    /// 每帧由 UI 轻调用：没有目标时自动复原；目标切换 / 冻结时恢复；其余时间异步维持亲和性。
-    pub fn tick(&mut self, target: Option<&WindowEntry>, frozen_pid: u32) {
+    /// 清除某个 exe 的核心记忆并恢复全部核心（等价于 set_rule(全部核心)）。
+    pub fn clear_rule(&mut self, exe_path: &str) {
+        let all = self.all_cores();
+        self.set_rule(exe_path, all);
+    }
+
+    /// 每帧由 UI 轻调用：异步结果回收、按节奏后台扫描新进程并自动套用规则。
+    pub fn tick(&mut self, panel_visible: bool, process_page_visible: bool) {
         self.drain_done();
-        let Some(t) = target else {
-            self.suspended_pid = 0;
-            if self.target_pid != 0 {
-                self.stop_session();
-            }
-            return;
-        };
-        if frozen_pid != 0 && frozen_pid == t.pid {
-            if self.target_pid != 0 {
-                self.stop_session();
-            }
-            self.suspended_pid = t.pid;
-            return;
-        }
-        let was_suspended = self.suspended_pid == t.pid;
-        if was_suspended {
-            self.suspended_pid = 0;
-        }
-        if t.pid != self.target_pid || (was_suspended && self.target_pid == 0) {
-            if self.target_pid != 0 {
-                self.stop_session();
-            }
-            self.attach(t);
-        }
-        if self.target_pid == 0 {
-            return;
-        }
-        let now = Instant::now();
-        // 运行期每 3 秒重读一次物理核拓扑；若核心数变化，自动重新应用/恢复亲和性。
-        if now.duration_since(self.last_topology_at) >= TOPOLOGY_REFRESH_INTERVAL
+        self.drain_scan();
+        if self.last_topology_at.elapsed() >= TOPOLOGY_REFRESH_INTERVAL
             && self.refresh_topology()
         {
-            let all = self.all_cores();
-            let mask = if self.session_cores < all {
-                self.core_mask(self.session_cores)
-            } else {
-                self.restore_mask()
-            };
-            self.reassert_noticed = false;
-            self.last_enforce_at = now;
-            self.enforce_inflight = true;
-            if !self.send_job(self.target_pid, mask, JobKind::Enforce) {
-                self.enforce_inflight = false;
-            }
-            self.refresh_live();
+            self.rebuild_rows();
         }
-        if now.duration_since(self.last_live_at) >= Duration::from_millis(450) {
-            self.refresh_live();
-        }
-        // 引擎可能新建线程或改写亲和性：每 1.6s 异步重设一次全部线程亲和性
-        if self.session_cores < self.all_cores()
-            && !self.enforce_inflight
-            && now.duration_since(self.last_enforce_at) >= Duration::from_millis(1600)
+        let interval = if process_page_visible {
+            SCAN_INTERVAL_PAGE
+        } else if panel_visible {
+            SCAN_INTERVAL_PANEL
+        } else {
+            SCAN_INTERVAL_HIDDEN
+        };
+        if !self.scan_inflight
+            && self.scan_tx.is_some()
+            && self.last_scan_at.elapsed() >= interval
         {
-            self.last_enforce_at = now;
-            self.enforce_inflight = true;
-            let want = self.core_mask(self.session_cores);
-            let actual = native::get_process_affinity(self.target_pid).unwrap_or(0);
-            if actual != want && !self.reassert_noticed {
-                self.reassert_noticed = true;
-                self.notify("检测到核心亲和性被改写，已重新应用限制", false);
-            }
-            if !self.send_job(self.target_pid, want, JobKind::Enforce) {
-                self.enforce_inflight = false;
-            }
+            let _ = self.start_scan();
         }
     }
 
     pub fn shutdown(&mut self) {
-        // 退出工具箱时必须同步恢复一次，保证工作线程先于本进程结束也不会把游戏留在限制核心状态
-        let pid = self.target_pid;
-        if pid != 0 {
-            let restore_mask = self.restore_mask();
-            if restore_mask != 0 {
-                let _ = native::set_process_affinity_all_threads(pid, restore_mask);
+        // 1) 先让亲和性工作线程停下并等它退出，防止同步恢复后又有排队中的任务重新套用限制
+        self.job_stop.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.job_tx {
+            let _ = tx.send(CoreJob {
+                pid: 0,
+                mask: 0,
+                cores: 0,
+                kind: JobKind::Stop,
+            });
+        }
+        if let Some(handle) = self.job_thread.take() {
+            let _ = handle.join();
+        }
+        self.job_tx = None;
+        self.scan_tx = None;
+        // 2) 同步恢复所有已限制进程的原始亲和性
+        let pids: Vec<u32> = self.managed.keys().copied().collect();
+        for pid in pids {
+            if let Some(m) = self.managed.remove(&pid) {
+                let mask = self.restore_mask_for(Some(m.orig_affinity));
+                if mask != 0 {
+                    let _ = native::set_process_affinity_all_threads(pid, mask);
+                }
             }
         }
-        self.target_pid = 0;
-        self.target_exe.clear();
-        self.orig_affinity = None;
-        self.live_mask = 0;
-        self.live_cores = 0;
-        self.live_cpus.clear();
-        self.enforce_inflight = false;
+        self.rows.clear();
+        self.snapshot.clear();
     }
 }
 

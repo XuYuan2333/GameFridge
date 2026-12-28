@@ -1,6 +1,7 @@
 //! 应用壳层：常驻托盘 + 右侧约 32% 全高置顶面板（覆盖任务栏）+ 呼出热键 + 轻量动画 + 输入分发。
 mod macro_page;
 pub mod pages;
+mod process_page;
 mod splash_view;
 pub mod theme;
 pub mod widgets;
@@ -26,8 +27,8 @@ use theme::*;
 
 pub mod ids {
     pub const NAV_HOME: u64 = 1;
-    pub const NAV_FRIDGE: u64 = 2;
-    pub const NAV_LIMITER: u64 = 3;
+    pub const NAV_GAME: u64 = 2;
+    pub const NAV_PROCESS: u64 = 3;
     pub const NAV_SETTINGS: u64 = 4;
     pub const PANEL_HIDE: u64 = 5;
     pub const NAV_MACROS: u64 = 6;
@@ -50,6 +51,8 @@ pub mod ids {
     pub const LIMIT_MINUS: u64 = 31;
     pub const LIMIT_PLUS: u64 = 32;
     pub const LIMIT_REMEMBER: u64 = 35;
+    pub const GAME_TAB_FREEZE: u64 = 33;
+    pub const GAME_TAB_LIMIT: u64 = 34;
 
     pub const SET_OPEN_DATA: u64 = 42;
     pub const SET_HOTKEY_PANEL_KEY: u64 = 43;
@@ -87,7 +90,24 @@ pub mod ids {
     pub const SET_AUTO_UPDATE: u64 = 83;
     pub const SET_UPDATE_ACTION: u64 = 84;
 
-    pub const CPU_CORE_BASE: u64 = 0x3B00_0000;
+    // ---- 进程页 ----
+    pub const PROC_SEARCH: u64 = 90;
+    pub const PROC_SEARCH_CLEAR: u64 = 91;
+    pub const PROC_REFRESH: u64 = 92;
+    pub const PROC_FILTER_ALL: u64 = 93;
+    pub const PROC_FILTER_MEM: u64 = 94;
+    pub const PROC_DETAIL_CLOSE: u64 = 95;
+    pub const PROC_DETAIL_CLEAR: u64 = 96;
+    pub const PROC_SEARCH_OK: u64 = 97;
+    pub const PROC_SEARCH_CANCEL: u64 = 98;
+    pub const PROC_SEARCH_BACKSPACE: u64 = 99;
+    pub const PROC_SEARCH_CLEARBUF: u64 = 100;
+
+    pub const PROC_ROW_BASE: u64 = 0x4000_0000;
+    pub const PROC_CORE_BASE: u64 = 0x5200_0000;
+    pub const PROC_KEY_BASE: u64 = 0x5300_0000;
+    pub const PROC_RULE_BASE: u64 = 0x5000_0000;
+
     pub const VK_MOD_BASE: u64 = 0x3D00_0000;
     pub const VK_KEY_BASE: u64 = 0x3E00_0000;
 
@@ -136,8 +156,41 @@ pub mod ids {
     pub fn macro_mouse_opt(idx: usize) -> u64 {
         MACRO_MOUSE_OPT_BASE + idx as u64
     }
-    pub fn cpu_core(cores: u8) -> u64 {
-        CPU_CORE_BASE + cores as u64
+    pub fn proc_row(pid: u32) -> u64 {
+        PROC_ROW_BASE + pid as u64
+    }
+    pub fn proc_rule(idx: usize) -> u64 {
+        PROC_RULE_BASE + idx as u64
+    }
+    pub fn proc_core(cores: u8) -> u64 {
+        PROC_CORE_BASE + cores as u64
+    }
+    pub fn proc_key(idx: usize) -> u64 {
+        PROC_KEY_BASE + idx as u64
+    }
+    pub fn is_proc_row(id: u64) -> bool {
+        (PROC_ROW_BASE..PROC_RULE_BASE).contains(&id)
+    }
+    pub fn proc_row_pid(id: u64) -> u32 {
+        (id - PROC_ROW_BASE) as u32
+    }
+    pub fn is_proc_rule(id: u64) -> bool {
+        id >= PROC_RULE_BASE && id < PROC_RULE_BASE + 0x1000
+    }
+    pub fn proc_rule_idx(id: u64) -> usize {
+        (id - PROC_RULE_BASE) as usize
+    }
+    pub fn proc_core_n(id: u64) -> u8 {
+        (id - PROC_CORE_BASE) as u8
+    }
+    pub fn is_proc_core(id: u64) -> bool {
+        id >= PROC_CORE_BASE && id < PROC_CORE_BASE + 0x100
+    }
+    pub fn is_proc_key(id: u64) -> bool {
+        id >= PROC_KEY_BASE && id < PROC_KEY_BASE + 0x100
+    }
+    pub fn proc_key_idx(id: u64) -> usize {
+        (id - PROC_KEY_BASE) as usize
     }
     pub fn vk_mod(bit_idx: usize) -> u64 {
         VK_MOD_BASE + bit_idx as u64
@@ -182,8 +235,8 @@ pub mod ids {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
-    Fridge,
-    Limiter,
+    Game,
+    Process,
     Macros,
     Settings,
 }
@@ -192,8 +245,8 @@ impl Page {
     pub fn index(self) -> i32 {
         match self {
             Page::Home => 0,
-            Page::Fridge => 1,
-            Page::Limiter => 2,
+            Page::Game => 1,
+            Page::Process => 2,
             Page::Macros => 3,
             Page::Settings => 4,
         }
@@ -201,12 +254,18 @@ impl Page {
     pub fn from_index(i: i32) -> Page {
         match i.rem_euclid(5) {
             0 => Page::Home,
-            1 => Page::Fridge,
-            2 => Page::Limiter,
+            1 => Page::Game,
+            2 => Page::Process,
             3 => Page::Macros,
             _ => Page::Settings,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GameTab {
+    Freeze,
+    Limit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,6 +314,16 @@ pub struct App {
     pub cpu_tune: CpuTune,
     pub nav: Nav,
     pub page: Page,
+    pub game_tab: GameTab,
+
+    // 进程页（全量进程 + 搜索 + 按 exe 记忆的 CPU 核心规则）
+    pub process_filter: process_page::ProcessFilter,
+    pub process_query: String,
+    pub process_scroll: f32,
+    pub process_detail: Option<process_page::ProcessDetail>,
+    pub process_search_modal: bool,
+    pub process_search_buf: String,
+    pub process_focus_pending: bool,
 
     pub status: Option<(String, bool, Instant)>,
 
@@ -408,6 +477,14 @@ impl App {
             cpu_tune,
             nav: Nav::new(),
             page: Page::Home,
+            game_tab: GameTab::Freeze,
+            process_filter: process_page::ProcessFilter::All,
+            process_query: String::new(),
+            process_scroll: 0.0,
+            process_detail: None,
+            process_search_modal: false,
+            process_search_buf: String::new(),
+            process_focus_pending: false,
             status: None,
             visible: false,
             closing: false,
@@ -487,14 +564,18 @@ impl App {
     fn default_focus(&self, page: Page) -> u64 {
         match page {
             Page::Home => ids::HOME_FREEZE,
-            Page::Fridge => {
-                if self.monitor.frozen.is_some() {
-                    ids::FRIDGE_THAW
+            Page::Game => {
+                if self.game_tab == GameTab::Freeze {
+                    if self.monitor.frozen.is_some() {
+                        ids::FRIDGE_THAW
+                    } else {
+                        ids::FRIDGE_TOGGLE
+                    }
                 } else {
-                    ids::FRIDGE_TOGGLE
+                    ids::LIMIT_TOGGLE
                 }
             }
-            Page::Limiter => ids::LIMIT_TOGGLE,
+            Page::Process => ids::PROC_SEARCH,
             Page::Macros => {
                 if self.macro_editing.is_some() {
                     if self.macro_modal.is_some() || self.macro_delay_modal.is_some() {
@@ -649,6 +730,10 @@ impl App {
         self.last_macro_editing = false;
         self.macro_view_anim = None;
         self.fridge_close_confirm = None;
+        self.process_detail = None;
+        self.process_search_modal = false;
+        self.process_search_buf.clear();
+        self.process_focus_pending = false;
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;
@@ -861,8 +946,17 @@ impl App {
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
             let dir = if page.index() > self.page.index() { 1.0 } else { -1.0 };
-            if page != Page::Fridge {
+            if page != Page::Game {
                 self.fridge_close_confirm = None;
+            }
+            if page != Page::Process {
+                self.process_detail = None;
+                self.process_search_modal = false;
+                self.process_search_buf.clear();
+                self.process_focus_pending = false;
+            } else {
+                self.process_scroll = 0.0;
+                self.cpu_tune.request_scan();
             }
             self.page = page;
             self.page_slide = if theme::animations_enabled() {
@@ -900,6 +994,22 @@ impl App {
         }
     }
 
+    /// 打开「游戏」页的指定分段（冻结 / 锁帧），用于首页快捷跳转与分段切换。
+    pub fn goto_game(&mut self, tab: GameTab) {
+        let changed_tab = self.game_tab != tab;
+        self.game_tab = tab;
+        if self.page == Page::Game {
+            if changed_tab {
+                self.scroll_fridge = 0.0;
+                self.nav.reset_base();
+                let f = self.default_focus(Page::Game);
+                self.nav.focus(f);
+            }
+        } else {
+            self.goto(Page::Game);
+        }
+    }
+
     pub fn do_refresh(&mut self) {
         // 重新识别：后台重扫游戏库（Steam / Epic / GOG / Xbox），并强制刷新窗口列表
         self.monitor.rescan_library();
@@ -913,7 +1023,7 @@ impl App {
     }
 
     fn page_x(&mut self, ctx: &Context) {
-        if self.page == Page::Fridge {
+        if self.page == Page::Game && self.game_tab == GameTab::Freeze {
             if self.monitor.manual_pid != 0 {
                 self.monitor.clear_manual(&self.settings);
                 self.toast("已切换为自动识别目标", false);
@@ -927,8 +1037,12 @@ impl App {
     fn page_y(&mut self, ctx: &Context) {
         match self.page {
             Page::Home => self.do_refresh(),
-            Page::Fridge => self.open_fridge_close_confirm(ctx),
-            Page::Limiter => {}
+            Page::Game => {
+                if self.game_tab == GameTab::Freeze {
+                    self.open_fridge_close_confirm(ctx);
+                }
+            }
+            Page::Process => {}
             Page::Macros => {
                 // Y：在磁贴列表页切换「编辑模式」（上方编辑 / 下方删除；B 退出）
                 if self.macro_editing.is_none() && self.macro_modal.is_none() && self.macro_delay_modal.is_none() && self.recording.is_none() {
@@ -1013,7 +1127,7 @@ impl App {
                 self.monitor.refresh(&self.settings, true);
                 self.drain_limiter_toasts();
                 self.nav.reset_base();
-                let f = self.default_focus(Page::Fridge);
+                let f = self.default_focus(Page::Game);
                 self.nav.focus(f);
                 self.toast(format!("已结束任务：{}", title), false);
             }
@@ -1165,7 +1279,10 @@ impl App {
 
     /// 每帧轮询长按冻结：鼠标/触屏按住、手柄 A、键盘 Enter/Space 均支持（3 秒）。
     fn poll_freeze_hold(&mut self, ctx: &Context) {
-        if self.fridge_close_confirm.is_some() {
+        if self.fridge_close_confirm.is_some()
+            || self.process_detail.is_some()
+            || self.process_search_modal
+        {
             self.freeze_hold = None;
             return;
         }
@@ -1338,6 +1455,9 @@ impl App {
                         self.toast(format!("冻结失败：{}", error), true);
                     }
                     self.monitor.refresh(&self.settings, true);
+                    if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+                        self.nav.focus(if ok { ids::FRIDGE_THAW } else { ids::FRIDGE_TOGGLE });
+                    }
                     if ok && want_sleep {
                         // 长按冻结 3 秒成功：进入 3 秒自动休眠倒计时
                         self.start_sleep_countdown(ctx);
@@ -1352,6 +1472,9 @@ impl App {
                         self.toast("解冻失败：进程可能已退出，或需要管理员权限", true);
                     }
                     self.monitor.refresh(&self.settings, true);
+                    if self.page == Page::Game && self.game_tab == GameTab::Freeze {
+                        self.nav.focus(if ok { ids::FRIDGE_TOGGLE } else { ids::FRIDGE_THAW });
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -1444,7 +1567,7 @@ impl App {
                 PadAction::Right => Some(InputAction::Dir(NavDir::Right)),
                 PadAction::A => Some(InputAction::Accept),
                 PadAction::B => Some(InputAction::Back),
-                PadAction::X => Some(if self.page == Page::Fridge {
+                PadAction::X => Some(if self.page == Page::Game && self.game_tab == GameTab::Freeze {
                     InputAction::AuxX
                 } else {
                     InputAction::Refresh
@@ -1469,6 +1592,64 @@ impl App {
             match ia {
                 InputAction::Accept => self.confirm_name_modal(ctx),
                 InputAction::Back => self.cancel_name_modal(ctx),
+                _ => {}
+            }
+            return;
+        }
+        // 进程页搜索弹窗：方向键在屏幕键盘 / 按钮间移动，A 触发当前项，B / Esc 取消
+        if self.process_search_modal {
+            match ia {
+                InputAction::Dir(d) => {
+                    let before = self.nav.current();
+                    if self.nav.navigate(d) {
+                        let cur = self.nav.current().unwrap_or(0);
+                        if !process_page::modal_item(cur, true) {
+                            if let Some(b) = before {
+                                self.nav.focus(b);
+                            }
+                        } else {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                InputAction::Accept => {
+                    let cur = self.nav.current().unwrap_or(0);
+                    let id = if process_page::modal_item(cur, true) {
+                        cur
+                    } else {
+                        ids::PROC_SEARCH_OK
+                    };
+                    self.handle_action(id, ctx);
+                }
+                InputAction::Back => self.cancel_process_search(ctx),
+                _ => {}
+            }
+            return;
+        }
+        // 进程详情弹窗：方向键选择核心档位 / 按钮，A 确认，B / Esc 关闭
+        if self.process_detail.is_some() {
+            match ia {
+                InputAction::Dir(d) => {
+                    let before = self.nav.current();
+                    if self.nav.navigate(d) {
+                        let cur = self.nav.current().unwrap_or(0);
+                        if !process_page::modal_item(cur, false) {
+                            if let Some(b) = before {
+                                self.nav.focus(b);
+                            }
+                        } else {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                InputAction::Accept => {
+                    if let Some(id) = self.nav.current() {
+                        if process_page::modal_item(id, false) {
+                            self.handle_action(id, ctx);
+                        }
+                    }
+                }
+                InputAction::Back => self.close_process_detail(ctx),
                 _ => {}
             }
             return;
@@ -1520,7 +1701,14 @@ impl App {
                 }
             }
             InputAction::Back => self.handle_back(ctx),
-            InputAction::Refresh => self.do_refresh(),
+            InputAction::Refresh => {
+                if self.page == Page::Process {
+                    self.cpu_tune.request_scan();
+                    ctx.request_repaint();
+                } else {
+                    self.do_refresh();
+                }
+            }
             InputAction::AuxX => self.page_x(ctx),
             InputAction::AuxY => self.page_y(ctx),
             InputAction::PagePrev => self.cycle_page(-1),
@@ -1548,6 +1736,15 @@ impl App {
         // 磁贴命名弹窗：B 取消并回到名称按钮
         if self.name_modal.is_some() {
             self.cancel_name_modal(ctx);
+            return;
+        }
+        // 进程搜索 / 详情弹窗：B 返回进程页
+        if self.process_search_modal {
+            self.cancel_process_search(ctx);
+            return;
+        }
+        if self.process_detail.is_some() {
+            self.close_process_detail(ctx);
             return;
         }
         // 虚拟键盘弹窗：B 返回上一层（设置页 / 动作弹窗 / 磁贴编辑页）
@@ -1595,6 +1792,17 @@ impl App {
         if self.name_modal.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.cancel_name_modal(ctx);
+            }
+            return;
+        }
+        // ---- 进程搜索弹窗：文字交给输入框，Esc 取消 / Enter 搜索 ----
+        if self.process_search_modal {
+            let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+            let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+            if esc {
+                self.cancel_process_search(ctx);
+            } else if enter {
+                self.confirm_process_search(ctx);
             }
             return;
         }
@@ -1692,10 +1900,10 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Home));
             }
             if k(Key::Num2) {
-                actions.push(InputAction::GotoPage(Page::Fridge));
+                actions.push(InputAction::GotoPage(Page::Game));
             }
             if k(Key::Num3) {
-                actions.push(InputAction::GotoPage(Page::Limiter));
+                actions.push(InputAction::GotoPage(Page::Process));
             }
             if k(Key::Num4) {
                 actions.push(InputAction::GotoPage(Page::Macros));
@@ -1861,6 +2069,17 @@ impl App {
         if self.sleep_active {
             return;
         }
+        // 进程页弹窗打开时：只响应弹窗内控件，屏蔽底层页面
+        if self.process_search_modal {
+            self.handle_process_search_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if self.process_detail.is_some() {
+            self.handle_process_detail_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
         // 冰箱结束任务确认框打开时：只响应确认 / 取消 / 右上角收起，屏蔽底层控件
         if self.fridge_close_confirm.is_some() {
             match id {
@@ -1876,28 +2095,24 @@ impl App {
             ctx.request_repaint();
             return;
         }
+        if self.handle_process_action(id, ctx) {
+            ctx.request_repaint();
+            return;
+        }
         match id {
             ids::PANEL_HIDE => self.hide_panel(ctx),
             ids::NAV_HOME => self.goto(Page::Home),
-            ids::NAV_FRIDGE => self.goto(Page::Fridge),
-            ids::NAV_LIMITER => self.goto(Page::Limiter),
+            ids::NAV_GAME => self.goto(Page::Game),
+            ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SETTINGS => self.goto(Page::Settings),
-
-            _ if id >= ids::CPU_CORE_BASE && id < ids::CPU_CORE_BASE + 0x100 => {
-                let cores = (id - ids::CPU_CORE_BASE) as u8;
-                let target = self.monitor.target().cloned();
-                let cur = self.cpu_tune.cores_for(target.as_ref());
-                if cores != cur {
-                    self.cpu_tune.apply_cores(cores, target.as_ref());
-                    self.drain_cpu_toasts();
-                }
-            }
+            ids::GAME_TAB_FREEZE => self.goto_game(GameTab::Freeze),
+            ids::GAME_TAB_LIMIT => self.goto_game(GameTab::Limit),
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
             ids::HOME_LIMIT | ids::LIMIT_TOGGLE => self.action_limit(ctx),
             ids::HOME_MUTE => self.action_mute(ctx),
-            ids::HOME_FPS => self.goto(Page::Limiter),
+            ids::HOME_FPS => self.goto_game(GameTab::Limit),
             ids::HOME_REFRESH | ids::FRIDGE_REFRESH => self.do_refresh(),
             ids::HOME_GOTO_SETTINGS => self.goto(Page::Settings),
 
@@ -2103,8 +2318,8 @@ impl App {
         }
         match self.page {
             Page::Home => self.page_home(ui, page_area),
-            Page::Fridge => self.page_fridge(ui, page_area),
-            Page::Limiter => self.page_limiter(ui, page_area),
+            Page::Game => self.page_game(ui, page_area),
+            Page::Process => self.page_process(ui, page_area),
             Page::Macros => self.page_macros(ui, ctx, page_area),
             Page::Settings => self.page_settings(ui, page_area),
         }
@@ -2170,8 +2385,8 @@ impl App {
         hairline(&p, rect.left(), rect.right(), rect.top());
         let items: [(u64, &str, &str, Page); 5] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
-            (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
-            (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
+            (ids::NAV_GAME, "gamepad", "游戏", Page::Game),
+            (ids::NAV_PROCESS, "cpu", "进程", Page::Process),
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
@@ -2544,9 +2759,9 @@ impl App {
         }
         // 3.2) CPU 核心控制：仅进程亲和性，目标切换 / 冻结自动恢复，应用与维持均走后台线程
         {
-            let target_ref = self.monitor.target();
-            let frozen_pid = self.monitor.frozen.as_ref().map(|f| f.pid).unwrap_or(0);
-            self.cpu_tune.tick(target_ref, frozen_pid);
+            let panel_open = self.visible && !self.closing;
+            let process_page = panel_open && self.page == Page::Process;
+            self.cpu_tune.tick(panel_open, process_page);
             self.drain_cpu_toasts();
         }
 
@@ -2574,6 +2789,10 @@ impl App {
         // 记录弹窗出现时刻，用于弹窗入场动画
         let mk = if self.name_modal.is_some() {
             5
+        } else if self.process_search_modal {
+            7
+        } else if self.process_detail.is_some() {
+            6
         } else if self.vk_modal.is_some() {
             4
         } else if self.macro_modal.is_some() {
@@ -2642,6 +2861,8 @@ impl App {
             || self.vk_modal.is_some()
             || self.name_modal.is_some()
             || self.fridge_close_confirm.is_some()
+            || self.process_detail.is_some()
+            || self.process_search_modal
             || self
                 .status
                 .as_ref()
@@ -2649,7 +2870,7 @@ impl App {
                 .unwrap_or(false);
         let delay = if self.recording.is_some() || animating || self.freeze_hold.is_some() {
             15
-        } else if self.name_modal.is_some() {
+        } else if self.name_modal.is_some() || self.process_search_modal {
             60
         } else if self.sleep_after_freeze {
             30

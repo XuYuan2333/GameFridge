@@ -1,9 +1,9 @@
 {
-  "version": "0.10.2",
+  "version": "0.11.0",
   "asset": "GameToolbox.exe",
-  "sha256": "e2e2392601ae91751403e47312f3f3b7dd2d13e32ee3c7ff6cb992bf99d795cf",
-  "size": 3787776,
-  "tag": "v0.10.2",
-  "notes": "CPU 核心控制改为实时读取本机物理核拓扑：档位按实际核心数动态生成（最多 8 列自动换行），每 3 秒重读并在拓扑变化时自动收口 / 重新应用亲和性",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.10.2"
+  "sha256": "d983fe7d3c5c2c9b4495961ac4f745514a159b0e3c615476a97e7fc479f5b7e3",
+  "size": 3885056,
+  "tag": "v0.11.0",
+  "notes": "导航改为控制台 / 游戏 / 进程 / 磁贴 / 设置；游戏冰箱与帧率锁定合并为游戏页；新增进程页按 exe 完整路径记忆 CPU 核心规则（全量进程 + 搜索 + 启动/新进程自动套用 + 关键进程保护）",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.11.0"
 }

@@ -137,7 +137,7 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
 }
 
 /// CPU 页的选择芯片：支持禁用态与强调色。
-fn choice_tile(
+pub(super) fn choice_tile(
     ui: &Ui,
     p: &egui::Painter,
     nav: &mut Nav,
@@ -503,86 +503,236 @@ impl App {
         }
     }
 
-    // ============================================================ 游戏冰箱
+    // ============================================================ 游戏（冻结 / 锁帧）
 
-    pub fn page_fridge(&mut self, ui: &mut Ui, area: Rect) {
+    pub fn page_game(&mut self, ui: &mut Ui, area: Rect) {
         let p = ui.painter().clone();
         let body = area;
         let cw = body.width();
 
-        let frozen = self.monitor.frozen.clone();
-        let is_frozen = frozen.is_some();
-        let target = self.monitor.target().cloned();
-        let fridge_busy = self.fridge.busy;
-        let busy_text = self.fridge.busy_text.clone();
-        let manual = self.monitor.manual_pid != 0;
+        // 顶部分段：冻结 / 锁帧（共用下方同一张当前目标卡）
+        let seg_rect = Rect::from_min_size(body.min, egui::vec2(cw, 40.0));
+        panel_card(&p, seg_rect, CARD, BORDER);
+        let inner = seg_rect.shrink(3.0);
+        let tab_gap = 4.0;
+        let tab_w = (inner.width() - tab_gap) / 2.0;
+        let tab_freeze = Rect::from_min_size(inner.min, egui::vec2(tab_w, inner.height()));
+        let tab_limit = Rect::from_min_size(
+            Pos2::new(tab_freeze.right() + tab_gap, inner.top()),
+            egui::vec2(tab_w, inner.height()),
+        );
+        let is_freeze = self.game_tab == GameTab::Freeze;
+        if choice_tile(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::GAME_TAB_FREEZE,
+            tab_freeze,
+            "冻结",
+            is_freeze,
+            true,
+            AMBER,
+        ) {
+            self.pending_actions.push(ids::GAME_TAB_FREEZE);
+        }
+        if choice_tile(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::GAME_TAB_LIMIT,
+            tab_limit,
+            "锁帧",
+            !is_freeze,
+            true,
+            ROG_RED,
+        ) {
+            self.pending_actions.push(ids::GAME_TAB_LIMIT);
+        }
 
-        // 顶部目标 / 冻结记录卡片 + 主操作按钮
-        let card = Rect::from_min_size(body.min, egui::vec2(cw, 106.0));
+        // 共用目标卡：冻结记录 / 当前目标 / 状态标签
+        let frozen = self.monitor.frozen.clone();
+        let target = self.monitor.target().cloned();
+        let card = Rect::from_min_size(
+            Pos2::new(body.left(), seg_rect.bottom() + 8.0),
+            egui::vec2(cw, 82.0),
+        );
         if let Some(f) = &frozen {
             panel_card(&p, card, mix(CARD2, AMBER_BG, 0.5), alpha(AMBER, 160));
-            let it = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 16.0), egui::vec2(46.0, 46.0));
-            p.rect_filled(it, Rounding::same(11.0), alpha(AMBER, 34));
-            draw_icon(&p, "snow", it.center(), 11.5, AMBER, 2.0);
-            let btn = Rect::from_min_size(Pos2::new(card.right() - 12.0 - 92.0, card.top() + 32.0), egui::vec2(92.0, 42.0));
+            let it = Rect::from_min_size(
+                Pos2::new(card.left() + 12.0, card.top() + 17.0),
+                egui::vec2(44.0, 44.0),
+            );
+            p.rect_filled(it, Rounding::same(10.0), alpha(AMBER, 34));
+            draw_icon(&p, "snow", it.center(), 10.8, AMBER, 2.0);
             let title = format!("「{}」", f.title());
             let mut meta = format!("已释放 {} MB", f.released_ram_mb);
             if f.muted_by_fridge && !f.was_muted_before {
                 meta.push_str(" · 已静音");
             }
-            text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 36.0), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, cw - 70.0 - 104.0);
-            text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 63.0), Align2::LEFT_CENTER, &meta, prop(10.0), TEXT2, cw - 70.0 - 104.0);
-            if button(ui, &p, &mut self.nav, ids::FRIDGE_THAW, btn, !fridge_busy, BtnKind::Amber, Some("unlock"), "解冻") {
-                self.pending_actions.push(ids::FRIDGE_THAW);
-            }
+            text_elided(
+                &p,
+                Pos2::new(card.left() + 68.0, card.top() + 31.0),
+                Align2::LEFT_CENTER,
+                &title,
+                bold(13.5),
+                TEXT,
+                cw - 68.0 - 86.0,
+            );
+            text_elided(
+                &p,
+                Pos2::new(card.left() + 68.0, card.top() + 56.0),
+                Align2::LEFT_CENTER,
+                &meta,
+                prop(10.2),
+                TEXT2,
+                cw - 68.0 - 86.0,
+            );
+            pill(
+                &p,
+                Pos2::new(card.right() - 12.0, card.top() + 31.0),
+                Align2::RIGHT_CENTER,
+                "已冻结",
+                AMBER_BG,
+                AMBER,
+                9.8,
+            );
         } else {
             panel_card(&p, card, CARD2, BORDER);
-            let it = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 16.0), egui::vec2(46.0, 46.0));
-            p.rect_filled(it, Rounding::same(11.0), BLUE_BG);
-            draw_icon(&p, "gamepad", it.center(), 11.5, BLUE, 2.0);
-            let (title, sub) = if fridge_busy {
-                ("正在冻结…".to_string(), busy_text.clone())
+            let it = Rect::from_min_size(
+                Pos2::new(card.left() + 12.0, card.top() + 17.0),
+                egui::vec2(44.0, 44.0),
+            );
+            p.rect_filled(it, Rounding::same(10.0), if target.is_some() { BLUE_BG } else { CARD3 });
+            draw_icon(
+                &p,
+                "gamepad",
+                it.center(),
+                10.8,
+                if target.is_some() { BLUE } else { TEXT2 },
+                2.0,
+            );
+            let (title, sub) = if self.fridge.busy {
+                ("正在冻结…".to_string(), self.fridge.busy_text.clone())
             } else if let Some(t) = &target {
                 (t.display_title(), target_meta(t))
             } else {
                 ("未检测到游戏".to_string(), String::new())
             };
-            let btn = Rect::from_min_size(Pos2::new(card.right() - 12.0 - 96.0, card.top() + 31.0), egui::vec2(96.0, 42.0));
-            let title_y = if sub.is_empty() { card.top() + 53.0 } else { card.top() + 36.0 };
-            text_elided(&p, Pos2::new(card.left() + 70.0, title_y), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, cw - 70.0 - 110.0);
+            let title_y = if sub.is_empty() { card.top() + 44.0 } else { card.top() + 31.0 };
+            text_elided(
+                &p,
+                Pos2::new(card.left() + 68.0, title_y),
+                Align2::LEFT_CENTER,
+                &title,
+                bold(13.5),
+                TEXT,
+                cw - 68.0 - 86.0,
+            );
             if !sub.is_empty() {
-                text_elided(&p, Pos2::new(card.left() + 70.0, card.top() + 63.0), Align2::LEFT_CENTER, &sub, prop(10.2), TEXT2, cw - 70.0 - 110.0);
+                text_elided(
+                    &p,
+                    Pos2::new(card.left() + 68.0, card.top() + 56.0),
+                    Align2::LEFT_CENTER,
+                    &sub,
+                    prop(10.2),
+                    TEXT2,
+                    cw - 68.0 - 86.0,
+                );
             }
+            let target_pid = target.as_ref().map(|t| t.pid).unwrap_or(0);
+            let tag: Option<(&str, Color32, Color32)> = if target_pid != 0
+                && self.limiter.active
+                && self.limiter.active_pid == target_pid
+            {
+                Some(("锁帧中", ROG_RED_BG, RED))
+            } else if target_pid != 0 && self.muted_on && self.muted_pid == target_pid {
+                Some(("已静音", BLUE_BG, BLUE))
+            } else {
+                None
+            };
+            if let Some((text, bg, fg)) = tag {
+                pill(
+                    &p,
+                    Pos2::new(card.right() - 12.0, card.top() + 31.0),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    bg,
+                    fg,
+                    9.8,
+                );
+            }
+        }
+
+        let content_top = card.bottom() + 8.0;
+        match self.game_tab {
+            GameTab::Freeze => self.draw_game_freeze_section(ui, &p, body, content_top),
+            GameTab::Limit => self.draw_game_limit_section(ui, &p, body, content_top),
+        }
+
+        if self.fridge_close_confirm.is_some() {
+            self.freeze_rect = None;
+            self.draw_fridge_close_modal(ui, body);
+        }
+    }
+
+    fn draw_game_freeze_section(&mut self, ui: &mut Ui, p: &egui::Painter, body: Rect, top: f32) {
+        let cw = body.width();
+        let frozen = self.monitor.frozen.clone();
+        let is_frozen = frozen.is_some();
+        let target = self.monitor.target().cloned();
+        let fridge_busy = self.fridge.busy;
+        let manual = self.monitor.manual_pid != 0;
+
+        let btn = Rect::from_min_size(Pos2::new(body.left(), top), egui::vec2(cw, 50.0));
+        if is_frozen {
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::FRIDGE_THAW,
+                btn,
+                !fridge_busy,
+                BtnKind::Amber,
+                Some("unlock"),
+                "解冻",
+            ) {
+                self.pending_actions.push(ids::FRIDGE_THAW);
+            }
+        } else {
             let limiter_conflict = self.limiter.active
-                && target.as_ref().map(|t| t.pid == self.limiter.active_pid).unwrap_or(false);
-            let can_long_fridge = !fridge_busy && target.is_some() && !limiter_conflict;
-            self.freeze_rect = Some((ids::FRIDGE_TOGGLE, btn, can_long_fridge));
+                && target
+                    .as_ref()
+                    .map(|t| t.pid == self.limiter.active_pid)
+                    .unwrap_or(false);
+            let can_long = !fridge_busy && target.is_some() && !limiter_conflict;
+            self.freeze_rect = Some((ids::FRIDGE_TOGGLE, btn, can_long));
             let hold_p = self.freeze_hold_progress(ids::FRIDGE_TOGGLE);
             let hold_pending = self.freeze_hold_pending_sleep(ids::FRIDGE_TOGGLE);
-            let btn_label = if hold_pending {
+            let label = if hold_pending {
                 "即将休眠"
             } else if hold_p.is_some() {
                 "按住…"
+            } else if fridge_busy {
+                "处理中…"
             } else {
                 "冻结"
             };
             if button(
                 ui,
-                &p,
+                p,
                 &mut self.nav,
                 ids::FRIDGE_TOGGLE,
                 btn,
                 !fridge_busy && target.is_some(),
                 BtnKind::Primary,
                 Some("snow"),
-                btn_label,
+                label,
             ) {
                 self.pending_actions.push(ids::FRIDGE_TOGGLE);
             }
             if let Some(prog) = hold_p {
-                // 长按进度条贴在按钮下方（卡片底部留白内）
                 let track = Rect::from_min_size(
-                    Pos2::new(btn.left() + 4.0, btn.bottom() + 8.0),
+                    Pos2::new(btn.left() + 4.0, btn.bottom() + 5.0),
                     egui::vec2(btn.width() - 8.0, 3.0),
                 );
                 p.rect_filled(track, Rounding::same(1.5), alpha(BORDER, 200));
@@ -591,83 +741,54 @@ impl App {
             }
         }
 
-        // CPU 核心控制（并入冰箱页）：按本机实际物理核动态生成档位（最多 8 列，自动换行）
-        let all_cores = self.cpu_tune.all_cores().max(1);
-        let core_count = all_cores as usize;
-        let core_cols_n = core_count.min(8).max(1);
-        let core_rows = (core_count + core_cols_n - 1) / core_cols_n;
-        let core_cols = core_cols_n as f32;
-        let cpu_card_h = 42.0 + core_rows as f32 * 44.0;
-        let cpu_card = Rect::from_min_size(
-            Pos2::new(body.left(), card.bottom() + 10.0),
-            egui::vec2(cw, cpu_card_h),
+        let sec_y = top + 71.0;
+        p.text(
+            Pos2::new(body.left() + 2.0, sec_y),
+            Align2::LEFT_CENTER,
+            "选择目标",
+            bold(12.0),
+            TEXT2,
         );
-        panel_card(&p, cpu_card, CARD2, BORDER);
-        let cpu_has_target = target.is_some() && !is_frozen && !fridge_busy;
-        let sel_cores = self.cpu_tune.cores_for(target.as_ref());
-        let live_txt = self.cpu_tune.live_text();
-        let live_color = if self.cpu_tune.is_limited() { BLUE } else { TEXT2 };
-        p.text(Pos2::new(cpu_card.left() + 12.0, cpu_card.top() + 19.0), Align2::LEFT_CENTER, "CPU 核心", bold(12.2), TEXT2);
-        if !live_txt.is_empty() {
-            text_elided(
-                &p,
-                Pos2::new(cpu_card.right() - 12.0, cpu_card.top() + 19.0),
-                Align2::RIGHT_CENTER,
-                &live_txt,
-                prop(10.6),
-                live_color,
-                (cw - 122.0).max(80.0),
-            );
-        }
-        let core_opts: Vec<u8> = (1..=all_cores).rev().collect();
-        let cgap = 4.0;
-        let rgap = 4.0;
-        let tile_h = 40.0;
-        let ccw = (cw - 24.0 - cgap * (core_cols - 1.0)) / core_cols;
-        for (i, c) in core_opts.iter().enumerate() {
-            let col = i % (core_cols as usize);
-            let row = i / (core_cols as usize);
-            let r = Rect::from_min_size(
-                Pos2::new(
-                    cpu_card.left() + 12.0 + col as f32 * (ccw + cgap),
-                    cpu_card.top() + 34.0 + row as f32 * (tile_h + rgap),
-                ),
-                egui::vec2(ccw, tile_h),
-            );
-            let cid = ids::cpu_core(*c);
-            if choice_tile(
-                ui,
-                &p,
-                &mut self.nav,
-                cid,
-                r,
-                &format!("{}", c),
-                sel_cores == *c,
-                cpu_has_target,
-                BLUE,
-            ) {
-                self.pending_actions.push(cid);
-            }
-        }
-
-        // 列表标题 + 刷新 / 恢复自动
-        let sec_y = cpu_card.bottom() + 19.0;
-        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "选择目标", bold(12.0), TEXT2);
         if manual {
-            let auto_btn = Rect::from_min_size(Pos2::new(body.right() - 106.0, sec_y - 17.0), egui::vec2(106.0, 32.0));
-            if button(ui, &p, &mut self.nav, ids::FRIDGE_AUTO, auto_btn, true, BtnKind::Ghost, None, "恢复自动") {
+            let auto_btn = Rect::from_min_size(
+                Pos2::new(body.right() - 106.0, sec_y - 17.0),
+                egui::vec2(106.0, 32.0),
+            );
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::FRIDGE_AUTO,
+                auto_btn,
+                true,
+                BtnKind::Ghost,
+                None,
+                "恢复自动",
+            ) {
                 self.pending_actions.push(ids::FRIDGE_AUTO);
             }
         } else {
-            let rf = Rect::from_min_size(Pos2::new(body.right() - 78.0, sec_y - 16.0), egui::vec2(78.0, 30.0));
-            if button(ui, &p, &mut self.nav, ids::FRIDGE_REFRESH, rf, true, BtnKind::Ghost, None, "刷新") {
+            let rf = Rect::from_min_size(
+                Pos2::new(body.right() - 78.0, sec_y - 16.0),
+                egui::vec2(78.0, 30.0),
+            );
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::FRIDGE_REFRESH,
+                rf,
+                true,
+                BtnKind::Ghost,
+                None,
+                "刷新",
+            ) {
                 self.pending_actions.push(ids::FRIDGE_REFRESH);
             }
         }
 
-        // 列表
         let list_rect = Rect::from_min_max(Pos2::new(body.left(), sec_y + 20.0), body.max);
-        panel_card(&p, list_rect, CARD, BORDER);
+        panel_card(p, list_rect, CARD, BORDER);
         let view = list_rect.shrink(8.0);
         let view_h = view.height();
         let entries = self.monitor.entries.clone();
@@ -677,17 +798,16 @@ impl App {
         let total_h = (entries.len() as f32 * stride - gap).max(0.0);
         let max_scroll = (total_h - view_h).max(0.0);
 
-        // 焦点行滚入可见区域
         if let Some(cur) = self.nav.current() {
             if ids::is_row(cur) {
                 let pid = ids::row_pid(cur);
                 if let Some(idx) = entries.iter().position(|e| e.pid == pid) {
-                    let top = idx as f32 * stride;
-                    if top < self.scroll_fridge {
-                        self.scroll_fridge = top;
+                    let top_row = idx as f32 * stride;
+                    if top_row < self.scroll_fridge {
+                        self.scroll_fridge = top_row;
                     }
-                    if top + row_h > self.scroll_fridge + view_h {
-                        self.scroll_fridge = top + row_h - view_h;
+                    if top_row + row_h > self.scroll_fridge + view_h {
+                        self.scroll_fridge = top_row + row_h - view_h;
                     }
                 }
             }
@@ -714,10 +834,10 @@ impl App {
         } else {
             let clipped = p.with_clip_rect(list_rect.shrink(2.0));
             for (i, e) in entries.iter().enumerate() {
-                let top = view.top() + i as f32 * stride - self.scroll_fridge;
+                let top_row = view.top() + i as f32 * stride - self.scroll_fridge;
                 let rr = Rect::from_min_max(
-                    Pos2::new(view.left(), top),
-                    Pos2::new(view.right() - 6.0, top + row_h),
+                    Pos2::new(view.left(), top_row),
+                    Pos2::new(view.right() - 6.0, top_row + row_h),
                 );
                 if rr.bottom() < view.top() - 4.0 || rr.top() > view.bottom() + 4.0 {
                     continue;
@@ -749,7 +869,10 @@ impl App {
                 };
                 clipped.rect(rr, Rounding::same(10.0), fill, Stroke::new(1.0_f32, border));
 
-                let icon_rect = Rect::from_min_size(Pos2::new(rr.left() + 10.0, rr.top() + 15.0), egui::vec2(38.0, 38.0));
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rr.left() + 10.0, rr.top() + 15.0),
+                    egui::vec2(38.0, 38.0),
+                );
                 clipped.rect_filled(icon_rect, Rounding::same(9.0), CARD3);
                 let likely = Monitor::is_likely_game(e);
                 draw_icon(
@@ -763,14 +886,38 @@ impl App {
 
                 let mut badge_w = 0.0;
                 if is_target {
-                    let w = pill(&clipped, Pos2::new(rr.right() - 8.0, rr.top() + 23.0), Align2::RIGHT_CENTER, "当前目标", BLUE_SOFT, Color32::from_rgb(0xBF, 0xE9, 0xFF), 9.0);
+                    let w = pill(
+                        &clipped,
+                        Pos2::new(rr.right() - 8.0, rr.top() + 23.0),
+                        Align2::RIGHT_CENTER,
+                        "当前目标",
+                        BLUE_SOFT,
+                        Color32::from_rgb(0xBF, 0xE9, 0xFF),
+                        9.0,
+                    );
                     badge_w = w + 6.0;
                 } else if e.is_foreground {
-                    let w = pill(&clipped, Pos2::new(rr.right() - 8.0, rr.top() + 23.0), Align2::RIGHT_CENTER, "前台", BLUE_BG, BLUE, 9.0);
+                    let w = pill(
+                        &clipped,
+                        Pos2::new(rr.right() - 8.0, rr.top() + 23.0),
+                        Align2::RIGHT_CENTER,
+                        "前台",
+                        BLUE_BG,
+                        BLUE,
+                        9.0,
+                    );
                     badge_w = w + 6.0;
                 }
                 let text_w = (rr.width() - 58.0 - badge_w - 6.0).max(60.0);
-                text_elided(&clipped, Pos2::new(rr.left() + 55.0, rr.top() + 24.0), Align2::LEFT_CENTER, &e.title, bold(12.0), TEXT, text_w);
+                text_elided(
+                    &clipped,
+                    Pos2::new(rr.left() + 55.0, rr.top() + 24.0),
+                    Align2::LEFT_CENTER,
+                    &e.title,
+                    bold(12.0),
+                    TEXT,
+                    text_w,
+                );
                 let meta = target_meta(e);
                 text_elided(
                     &clipped,
@@ -784,17 +931,15 @@ impl App {
                 focus_ring(ui, &clipped, rid, rr, 10.0, focused);
             }
             scrollbar(
-                &p,
-                Rect::from_min_max(Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0), Pos2::new(list_rect.right(), list_rect.bottom() - 8.0)),
+                p,
+                Rect::from_min_max(
+                    Pos2::new(list_rect.right() - 9.0, list_rect.top() + 8.0),
+                    Pos2::new(list_rect.right(), list_rect.bottom() - 8.0),
+                ),
                 self.scroll_fridge,
                 view_h,
                 total_h,
             );
-        }
-
-        if self.fridge_close_confirm.is_some() {
-            self.freeze_rect = None;
-            self.draw_fridge_close_modal(ui, body);
         }
     }
 
@@ -900,10 +1045,9 @@ impl App {
         }
     }
 
-    // ============================================================ 帧率锁定
+    // ============================================================ 锁帧分段（并入游戏页）
 
-    pub fn page_limiter(&mut self, ui: &mut Ui, area: Rect) {
-        let p = ui.painter().clone();
+    fn draw_game_limit_section(&mut self, ui: &mut Ui, p: &egui::Painter, body: Rect, top: f32) {
         let active = self.limiter.active;
         let busy = self.limiter.busy;
         let fps = self.limiter.target_fps;
@@ -914,11 +1058,9 @@ impl App {
         let notice = self.limiter.notice.clone();
         let busy_text = self.limiter.busy_text.clone();
         let target = self.monitor.target().cloned();
-
-        let body = area;
         let cw = body.width();
 
-        // ---------- 目标帧率卡片（预设随当前屏幕刷新率动态生成：30 起，30–120 每 5 FPS，120 以上每 10 FPS，最高到刷新率） ----------
+        // 目标帧率卡片：预设随当前屏幕刷新率动态生成（30 起，30–120 每 5 FPS，120 以上每 10 FPS，最高到刷新率）
         let refresh = self.display_hz.max(30);
         let max_fps = (refresh as i32).min(MAX_FPS);
         let presets = fps_presets_for_refresh(refresh);
@@ -930,34 +1072,58 @@ impl App {
             8
         };
         let rows = (presets.len() + cols - 1) / cols;
-        let tile_h = 36.0;
-        let row_gap = 6.0;
+        let tile_h = 34.0;
+        let row_gap = 5.0;
         let col_gap = if cols >= 8 { 4.0 } else { 6.0 };
-        let preset_y = 106.0;
+        let preset_y = 90.0;
         let presets_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
-        let fps_card_h = preset_y + presets_h + 12.0;
+        let fps_card_h = preset_y + presets_h + 10.0;
 
-        let fps_card = Rect::from_min_size(body.min, egui::vec2(cw, fps_card_h));
+        let fps_card = Rect::from_min_size(Pos2::new(body.left(), top), egui::vec2(cw, fps_card_h));
         panel_card(
-            &p,
+            p,
             fps_card,
             CARD2,
             if active { alpha(ROG_RED, 160) } else { BORDER },
         );
-        p.text(Pos2::new(fps_card.left() + 16.0, fps_card.top() + 23.0), Align2::LEFT_CENTER, "目标帧率", prop(10.2), TEXT3);
+        p.text(
+            Pos2::new(fps_card.left() + 16.0, fps_card.top() + 20.0),
+            Align2::LEFT_CENTER,
+            "目标帧率",
+            prop(10.2),
+            TEXT3,
+        );
 
         let num = format!("{}", fps);
-        p.text(Pos2::new(fps_card.left() + 16.0, fps_card.top() + 64.0), Align2::LEFT_CENTER, &num, bold(34.0), TEXT);
-        let nw = p.layout_no_wrap(num, bold(34.0), TEXT).size().x;
-        p.text(Pos2::new(fps_card.left() + 26.0 + nw, fps_card.top() + 72.0), Align2::LEFT_CENTER, "FPS", bold(11.5), TEXT3);
+        p.text(
+            Pos2::new(fps_card.left() + 16.0, fps_card.top() + 56.0),
+            Align2::LEFT_CENTER,
+            &num,
+            bold(32.0),
+            TEXT,
+        );
+        let nw = p.layout_no_wrap(num, bold(32.0), TEXT).size().x;
+        p.text(
+            Pos2::new(fps_card.left() + 24.0 + nw, fps_card.top() + 63.0),
+            Align2::LEFT_CENTER,
+            "FPS",
+            bold(11.0),
+            TEXT3,
+        );
 
-        let bsize = 46.0;
-        let minus = Rect::from_min_size(Pos2::new(fps_card.right() - 16.0 - bsize * 2.0 - 8.0, fps_card.top() + 29.0), egui::vec2(bsize, bsize));
-        let plus = Rect::from_min_size(Pos2::new(fps_card.right() - 16.0 - bsize, fps_card.top() + 29.0), egui::vec2(bsize, bsize));
-        if button(ui, &p, &mut self.nav, ids::LIMIT_MINUS, minus, fps > MIN_FPS, BtnKind::Soft, Some("minus"), "") {
+        let bsize = 42.0;
+        let minus = Rect::from_min_size(
+            Pos2::new(fps_card.right() - 16.0 - bsize * 2.0 - 8.0, fps_card.top() + 22.0),
+            egui::vec2(bsize, bsize),
+        );
+        let plus = Rect::from_min_size(
+            Pos2::new(fps_card.right() - 16.0 - bsize, fps_card.top() + 22.0),
+            egui::vec2(bsize, bsize),
+        );
+        if button(ui, p, &mut self.nav, ids::LIMIT_MINUS, minus, fps > MIN_FPS, BtnKind::Soft, Some("minus"), "") {
             self.pending_actions.push(ids::LIMIT_MINUS);
         }
-        if button(ui, &p, &mut self.nav, ids::LIMIT_PLUS, plus, fps < max_fps, BtnKind::Soft, Some("plus"), "") {
+        if button(ui, p, &mut self.nav, ids::LIMIT_PLUS, plus, fps < max_fps, BtnKind::Soft, Some("plus"), "") {
             self.pending_actions.push(ids::LIMIT_PLUS);
         }
 
@@ -974,13 +1140,16 @@ impl App {
                 egui::vec2(pw, tile_h),
             );
             let pid = ids::preset_id(*pfps);
-            if preset_tile(ui, &p, &mut self.nav, pid, pr, &pfps.to_string(), *pfps == fps) {
+            if preset_tile(ui, p, &mut self.nav, pid, pr, &pfps.to_string(), *pfps == fps) {
                 self.pending_actions.push(pid);
             }
         }
 
-        // ---------- 主操作按钮 ----------
-        let act_rect = Rect::from_min_size(Pos2::new(body.left(), fps_card.bottom() + 10.0), egui::vec2(cw, 50.0));
+        // 主操作按钮
+        let act_rect = Rect::from_min_size(
+            Pos2::new(body.left(), fps_card.bottom() + 8.0),
+            egui::vec2(cw, 48.0),
+        );
         let same_target = target.as_ref().map(|t| t.pid == active_pid).unwrap_or(false);
         let (act_label, act_kind, act_icon, act_enabled): (String, BtnKind, &str, bool) = if busy {
             (busy_text.clone(), BtnKind::Soft, "clock", false)
@@ -998,18 +1167,32 @@ impl App {
                 target.is_some(),
             )
         };
-        if button(ui, &p, &mut self.nav, ids::LIMIT_TOGGLE, act_rect, act_enabled, act_kind, Some(act_icon), &act_label) {
+        if button(
+            ui,
+            p,
+            &mut self.nav,
+            ids::LIMIT_TOGGLE,
+            act_rect,
+            act_enabled,
+            act_kind,
+            Some(act_icon),
+            &act_label,
+        ) {
             self.pending_actions.push(ids::LIMIT_TOGGLE);
         }
 
-        // ---------- 状态卡片 ----------
-        let st_card = Rect::from_min_size(Pos2::new(body.left(), act_rect.bottom() + 10.0), egui::vec2(cw, (body.bottom() - act_rect.bottom() - 10.0).max(124.0)));
+        // 状态卡片
+        let st_top = act_rect.bottom() + 8.0;
+        let st_card = Rect::from_min_size(
+            Pos2::new(body.left(), st_top),
+            egui::vec2(cw, (body.bottom() - st_top).max(104.0)),
+        );
         let err_mode = !last_error.is_empty() && !active;
         let active_notice = active && !notice.is_empty();
         let notice_mode = !notice.is_empty() && !active && !err_mode;
         let warn_card = notice_mode || active_notice;
         panel_card(
-            &p,
+            p,
             st_card,
             if err_mode {
                 mix(CARD2, RED_BG, 0.6)
@@ -1035,10 +1218,15 @@ impl App {
         } else {
             ("未锁帧".to_string(), TEXT2)
         };
-        p.circle_filled(Pos2::new(st_card.left() + 18.0, st_card.top() + 25.0), 4.5, state_color);
-        p.text(Pos2::new(st_card.left() + 31.0, st_card.top() + 25.0), Align2::LEFT_CENTER, &state_text, bold(12.0), TEXT);
+        p.circle_filled(Pos2::new(st_card.left() + 18.0, st_card.top() + 22.0), 4.5, state_color);
+        p.text(
+            Pos2::new(st_card.left() + 31.0, st_card.top() + 22.0),
+            Align2::LEFT_CENTER,
+            &state_text,
+            bold(12.0),
+            TEXT,
+        );
 
-        // 实时 / 目标帧率大数字
         let (big, big_color, suffix): (String, Color32, &str) = if active {
             if measured > 0.05 {
                 (format!("{:.1}", measured), GREEN, "实时 FPS")
@@ -1048,9 +1236,21 @@ impl App {
         } else {
             ("—".to_string(), TEXT3, "FPS")
         };
-        p.text(Pos2::new(st_card.left() + 16.0, st_card.top() + 76.0), Align2::LEFT_CENTER, &big, bold(32.0), big_color);
-        let bw = p.layout_no_wrap(big, bold(32.0), big_color).size().x;
-        p.text(Pos2::new(st_card.left() + 26.0 + bw, st_card.top() + 84.0), Align2::LEFT_CENTER, suffix, prop(10.5), TEXT3);
+        p.text(
+            Pos2::new(st_card.left() + 16.0, st_card.top() + 64.0),
+            Align2::LEFT_CENTER,
+            &big,
+            bold(30.0),
+            big_color,
+        );
+        let bw = p.layout_no_wrap(big, bold(30.0), big_color).size().x;
+        p.text(
+            Pos2::new(st_card.left() + 24.0 + bw, st_card.top() + 71.0),
+            Align2::LEFT_CENTER,
+            suffix,
+            prop(10.2),
+            TEXT3,
+        );
 
         let caption = if active_notice {
             notice.clone()
@@ -1066,11 +1266,11 @@ impl App {
         if !caption.is_empty() {
             let cap_color = if err_mode { RED } else if warn_card { AMBER } else { TEXT2 };
             text_elided(
-                &p,
-                Pos2::new(st_card.left() + 16.0, st_card.top() + 116.0),
+                p,
+                Pos2::new(st_card.left() + 16.0, st_card.top() + 97.0),
                 Align2::LEFT_CENTER,
                 &caption,
-                prop(10.5),
+                prop(10.2),
                 cap_color,
                 st_card.width() - 32.0,
             );

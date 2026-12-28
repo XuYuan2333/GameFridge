@@ -434,7 +434,11 @@ pub fn stem_lower(name: &str) -> String {
 
 fn dynamic_fn(dll: &str, name: &str) -> Option<*mut c_void> {
     unsafe {
-        let h = LoadLibraryW(wide(dll).as_ptr());
+        // 已加载的模块直接用现有句柄，避免反复 LoadLibraryW 累加引用计数
+        let mut h = GetModuleHandleW(wide(dll).as_ptr());
+        if h.is_null() {
+            h = LoadLibraryW(wide(dll).as_ptr());
+        }
         if h.is_null() {
             return None;
         }
@@ -639,6 +643,77 @@ pub fn find_process_by_exe(exe_name: &str) -> Option<u32> {
         CloseHandle(snap);
         found
     }
+}
+
+/// 全量进程快照条目（Toolhelp 进程名 + 可读时的完整 exe 路径 / 工作集）。
+#[derive(Clone, Debug, Default)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// 快照中的 exe 文件名（含 .exe，保留原始大小写）。
+    pub name: String,
+    /// 完整 exe 路径；受保护 / 跨权限进程可能为空。
+    pub exe_path: String,
+    pub memory: u64,
+}
+
+/// 枚举全部进程（一次 Toolhelp 快照 + 逐进程查询路径与工作集）。
+/// 供后台扫描线程调用，不依赖 WMI / 驱动。
+pub fn list_processes() -> Vec<ProcessInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mem_fn = dynamic_fn("kernel32.dll", "K32GetProcessMemoryInfo");
+        let mut e = PROCESSENTRY32W::default();
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let pid = e.th32_process_id;
+                let name = from_wide(&e.sz_exe_file);
+                if pid != 0 && !name.is_empty() {
+                    let mut exe_path = String::new();
+                    let mut memory = 0u64;
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut size = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) != 0
+                            && size > 0
+                        {
+                            exe_path = from_wide(&buf[..(size as usize).min(buf.len())]);
+                        }
+                        if let Some(p) = mem_fn {
+                            let f: unsafe extern "system" fn(
+                                HANDLE,
+                                *mut PROCESS_MEMORY_COUNTERS,
+                                u32,
+                            ) -> BOOL = std::mem::transmute(p);
+                            let mut pmc = PROCESS_MEMORY_COUNTERS {
+                                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                                ..Default::default()
+                            };
+                            if f(h, &mut pmc, pmc.cb) != 0 {
+                                memory = pmc.working_set_size as u64;
+                            }
+                        }
+                        CloseHandle(h);
+                    }
+                    out.push(ProcessInfo {
+                        pid,
+                        name,
+                        exe_path,
+                        memory,
+                    });
+                }
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
 }
 
 /// 所有线程都处于挂起状态（NtQueryInformationThread ThreadSuspendCount=35）→ 真正冻结。
@@ -2238,7 +2313,7 @@ pub fn set_process_affinity_all_threads(pid: u32, mask: usize) -> Result<usize, 
         if h.is_null() {
             let e = GetLastError();
             return Err(format!(
-                "无法打开游戏进程（Win32={}）{}",
+                "无法打开进程（Win32={}）{}",
                 e,
                 if e == 5 { "，请以管理员身份运行工具箱" } else { "" }
             ));
@@ -2439,7 +2514,7 @@ pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
         if h.is_null() {
             let e = GetLastError();
             return Err(format!(
-                "无法打开游戏进程（Win32={}）{}",
+                "无法打开进程（Win32={}）{}",
                 e,
                 if e == 5 { "，请以管理员身份运行工具箱" } else { "" }
             ));
