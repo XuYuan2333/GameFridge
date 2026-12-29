@@ -248,19 +248,28 @@ impl App {
         let norm_path = sync::normalize_win_path(&path_raw);
         let check: Result<(), String> = match self.save_store.lock() {
             Ok(st) => {
-                let dup = st.entries.iter().any(|e| {
-                    if norm_key(&e.name) != norm_key(&name) {
-                        return false;
-                    }
-                    match ed.orig_name.as_deref() {
-                        Some(orig) => !orig.eq_ignore_ascii_case(&e.name),
-                        None => true,
-                    }
-                });
-                if dup {
+                let is_orig = |e: &SaveEntry| -> bool {
+                    ed.orig_name
+                        .as_deref()
+                        .map(|orig| orig.eq_ignore_ascii_case(&e.name))
+                        .unwrap_or(false)
+                };
+                let dup_name = st
+                    .entries
+                    .iter()
+                    .any(|e| !is_orig(e) && norm_key(&e.name) == norm_key(&name));
+                if dup_name {
                     Err("已存在同名存档".into())
                 } else {
-                    Ok(())
+                    let dup_path = st.entries.iter().any(|e| {
+                        !is_orig(e)
+                            && sync::normalize_win_path(&e.path).eq_ignore_ascii_case(&norm_path)
+                    });
+                    if dup_path {
+                        Err("该路径已添加到其它存档".into())
+                    } else {
+                        Ok(())
+                    }
                 }
             }
             Err(_) => Err("存档数据忙".into()),
@@ -680,7 +689,7 @@ impl App {
                     .font(prop(12.5))
                     .text_color(TEXT)
                     .hint_text(egui::RichText::new("游戏名称").color(TEXT3).font(prop(11.5)));
-                ui.put(name_rect.shrink2(egui::vec2(10.0, 6.0)), name_te);
+                let name_resp = ui.put(name_rect.shrink2(egui::vec2(10.0, 6.0)), name_te);
 
                 let path_te = egui::TextEdit::singleline(&mut path_buf)
                     .id(path_id)
@@ -691,7 +700,13 @@ impl App {
                     .font(prop(11.5))
                     .text_color(TEXT)
                     .hint_text(egui::RichText::new("本机存档路径").color(TEXT3).font(prop(11.0)));
-                ui.put(path_rect.shrink2(egui::vec2(10.0, 6.0)), path_te);
+                let path_resp = ui.put(path_rect.shrink2(egui::vec2(10.0, 6.0)), path_te);
+                // 回车保存（与名称输入弹窗一致：交给输入框处理，避免打断中文输入法上屏）
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && (name_resp.lost_focus() || path_resp.lost_focus())
+                {
+                    clicks.push(ids::SAVE_EDIT_SAVE);
+                }
 
                 // 选择文件夹 / 选择文件
                 let pick_y = card.top() + 164.0;

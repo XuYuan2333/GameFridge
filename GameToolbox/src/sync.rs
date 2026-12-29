@@ -76,6 +76,7 @@ impl SaveStore {
             changed = true;
         }
         let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
         let mut clean: Vec<SaveEntry> = Vec::new();
         for mut e in st.entries.drain(..) {
             e.name = sanitize_save_name(&e.name);
@@ -85,7 +86,8 @@ impl SaveStore {
                 continue;
             }
             let key = norm_name(&e.name);
-            if !seen.insert(key) {
+            let path_key = normalize_win_path(&e.path).to_lowercase();
+            if clean.len() >= 256 || !seen.insert(key) || !seen_paths.insert(path_key) {
                 changed = true;
                 continue;
             }
@@ -272,6 +274,8 @@ struct Shared {
     peers: HashMap<String, Peer>,
     remotes: HashMap<String, RemoteManifest>,
     last_try: HashMap<String, Instant>,
+    /// 正在后台拉取清单的设备 id（避免同一设备并发重复拉取 / 服务线程被网络阻塞）
+    fetching: HashSet<String>,
     notices: Vec<(String, bool)>,
     busy: bool,
 }
@@ -296,6 +300,7 @@ impl SyncService {
             peers: HashMap::new(),
             remotes: HashMap::new(),
             last_try: HashMap::new(),
+            fetching: HashSet::new(),
             notices: Vec::new(),
             busy: false,
         }));
@@ -414,9 +419,7 @@ impl SyncService {
             }
         }
         if let Ok(mut s) = self.shared.lock() {
-            if !out.is_empty() {
-                s.busy = false;
-            }
+            // busy 只由对应同步任务线程在结束时清除（避免旧任务结果清掉新任务的 busy 标记）
             out.extend(s.notices.drain(..));
         }
         out
@@ -608,6 +611,9 @@ fn acceptable_path_structure(norm: &str) -> bool {
             || s.contains('\0')
             || s.ends_with('.')
             || s.ends_with(' ')
+            || s.chars().any(|c| {
+                c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+            })
     }) {
         return false;
     }
@@ -659,6 +665,14 @@ struct LocalFile {
     abs: PathBuf,
     size: u64,
     mtime_ms: u64,
+}
+
+/// 传输前后比对文件快照（相对路径 / 大小 / 修改时间），防止游戏同时写存档导致半截文件被提交。
+fn files_match_snapshot(a: &[LocalFile], b: &[LocalFile]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.rel == y.rel && x.size == y.size && x.mtime_ms == y.mtime_ms)
 }
 
 fn collect_local_files(path: &str, kind: SaveKind) -> Result<Vec<LocalFile>, String> {
@@ -785,6 +799,9 @@ fn valid_rel(rel: &str) -> bool {
             || seg.contains(':')
             || seg.ends_with('.')
             || seg.ends_with(' ')
+            || seg
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
         {
             return false;
         }
@@ -996,9 +1013,13 @@ fn backup_existing(name: &str, target: &Path, kind: SaveKind) -> Result<(), Stri
         n += 1;
     }
     if meta.is_dir() {
-        copy_dir_all(target, &dst).map_err(|e| format!("备份旧存档失败：{e}"))?;
-    } else {
-        fs::copy(target, &dst).map_err(|e| format!("备份旧存档失败：{e}"))?;
+        if let Err(e) = copy_dir_all(target, &dst) {
+            let _ = remove_path(&dst);
+            return Err(format!("备份旧存档失败：{e}"));
+        }
+    } else if let Err(e) = fs::copy(target, &dst) {
+        let _ = remove_path(&dst);
+        return Err(format!("备份旧存档失败：{e}"));
     }
     if let Ok(rd) = fs::read_dir(&dir) {
         let mut names: Vec<String> = rd
@@ -1063,13 +1084,14 @@ fn service_loop(
             if udp.is_some() || listener.is_some() {
                 udp = None;
                 listener = None;
+                tcp_port = 0;
                 if let Ok(mut s) = shared.lock() {
                     s.peers.clear();
                     s.remotes.clear();
                     s.last_try.clear();
                 }
             }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(500));
             continue;
         }
 
@@ -1202,17 +1224,18 @@ fn service_loop(
             }
         }
 
-        // 5) 刷新在线设备的存档清单（用于自动匹配标准路径 + 管理弹窗展示对方存档）
+        // 5) 刷新在线设备的存档清单（后台线程逐个拉取，绝不阻塞发现/接受连接，避免两端互相等待死锁）
         let due: Vec<(PeerView, String)> = {
             match shared.lock() {
                 Ok(s) => s
                     .peers
                     .values()
                     .filter(|p| {
-                        s.last_try
-                            .get(&p.id)
-                            .map(|t| t.elapsed() >= MANIFEST_REFRESH)
-                            .unwrap_or(true)
+                        !s.fetching.contains(&p.id)
+                            && s.last_try
+                                .get(&p.id)
+                                .map(|t| t.elapsed() >= MANIFEST_REFRESH)
+                                .unwrap_or(true)
                     })
                     .map(|p| {
                         (
@@ -1230,33 +1253,55 @@ fn service_loop(
             }
         };
         for (peer, own_id) in due {
-            if !enabled.load(Ordering::Relaxed) {
-                break;
+            if own_id.is_empty() || !enabled.load(Ordering::Relaxed) {
+                continue;
             }
-            if own_id.is_empty() {
-                break;
+            {
+                if let Ok(mut s) = shared.lock() {
+                    if s.fetching.contains(&peer.id) {
+                        continue;
+                    }
+                    s.fetching.insert(peer.id.clone());
+                    s.last_try.insert(peer.id.clone(), Instant::now());
+                }
             }
-            if let Ok(mut s) = shared.lock() {
-                s.last_try.insert(peer.id.clone(), Instant::now());
-            }
-            match sync_fetch_manifest(&store, &shared, &peer, &own_id) {
-                Ok(resp) => {
-                    if let Ok(mut s) = shared.lock() {
-                        if s.peers.contains_key(&peer.id) {
-                            s.remotes.insert(
-                                peer.id.clone(),
-                                RemoteManifest {
-                                    peer_id: peer.id.clone(),
-                                    peer_name: peer.name.clone(),
-                                    saves: resp.saves,
-                                    fetched_at: Instant::now(),
-                                },
-                            );
+            let store_c = store.clone();
+            let shared_c = shared.clone();
+            let enabled_c = enabled.clone();
+            let peer_id = peer.id.clone();
+            let peer_id_err = peer.id.clone();
+            let spawn_res = thread::Builder::new()
+                .name("gt-sync-fetch".into())
+                .spawn(move || {
+                    if enabled_c.load(Ordering::Relaxed) {
+                        if let Ok(resp) =
+                            sync_fetch_manifest(&store_c, &shared_c, &peer, &own_id, 3, &enabled_c)
+                        {
+                            if enabled_c.load(Ordering::Relaxed) {
+                                if let Ok(mut s) = shared_c.lock() {
+                                    if s.peers.contains_key(&peer.id) {
+                                        s.remotes.insert(
+                                            peer.id.clone(),
+                                            RemoteManifest {
+                                                peer_id: peer.id.clone(),
+                                                peer_name: peer.name.clone(),
+                                                saves: resp.saves,
+                                                fetched_at: Instant::now(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    // 保持上一次的清单缓存，下个周期重试
+                    if let Ok(mut s) = shared_c.lock() {
+                        s.fetching.remove(&peer_id);
+                    }
+                });
+            if spawn_res.is_err() {
+                if let Ok(mut s) = shared.lock() {
+                    s.fetching.remove(&peer_id_err);
+                    s.last_try.remove(&peer_id_err);
                 }
             }
         }
@@ -1374,6 +1419,13 @@ fn handle_conn(
                         false
                     } else if st.entries.iter().any(|e| norm_name(&e.name) == key) {
                         true
+                    } else if st.entries.len() >= 256
+                        || st
+                            .entries
+                            .iter()
+                            .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
+                    {
+                        false
                     } else {
                         st.entries.push(SaveEntry {
                             name: display,
@@ -1485,7 +1537,7 @@ fn handle_get(stream: &mut TcpStream, entry: &SaveEntry) {
     if write_json_line(stream, &resp).is_err() {
         return;
     }
-    for f in files {
+    for f in &files {
         let Ok(mut fh) = File::open(&f.abs) else {
             return;
         };
@@ -1493,6 +1545,27 @@ fn handle_get(stream: &mut TcpStream, entry: &SaveEntry) {
             return;
         }
     }
+    let _ = stream.flush();
+    let unchanged = match collect_local_files(&entry.path, entry.kind) {
+        Ok(now) => files_match_snapshot(&files, &now),
+        Err(_) => false,
+    };
+    let trailer = if unchanged {
+        SimpleResp {
+            ok: true,
+            error: String::new(),
+            files: Vec::new(),
+            kind: entry.kind,
+        }
+    } else {
+        SimpleResp {
+            ok: false,
+            error: "对方存档在传输过程中发生变化，请重试".to_string(),
+            files: Vec::new(),
+            kind: entry.kind,
+        }
+    };
+    let _ = write_json_line(stream, &trailer);
     let _ = stream.flush();
 }
 
@@ -1535,6 +1608,14 @@ fn resolve_put_entry(
         .find(|e| norm_name(&e.name) == key)
     {
         return Some(e.clone());
+    }
+    if st.entries.len() >= 256
+        || st
+            .entries
+            .iter()
+            .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
+    {
+        return None;
     }
     let entry = SaveEntry {
         name: display,
@@ -1606,6 +1687,33 @@ fn handle_put(
         let _ = remove_path(&stage);
         return;
     }
+    // 等发送方确认（发送方发送完文件后会再次校验本机存档未被改动）
+    let ack_line = match read_json_line(reader, MAX_HEADER_BYTES) {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = remove_path(&stage);
+            send_simple_err(stream, "发送方未确认传输");
+            return;
+        }
+    };
+    let ack: SimpleResp = match serde_json::from_slice(&ack_line) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = remove_path(&stage);
+            send_simple_err(stream, "传输确认无效");
+            return;
+        }
+    };
+    if !ack.ok {
+        let _ = remove_path(&stage);
+        let msg = if ack.error.is_empty() {
+            "发送方取消了传输".to_string()
+        } else {
+            ack.error
+        };
+        send_simple_err(stream, &msg);
+        return;
+    }
     if let Err(e) = backup_existing(&entry.name, &target, kind) {
         let _ = remove_path(&stage);
         send_simple_err(stream, &e);
@@ -1641,8 +1749,12 @@ fn connect_peer(peer: &PeerView) -> Result<TcpStream, String> {
     connect_peer_with(peer, 900, 20)
 }
 
-fn fetch_manifest_from(peer: &PeerView, own_id: &str) -> Result<ManifestResp, String> {
-    let mut stream = connect_peer_with(peer, 600, 3)?;
+fn fetch_manifest_from(
+    peer: &PeerView,
+    own_id: &str,
+    io_secs: u64,
+) -> Result<ManifestResp, String> {
+    let mut stream = connect_peer_with(peer, 600, io_secs)?;
     let req = Request::Manifest {
         from_id: own_id.to_string(),
     };
@@ -1724,6 +1836,14 @@ fn auto_add_remote_entries(store: &Arc<Mutex<SaveStore>>, saves: &[RemoteSaveInf
             continue;
         }
         let norm = normalize_win_path(&path.to_string_lossy());
+        if st.entries.len() >= 256
+            || st
+                .entries
+                .iter()
+                .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
+        {
+            continue;
+        }
         st.entries.push(SaveEntry {
             name: name.clone(),
             path: norm,
@@ -1743,8 +1863,13 @@ fn sync_fetch_manifest(
     shared: &Arc<Mutex<Shared>>,
     peer: &PeerView,
     own_id: &str,
+    io_secs: u64,
+    enabled: &AtomicBool,
 ) -> Result<ManifestResp, String> {
-    let resp = fetch_manifest_from(peer, own_id)?;
+    let resp = fetch_manifest_from(peer, own_id, io_secs)?;
+    if !enabled.load(Ordering::Relaxed) {
+        return Ok(resp);
+    }
     let added = auto_add_remote_entries(store, &resp.saves);
     if !added.is_empty() {
         if let Ok(mut s) = shared.lock() {
@@ -1811,6 +1936,29 @@ fn download_save(
         let _ = remove_path(&stage);
         return Err(e);
     }
+    // 对方发完文件后会附带传输校验结果；校验失败 / 中断则丢弃临时副本，不动本机存档
+    let trailer_line = match read_json_line(&mut reader, MAX_HEADER_BYTES) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = remove_path(&stage);
+            return Err(format!("对方存档传输中断：{e}"));
+        }
+    };
+    let trailer: SimpleResp = match serde_json::from_slice(&trailer_line) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = remove_path(&stage);
+            return Err("对方存档传输校验失败".to_string());
+        }
+    };
+    if !trailer.ok {
+        let _ = remove_path(&stage);
+        return Err(if trailer.error.is_empty() {
+            "对方存档在传输过程中发生变化，请重试".to_string()
+        } else {
+            trailer.error
+        });
+    }
     if let Err(e) = backup_existing(&local.name, &target, local.kind) {
         let _ = remove_path(&stage);
         return Err(e);
@@ -1860,6 +2008,8 @@ fn upload_save(peer: &PeerView, own_id: &str, entry: &SaveEntry) -> Result<(), S
     }
     let _ = writer.flush();
     if let Some(e) = write_err {
+        // 通知对端本方向已结束发送，避免对方继续等待剩余字节（否则双方可能各自等到超时）
+        let _ = writer.shutdown(std::net::Shutdown::Write);
         if let Ok(line) = read_json_line(&mut reader, MAX_HEADER_BYTES) {
             if let Ok(resp) = serde_json::from_slice::<SimpleResp>(&line) {
                 if !resp.ok && !resp.error.is_empty() {
@@ -1868,6 +2018,35 @@ fn upload_save(peer: &PeerView, own_id: &str, entry: &SaveEntry) -> Result<(), S
             }
         }
         return Err(e);
+    }
+    // 发完字节后重新校验本机存档快照；若期间被游戏写入/改动，则取消提交并用错误确认告知对方清理临时文件
+    let unchanged = match collect_local_files(&entry.path, entry.kind) {
+        Ok(now) => files_match_snapshot(&files, &now),
+        Err(_) => false,
+    };
+    let ack = if unchanged {
+        SimpleResp {
+            ok: true,
+            error: String::new(),
+            files: Vec::new(),
+            kind: entry.kind,
+        }
+    } else {
+        SimpleResp {
+            ok: false,
+            error: "本机存档在同步过程中发生变化，请重试".to_string(),
+            files: Vec::new(),
+            kind: entry.kind,
+        }
+    };
+    write_json_line(&mut writer, &ack)?;
+    let _ = writer.flush();
+    if !unchanged {
+        return Err(if ack.error.is_empty() {
+            "本机存档在同步过程中发生变化，请重试".to_string()
+        } else {
+            ack.error
+        });
     }
     let line = read_json_line(&mut reader, MAX_HEADER_BYTES)?;
     let resp: SimpleResp =
@@ -1952,7 +2131,7 @@ fn run_sync_job(
         let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
         st.device_id.clone()
     };
-    let resp = sync_fetch_manifest(store, shared, peer, &own_id)?;
+    let resp = sync_fetch_manifest(store, shared, peer, &own_id, 15, enabled)?;
     let mut remote_saves = resp.saves;
     if let Ok(mut s) = shared.lock() {
         s.remotes.insert(
@@ -1984,24 +2163,28 @@ fn run_sync_job(
     };
     let mut ensured = false;
     for (name, token, kind) in need_ensure {
-        if rpc_ensure(peer, &own_id, &name, &token, kind).unwrap_or(false) {
-            ensured = true;
+        if !enabled.load(Ordering::Relaxed) {
+            return Err("存档同步已关闭".into());
+        }
+        match rpc_ensure(peer, &own_id, &name, &token, kind) {
+            Ok(true) => ensured = true,
+            Ok(false) => {}
+            Err(e) => return Err(e),
         }
     }
     if ensured {
-        if let Ok(r2) = sync_fetch_manifest(store, shared, peer, &own_id) {
-            remote_saves = r2.saves;
-            if let Ok(mut s) = shared.lock() {
-                s.remotes.insert(
-                    peer.id.clone(),
-                    RemoteManifest {
-                        peer_id: peer.id.clone(),
-                        peer_name: peer.name.clone(),
-                        saves: remote_saves.clone(),
-                        fetched_at: Instant::now(),
-                    },
-                );
-            }
+        let r2 = sync_fetch_manifest(store, shared, peer, &own_id, 15, enabled)?;
+        remote_saves = r2.saves;
+        if let Ok(mut s) = shared.lock() {
+            s.remotes.insert(
+                peer.id.clone(),
+                RemoteManifest {
+                    peer_id: peer.id.clone(),
+                    peer_name: peer.name.clone(),
+                    saves: remote_saves.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
         }
     }
 
@@ -2011,6 +2194,9 @@ fn run_sync_job(
     };
     let mut summary = SyncSummary::default();
     for e in &local_entries {
+        if !enabled.load(Ordering::Relaxed) {
+            return Err("存档同步已关闭".into());
+        }
         if e.name.is_empty() || e.path.is_empty() {
             continue;
         }

@@ -515,6 +515,8 @@ pub struct App {
     pub save_modal: bool,
     pub save_edit: Option<save_page::SaveEdit>,
     pub save_manage_scroll: f32,
+    /// 设置页当前展示的设备 id 顺序（最多 6 个），用于把点击索引稳定映射回设备
+    pub save_peer_ids: Vec<String>,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -666,6 +668,7 @@ impl App {
             save_modal: false,
             save_edit: None,
             save_manage_scroll: 0.0,
+            save_peer_ids: Vec::new(),
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -2572,6 +2575,7 @@ impl App {
                 } else {
                     self.toast("已关闭存档同步", false);
                 }
+                ctx.request_repaint();
             }
             ids::SET_SAVE_MANAGE => {
                 self.open_save_manage_modal(ctx);
@@ -2591,10 +2595,16 @@ impl App {
                             self.toast("请先添加要同步的存档", false);
                             self.open_save_manage_modal(ctx);
                         } else {
-                            let chosen = peers
+                            let displayed: Vec<_> = self
+                                .save_peer_ids
+                                .iter()
+                                .filter_map(|id| peers.iter().find(|p| &p.id == id).cloned())
+                                .collect();
+                            let chosen = displayed
                                 .iter()
                                 .find(|p| p.id == self.settings.save_sync_peer)
                                 .cloned()
+                                .or_else(|| displayed.first().cloned())
                                 .unwrap_or_else(|| peers[0].clone());
                             match self.sync.start_sync(ctx, chosen.clone()) {
                                 Ok(()) => self.toast(format!("开始同步：{}", chosen.name), false),
@@ -2607,7 +2617,12 @@ impl App {
             _ if ids::save_peer_idx(id).is_some() => {
                 let idx = ids::save_peer_idx(id).unwrap_or(0);
                 let peers = self.sync.peers();
-                if let Some(p) = peers.get(idx) {
+                let target_id = self.save_peer_ids.get(idx).cloned();
+                let target = target_id
+                    .as_deref()
+                    .and_then(|id| peers.iter().find(|p| p.id == id))
+                    .or_else(|| peers.get(idx));
+                if let Some(p) = target {
                     if self.settings.save_sync_peer != p.id {
                         self.settings.save_sync_peer = p.id.clone();
                         self.settings.save();
@@ -3326,8 +3341,12 @@ impl App {
             0
         };
         if mk != self.modal_kind {
+            // 从存档编辑弹窗退回管理弹窗时沿用原入场时间，避免管理弹窗重复播放动画
+            let keep_open_at = self.modal_kind == 11 && mk == 10;
             self.modal_kind = mk;
-            self.modal_open_at = Instant::now();
+            if !keep_open_at {
+                self.modal_open_at = Instant::now();
+            }
         }
 
         // 5) 绘制

@@ -1090,6 +1090,8 @@ impl App {
         let peers: Vec<crate::sync::PeerView> = if sync_enabled { self.sync.peers() } else { Vec::new() };
         let sync_busy = self.sync.is_busy();
         let peer_count = peers.len().min(6);
+        // 记录当前展示的设备顺序：点击/同步时按 id 取设备，避免列表在绘制与响应之间刷新导致点错设备
+        self.save_peer_ids = peers.iter().take(6).map(|p| p.id.clone()).collect();
         let sync_list_h = if peer_count == 0 {
             36.0
         } else {
@@ -1431,7 +1433,7 @@ impl App {
             let inner_left = sync_card.left() + 8.0;
             let inner_w = cw - 16.0;
             let selected_peer_id = if !self.settings.save_sync_peer.is_empty()
-                && peers.iter().any(|p| p.id == self.settings.save_sync_peer)
+                && peers.iter().take(6).any(|p| p.id == self.settings.save_sync_peer)
             {
                 self.settings.save_sync_peer.clone()
             } else {
@@ -1440,12 +1442,10 @@ impl App {
             if peer_count == 0 {
                 let wait = Rect::from_min_size(Pos2::new(inner_left, list_top), egui::vec2(inner_w, 36.0));
                 p.rect(wait, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-                let sec = ctx.input(|i| i.time) as f32;
-                let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (sec * 4.0).sin());
                 p.circle_filled(
                     Pos2::new(wait.left() + 18.0, wait.center().y),
                     4.5,
-                    alpha(BLUE, (255.0 * pulse) as u8),
+                    alpha(BLUE, 190),
                 );
                 p.text(
                     Pos2::new(wait.left() + 32.0, wait.center().y),
