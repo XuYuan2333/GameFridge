@@ -43,6 +43,14 @@ impl GameInstall {
         }
     }
 
+    /// 仅用于按名称 / 商店 ID 匹配存档规则（没有已安装目录时，标准用户目录模板仍可解析）。
+    pub fn synthetic(platform: &'static str, name: &str, id: &str) -> Self {
+        let mut g = Self::new("", "", platform);
+        g.name = name.trim().to_string();
+        g.id = id.trim().to_string();
+        g
+    }
+
     fn with_meta(
         root: &str,
         exe: &str,

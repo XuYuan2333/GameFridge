@@ -1,9 +1,9 @@
 {
-  "version": "0.14.1",
+  "version": "0.15.0",
   "asset": "GameToolbox.exe",
-  "sha256": "06d41a430e630f2a814415984bb0e93167810604d3198ea37d4b704a6f573222",
-  "size": 5682688,
-  "tag": "v0.14.1",
-  "notes": "修复设置页「存档同步」卡片被下方「长按冻结 / 休眠倒计时」卡片重叠遮挡的问题，入口正常显示在「显示屏幕」下方；同时包含 v0.14.0 自动识别已安装游戏与存档位置功能。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.14.1"
+  "sha256": "6619a503256cccecb1222bafa92c3c8e6589a35a9d376b16ae1d78c62d6475ca",
+  "size": 5705216,
+  "tag": "v0.15.0",
+  "notes": "存档同步独立成「存档」标签页：底部 7 标签改为两排布局；游戏存档列表（封面 / 名称 / 路径 / 勾选记忆 / 编辑 / 删除）+ 手动一键同步，仅同步已勾选游戏，较新一方覆盖较旧一方并自动备份；去掉同步开关与自动同步。添加 / 编辑游戏支持自动刮削 Steam 封面、自动识别存档文件夹（中文名先按 Steam 搜索补 AppID），失败时可搜索封面、上传本地图片或手动选择文件夹。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.15.0"
 }

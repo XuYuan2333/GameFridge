@@ -1524,14 +1524,28 @@ struct OPENFILENAMEW {
 
 /// 系统「打开文件」对话框；取消返回 None。
 pub fn pick_file_dialog(owner: HWND) -> Option<String> {
+    pick_file_dialog_with_filter(
+        owner,
+        "选择要添加到磁贴的文件",
+        "程序 / 快捷方式 / 脚本\0*.exe;*.lnk;*.bat;*.cmd;*.ps1\0所有文件 (*.*)\0*.*\0\0",
+    )
+}
+
+/// 系统「选择图片」对话框（用作存档同步的游戏封面）；取消返回 None。
+pub fn pick_image_dialog(owner: HWND) -> Option<String> {
+    pick_file_dialog_with_filter(
+        owner,
+        "选择游戏封面图片",
+        "图片 (*.jpg;*.jpeg;*.png;*.bmp)\0*.jpg;*.jpeg;*.png;*.bmp\0所有文件 (*.*)\0*.*\0\0",
+    )
+}
+
+fn pick_file_dialog_with_filter(owner: HWND, title_text: &str, filter_text: &str) -> Option<String> {
     static FN: OnceLock<Option<usize>> = OnceLock::new();
     let f = FN.get_or_init(|| dynamic_fn("comdlg32.dll", "GetOpenFileNameW").map(|p| p as usize));
     let Some(p) = *f else { return None };
-    let filter: Vec<u16> =
-        "程序 / 快捷方式 / 脚本\0*.exe;*.lnk;*.bat;*.cmd;*.ps1\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-    let title = wide("选择要添加到磁贴的文件");
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
+    let title = wide(title_text);
     let mut file_buf = vec![0u16; 32768];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.l_struct_size = std::mem::size_of::<OPENFILENAMEW>() as u32;

@@ -2,6 +2,7 @@
 
 mod appicon;
 mod audio;
+mod cover;
 mod cpu_tune;
 mod fridge;
 mod gamelib;

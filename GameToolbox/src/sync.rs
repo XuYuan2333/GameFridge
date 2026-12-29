@@ -1,10 +1,10 @@
-//! 局域网通用存档同步：
-//! - `saves.json` 保存每台电脑手动添加（或从对方标准路径自动匹配）的存档条目：游戏名称 + 本机路径；
-//! - 开启「存档同步」后通过 UDP 广播自动发现同一局域网的其它 GameToolbox，并通过 TCP 交换存档清单与文件；
-//! - 双方按游戏名称配对，比较存档最后修改时间（时间相同则比较清单摘要），较新的一方整份覆盖较旧的一方；
-//! - 标准用户目录（文档 / 保存的游戏 / AppData / 用户目录 / 桌面）使用 `%TOKEN%\...` 路径令牌跨电脑自动匹配，
-//!   非标准路径（游戏安装目录等）需要在另一台电脑的「管理存档」里手动添加本机路径；
-//! - 覆盖前会把本机旧存档副本备份到 `%LOCALAPPDATA%\GameToolbox\save_backups\<名称>_<hash>\<时间戳>`（每个存档保留最近 5 份）。
+//! 局域网通用存档同步（手动勾选 + 一键同步）：
+//! - `saves.json` 保存每台电脑手动添加的游戏存档条目：游戏名称、本机路径、封面、是否勾选同步；
+//! - 工具箱运行期间通过 UDP 广播自动发现同一局域网的其它 GameToolbox，但不会自动同步或自动添加条目；
+//! - 用户在「存档」页勾选要同步的游戏并点击「一键同步」后，双方按游戏名称配对，比较存档最后修改时间
+//!   （时间相同则比较清单摘要），较新的一方整份覆盖较旧的一方；
+//! - 标准用户目录（文档 / 保存的游戏 / AppData / 用户目录等）使用 `%TOKEN%\...` 路径令牌跨电脑自动匹配；
+//! - 覆盖前会把本机旧存档副本备份到 `%LOCALAPPDATA%\GameToolbox\save_backups\<名称>_<hash>\<时间戳>`（保留 5 份）。
 use crate::native;
 use crate::store::data_dir;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,7 +21,6 @@ const MAGIC: &str = "GTSYNC1";
 const UDP_PORT: u16 = 47831;
 const ANNOUNCE_EVERY: Duration = Duration::from_millis(1200);
 const PEER_TIMEOUT: Duration = Duration::from_secs(8);
-const MANIFEST_REFRESH: Duration = Duration::from_millis(2600);
 const MAX_HEADER_BYTES: usize = 512 * 1024;
 const MAX_REMOTE_SAVES: usize = 128;
 const MAX_FILES_PER_SAVE: usize = 4096;
@@ -41,15 +39,22 @@ pub enum SaveKind {
     File,
 }
 
+fn default_sync_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaveEntry {
     pub name: String,
     pub path: String,
     #[serde(default)]
     pub kind: SaveKind,
-    /// 由对方标准路径自动匹配生成的条目（用户手动编辑过后会清除）
+    /// 是否勾选参与「一键同步」（旧版本没有该字段时默认勾选，避免升级后全部失效）
+    #[serde(default = "default_sync_true")]
+    pub sync: bool,
+    /// 本地封面缓存路径（`covers/c_<hash>.rgba`），空 = 未设置封面
     #[serde(default)]
-    pub auto: bool,
+    pub cover: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -58,9 +63,6 @@ pub struct SaveStore {
     pub device_id: String,
     #[serde(default)]
     pub entries: Vec<SaveEntry>,
-    /// 用户主动删除过的存档名称（小写）：避免局域网对方清单再次自动匹配回来
-    #[serde(default)]
-    pub ignored: Vec<String>,
 }
 
 impl SaveStore {
@@ -91,20 +93,13 @@ impl SaveStore {
                 changed = true;
                 continue;
             }
+            if !e.cover.trim().is_empty() && !crate::cover::is_valid_cover_path(&e.cover) {
+                e.cover.clear();
+                changed = true;
+            }
             clean.push(e);
         }
         st.entries = clean;
-        let mut ignored_clean: Vec<String> = Vec::new();
-        let raw_ignored = std::mem::take(&mut st.ignored);
-        for k in raw_ignored {
-            let key = k.trim().to_lowercase();
-            if !key.is_empty() && !ignored_clean.contains(&key) && ignored_clean.len() < 256 {
-                ignored_clean.push(key);
-            } else {
-                changed = true;
-            }
-        }
-        st.ignored = ignored_clean;
         if changed {
             st.save();
         }
@@ -158,6 +153,8 @@ pub struct RemoteSaveInfo {
     pub file_count: u32,
     #[serde(default)]
     pub digest: String,
+    #[serde(default = "default_sync_true")]
+    pub sync: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -175,17 +172,6 @@ struct Peer {
     ip: String,
     port: u16,
     last_seen: Instant,
-}
-
-#[derive(Clone, Debug)]
-struct RemoteManifest {
-    #[allow(dead_code)]
-    peer_id: String,
-    #[allow(dead_code)]
-    peer_name: String,
-    saves: Vec<RemoteSaveInfo>,
-    #[allow(dead_code)]
-    fetched_at: Instant,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -272,11 +258,6 @@ impl Request {
 
 struct Shared {
     peers: HashMap<String, Peer>,
-    remotes: HashMap<String, RemoteManifest>,
-    last_try: HashMap<String, Instant>,
-    /// 正在后台拉取清单的设备 id（避免同一设备并发重复拉取 / 服务线程被网络阻塞）
-    fetching: HashSet<String>,
-    notices: Vec<(String, bool)>,
     busy: bool,
 }
 
@@ -287,50 +268,31 @@ enum JobMsg {
 /// 后台发现 / 服务 / 同步任务句柄（App 持有；轻量轮询 tick）。
 pub struct SyncService {
     store: Arc<Mutex<SaveStore>>,
-    enabled: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
     job_tx: mpsc::Sender<JobMsg>,
     job_rx: mpsc::Receiver<JobMsg>,
 }
 
 impl SyncService {
-    pub fn new(enabled: bool, store: Arc<Mutex<SaveStore>>) -> Self {
-        let enabled_flag = Arc::new(AtomicBool::new(enabled));
+    pub fn new(store: Arc<Mutex<SaveStore>>) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             peers: HashMap::new(),
-            remotes: HashMap::new(),
-            last_try: HashMap::new(),
-            fetching: HashSet::new(),
-            notices: Vec::new(),
             busy: false,
         }));
         let (job_tx, job_rx) = mpsc::channel::<JobMsg>();
         {
             let store = store.clone();
-            let enabled_flag = enabled_flag.clone();
             let shared = shared.clone();
             thread::Builder::new()
                 .name("gt-sync-service".into())
-                .spawn(move || service_loop(store, enabled_flag, shared))
+                .spawn(move || service_loop(store, shared))
                 .ok();
         }
         Self {
             store,
-            enabled: enabled_flag,
             shared,
             job_tx,
             job_rx,
-        }
-    }
-
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
-        if !on {
-            if let Ok(mut s) = self.shared.lock() {
-                s.peers.clear();
-                s.remotes.clear();
-                s.last_try.clear();
-            }
         }
     }
 
@@ -359,22 +321,12 @@ impl SyncService {
         out
     }
 
-    pub fn remote_saves(&self, peer_id: &str) -> Vec<RemoteSaveInfo> {
-        self.shared
-            .lock()
-            .ok()
-            .and_then(|s| s.remotes.get(peer_id).map(|m| m.saves.clone()))
-            .unwrap_or_default()
-    }
-
     pub fn is_busy(&self) -> bool {
         self.shared.lock().map(|s| s.busy).unwrap_or(false)
     }
 
+    /// 手动触发一次同步：只处理本机已勾选（`sync == true`）的存档条目。
     pub fn start_sync(&mut self, ctx: &egui::Context, peer: PeerView) -> Result<(), String> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Err("请先开启存档同步".into());
-        }
         {
             let mut s = self.shared.lock().map_err(|_| "同步状态忙".to_string())?;
             if s.busy {
@@ -383,18 +335,13 @@ impl SyncService {
             s.busy = true;
         }
         let store = self.store.clone();
-        let enabled = self.enabled.clone();
         let shared = self.shared.clone();
         let tx = self.job_tx.clone();
         let ctx = ctx.clone();
         let res_spawn = thread::Builder::new()
             .name("gt-sync-job".into())
             .spawn(move || {
-                let res = if !enabled.load(Ordering::Relaxed) {
-                    Err("存档同步已关闭".into())
-                } else {
-                    run_sync_job(&store, &enabled, &shared, &peer)
-                };
+                let res = run_sync_job(&store, &shared, &peer);
                 if let Ok(mut s) = shared.lock() {
                     s.busy = false;
                 }
@@ -410,17 +357,13 @@ impl SyncService {
         Ok(())
     }
 
-    /// 轮询同步结果 / 自动匹配提示，返回需要弹出的 toast（文案, 是否错误）。
+    /// 轮询手动同步结果，返回需要弹出的 toast（文案, 是否错误）。
     pub fn tick(&mut self) -> Vec<(String, bool)> {
         let mut out: Vec<(String, bool)> = Vec::new();
         while let Ok(msg) = self.job_rx.try_recv() {
             match msg {
                 JobMsg::Done(res) => out.push(format_summary(res)),
             }
-        }
-        if let Ok(mut s) = self.shared.lock() {
-            // busy 只由对应同步任务线程在结束时清除（避免旧任务结果清掉新任务的 busy 标记）
-            out.extend(s.notices.drain(..));
         }
         out
     }
@@ -1077,11 +1020,7 @@ fn replace_target(target: &Path, stage: &Path) -> Result<(), String> {
 
 // ============================================================ 局域网发现 + 服务端 ============================================================
 
-fn service_loop(
-    store: Arc<Mutex<SaveStore>>,
-    enabled: Arc<AtomicBool>,
-    shared: Arc<Mutex<Shared>>,
-) {
+fn service_loop(store: Arc<Mutex<SaveStore>>, shared: Arc<Mutex<Shared>>) {
     let mut udp: Option<UdpSocket> = None;
     let mut listener: Option<TcpListener> = None;
     let mut tcp_port: u16 = 0;
@@ -1089,21 +1028,6 @@ fn service_loop(
     let mut buf = [0u8; 2048];
 
     loop {
-        if !enabled.load(Ordering::Relaxed) {
-            if udp.is_some() || listener.is_some() {
-                udp = None;
-                listener = None;
-                tcp_port = 0;
-                if let Ok(mut s) = shared.lock() {
-                    s.peers.clear();
-                    s.remotes.clear();
-                    s.last_try.clear();
-                }
-            }
-            thread::sleep(Duration::from_millis(500));
-            continue;
-        }
-
         if udp.is_none() || listener.is_none() {
             let u = UdpSocket::bind(("0.0.0.0", UDP_PORT));
             let l = TcpListener::bind(("0.0.0.0", 0));
@@ -1124,19 +1048,19 @@ fn service_loop(
             }
         }
 
-        // 1) 周期广播自己的设备信息（设备名 + TCP 端口）
+        // 1) 周期广播自己的设备信息（设备名 + TCP 端口），仅用于发现局域网设备
         if last_announce.elapsed() >= ANNOUNCE_EVERY {
             last_announce = Instant::now();
             if tcp_port != 0 {
-                let (own_id, own_name) = match store.lock() {
-                    Ok(st) => (st.device_id.clone(), device_name()),
-                    Err(_) => (String::new(), device_name()),
-                };
+                let own_id = store
+                    .lock()
+                    .map(|st| st.device_id.clone())
+                    .unwrap_or_default();
                 if !own_id.is_empty() {
                     let pkt = Announce {
                         magic: MAGIC.to_string(),
                         id: own_id,
-                        name: own_name,
+                        name: device_name(),
                         port: tcp_port,
                     };
                     if let Ok(bytes) = serde_json::to_vec(&pkt) {
@@ -1189,8 +1113,6 @@ fn service_loop(
                                     .collect();
                                 for k in old {
                                     s.peers.remove(&k);
-                                    s.remotes.remove(&k);
-                                    s.last_try.remove(&k);
                                 }
                             }
                         }
@@ -1207,110 +1129,24 @@ fn service_loop(
             if let Ok(mut s) = shared.lock() {
                 s.peers
                     .retain(|_, p| now.duration_since(p.last_seen) <= PEER_TIMEOUT);
-                let online: HashSet<String> = s.peers.keys().cloned().collect();
-                s.remotes.retain(|id, _| online.contains(id));
-                s.last_try.retain(|id, _| online.contains(id));
             }
         }
 
-        // 4) 接受对方的存档清单 / 文件请求（每个连接单独线程，超时保护）
+        // 4) 接受对方在手动同步时发来的清单 / 文件请求（每个连接单独线程，超时保护）
         if let Some(l) = &listener {
             loop {
                 match l.accept() {
                     Ok((stream, addr)) => {
                         let store = store.clone();
                         let shared = shared.clone();
-                        let enabled = enabled.clone();
                         let _ = thread::Builder::new()
                             .name("gt-sync-conn".into())
                             .spawn(move || {
-                                handle_conn(stream, addr, store, shared, enabled);
+                                handle_conn(stream, addr, store, shared);
                             });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
-                }
-            }
-        }
-
-        // 5) 刷新在线设备的存档清单（后台线程逐个拉取，绝不阻塞发现/接受连接，避免两端互相等待死锁）
-        let due: Vec<(PeerView, String)> = {
-            match shared.lock() {
-                Ok(s) => s
-                    .peers
-                    .values()
-                    .filter(|p| {
-                        !s.fetching.contains(&p.id)
-                            && s.last_try
-                                .get(&p.id)
-                                .map(|t| t.elapsed() >= MANIFEST_REFRESH)
-                                .unwrap_or(true)
-                    })
-                    .map(|p| {
-                        (
-                            PeerView {
-                                id: p.id.clone(),
-                                name: p.name.clone(),
-                                ip: p.ip.clone(),
-                                port: p.port,
-                            },
-                            own_id.clone(),
-                        )
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
-        };
-        for (peer, own_id) in due {
-            if own_id.is_empty() || !enabled.load(Ordering::Relaxed) {
-                continue;
-            }
-            {
-                if let Ok(mut s) = shared.lock() {
-                    if s.fetching.contains(&peer.id) {
-                        continue;
-                    }
-                    s.fetching.insert(peer.id.clone());
-                    s.last_try.insert(peer.id.clone(), Instant::now());
-                }
-            }
-            let store_c = store.clone();
-            let shared_c = shared.clone();
-            let enabled_c = enabled.clone();
-            let peer_id = peer.id.clone();
-            let peer_id_err = peer.id.clone();
-            let spawn_res = thread::Builder::new()
-                .name("gt-sync-fetch".into())
-                .spawn(move || {
-                    if enabled_c.load(Ordering::Relaxed) {
-                        if let Ok(resp) =
-                            sync_fetch_manifest(&store_c, &shared_c, &peer, &own_id, 3, &enabled_c)
-                        {
-                            if enabled_c.load(Ordering::Relaxed) {
-                                if let Ok(mut s) = shared_c.lock() {
-                                    if s.peers.contains_key(&peer.id) {
-                                        s.remotes.insert(
-                                            peer.id.clone(),
-                                            RemoteManifest {
-                                                peer_id: peer.id.clone(),
-                                                peer_name: peer.name.clone(),
-                                                saves: resp.saves,
-                                                fetched_at: Instant::now(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(mut s) = shared_c.lock() {
-                        s.fetching.remove(&peer_id);
-                    }
-                });
-            if spawn_res.is_err() {
-                if let Ok(mut s) = shared.lock() {
-                    s.fetching.remove(&peer_id_err);
-                    s.last_try.remove(&peer_id_err);
                 }
             }
         }
@@ -1359,7 +1195,6 @@ fn handle_conn(
     _addr: SocketAddr,
     store: Arc<Mutex<SaveStore>>,
     shared: Arc<Mutex<Shared>>,
-    enabled: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
@@ -1379,10 +1214,6 @@ fn handle_conn(
             return;
         }
     };
-    if !enabled.load(Ordering::Relaxed) {
-        send_simple_err(&mut stream, "对方未开启存档同步");
-        return;
-    }
     if !peer_known(&shared, req.from_id()) {
         send_simple_err(&mut stream, "未识别的设备");
         return;
@@ -1408,13 +1239,25 @@ fn handle_conn(
                 send_simple_err(&mut stream, "存档名称无效");
                 return;
             }
-            let exists = store
+            let existing = store
                 .lock()
-                .map(|s| s.entries.iter().any(|e| norm_name(&e.name) == norm_name(&display)))
-                .unwrap_or(false);
-            if exists {
-                send_simple(&mut stream, true, "", Vec::new(), kind);
-                return;
+                .ok()
+                .and_then(|s| {
+                    s.entries
+                        .iter()
+                        .find(|e| norm_name(&e.name) == norm_name(&display))
+                        .map(|e| e.sync)
+                });
+            match existing {
+                Some(true) => {
+                    send_simple(&mut stream, true, "", Vec::new(), kind);
+                    return;
+                }
+                Some(false) => {
+                    send_simple(&mut stream, false, "对方未勾选该游戏", Vec::new(), kind);
+                    return;
+                }
+                None => {}
             }
             let Some(path) = resolve_token_local(&token) else {
                 send_simple(&mut stream, false, "无法自动匹配路径", Vec::new(), kind);
@@ -1428,9 +1271,7 @@ fn handle_conn(
             let key = norm_name(&display);
             let added = match store.lock() {
                 Ok(mut st) => {
-                    if st.ignored.iter().any(|k| *k == key) {
-                        false
-                    } else if st.entries.iter().any(|e| norm_name(&e.name) == key) {
+                    if st.entries.iter().any(|e| norm_name(&e.name) == key) {
                         true
                     } else if st.entries.len() >= 256
                         || st
@@ -1444,7 +1285,8 @@ fn handle_conn(
                             name: display,
                             path: norm,
                             kind,
-                            auto: true,
+                            sync: true,
+                            cover: String::new(),
                         });
                         st.save();
                         true
@@ -1465,6 +1307,10 @@ fn handle_conn(
                 send_simple_err(&mut stream, "对方没有这个存档");
                 return;
             };
+            if !entry.sync {
+                send_simple_err(&mut stream, "对方未勾选该游戏");
+                return;
+            }
             handle_get(&mut stream, &entry);
         }
         Request::Put {
@@ -1510,6 +1356,7 @@ fn build_manifest(store: &Arc<Mutex<SaveStore>>) -> ManifestResp {
             size: meta.size,
             file_count: meta.file_count,
             digest: meta.digest,
+            sync: e.sync,
         });
     }
     ManifestResp {
@@ -1587,43 +1434,44 @@ fn resolve_put_entry(
     name: &str,
     token: &Option<String>,
     kind: SaveKind,
-) -> Option<SaveEntry> {
+) -> Result<SaveEntry, String> {
     if kind != SaveKind::Folder {
-        return None;
+        return Err("仅支持同步文件夹存档".into());
     }
     let display = sanitize_save_name(name);
     if display.is_empty() {
-        return None;
+        return Err("存档名称无效".into());
     }
     {
-        let Ok(st) = store.lock() else {
-            return None;
-        };
+        let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
         if let Some(e) = st
             .entries
             .iter()
             .find(|e| norm_name(&e.name) == norm_name(&display))
         {
-            return Some(e.clone());
+            if !e.sync {
+                return Err("对方未勾选该游戏".into());
+            }
+            return Ok(e.clone());
         }
     }
-    let tok = token.as_deref()?;
-    let path = resolve_token_local(tok)?;
+    let tok = token.as_deref().ok_or_else(|| "对方尚未添加该存档".to_string())?;
+    let path = resolve_token_local(tok).ok_or_else(|| "对方尚未添加该存档".to_string())?;
     if !safe_auto_path(&path) {
-        return None;
+        return Err("对方尚未添加该存档".into());
     }
     let norm = normalize_win_path(&path.to_string_lossy());
     let key = norm_name(&display);
-    let mut st = store.lock().ok()?;
-    if st.ignored.iter().any(|k| *k == key) {
-        return None;
-    }
+    let mut st = store.lock().map_err(|_| "存档数据忙".to_string())?;
     if let Some(e) = st
         .entries
         .iter()
         .find(|e| norm_name(&e.name) == key)
     {
-        return Some(e.clone());
+        if !e.sync {
+            return Err("对方未勾选该游戏".into());
+        }
+        return Ok(e.clone());
     }
     if st.entries.len() >= 256
         || st
@@ -1631,17 +1479,18 @@ fn resolve_put_entry(
             .iter()
             .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
     {
-        return None;
+        return Err("对方尚未添加该存档".into());
     }
     let entry = SaveEntry {
         name: display,
         path: norm,
         kind,
-        auto: true,
+        sync: true,
+        cover: String::new(),
     };
     st.entries.push(entry.clone());
     st.save();
-    Some(entry)
+    Ok(entry)
 }
 
 fn handle_put(
@@ -1657,9 +1506,12 @@ fn handle_put(
         send_simple_err(stream, "仅支持同步文件夹存档");
         return;
     }
-    let Some(entry) = resolve_put_entry(store, name, token, kind) else {
-        send_simple_err(stream, "对方尚未添加该存档");
-        return;
+    let entry = match resolve_put_entry(store, name, token, kind) {
+        Ok(entry) => entry,
+        Err(e) => {
+            send_simple_err(stream, &e);
+            return;
+        }
     };
     if entry.kind != kind {
         send_simple_err(stream, "两台电脑的存档类型不一致");
@@ -1827,82 +1679,6 @@ fn rpc_ensure(
     let resp: SimpleResp =
         serde_json::from_slice(&line).map_err(|_| "对方响应无效".to_string())?;
     Ok(resp.ok)
-}
-
-fn auto_add_remote_entries(store: &Arc<Mutex<SaveStore>>, saves: &[RemoteSaveInfo]) -> Vec<String> {
-    let mut added: Vec<String> = Vec::new();
-    let Ok(mut st) = store.lock() else {
-        return added;
-    };
-    for r in saves {
-        if r.kind != SaveKind::Folder {
-            continue;
-        }
-        let name = sanitize_save_name(&r.name);
-        if name.is_empty() {
-            continue;
-        }
-        let key = norm_name(&name);
-        if st.ignored.iter().any(|k| *k == key) {
-            continue;
-        }
-        if st.entries.iter().any(|e| norm_name(&e.name) == key) {
-            continue;
-        }
-        let Some(tok) = r.token.as_deref() else {
-            continue;
-        };
-        let Some(path) = resolve_token_local(tok) else {
-            continue;
-        };
-        if !safe_auto_path(&path) {
-            continue;
-        }
-        let norm = normalize_win_path(&path.to_string_lossy());
-        if st.entries.len() >= 256
-            || st
-                .entries
-                .iter()
-                .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
-        {
-            continue;
-        }
-        st.entries.push(SaveEntry {
-            name: name.clone(),
-            path: norm,
-            kind: r.kind,
-            auto: true,
-        });
-        added.push(name);
-    }
-    if !added.is_empty() {
-        st.save();
-    }
-    added
-}
-
-fn sync_fetch_manifest(
-    store: &Arc<Mutex<SaveStore>>,
-    shared: &Arc<Mutex<Shared>>,
-    peer: &PeerView,
-    own_id: &str,
-    io_secs: u64,
-    enabled: &AtomicBool,
-) -> Result<ManifestResp, String> {
-    let resp = fetch_manifest_from(peer, own_id, io_secs)?;
-    if !enabled.load(Ordering::Relaxed) {
-        return Ok(resp);
-    }
-    let added = auto_add_remote_entries(store, &resp.saves);
-    if !added.is_empty() {
-        if let Ok(mut s) = shared.lock() {
-            s.notices.push((
-                format!("已自动匹配 {} 个存档：{}", added.len(), added.join("、")),
-                false,
-            ));
-        }
-    }
-    Ok(resp)
 }
 
 fn download_save(
@@ -2143,52 +1919,41 @@ fn format_summary(res: Result<SyncSummary, String>) -> (String, bool) {
 
 fn run_sync_job(
     store: &Arc<Mutex<SaveStore>>,
-    enabled: &Arc<AtomicBool>,
     shared: &Arc<Mutex<Shared>>,
     peer: &PeerView,
 ) -> Result<SyncSummary, String> {
-    if !enabled.load(Ordering::Relaxed) {
-        return Err("存档同步已关闭".into());
-    }
-    let own_id = {
+    let (own_id, selected) = {
         let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-        st.device_id.clone()
-    };
-    let resp = sync_fetch_manifest(store, shared, peer, &own_id, 15, enabled)?;
-    let mut remote_saves = resp.saves;
-    if let Ok(mut s) = shared.lock() {
-        s.remotes.insert(
-            peer.id.clone(),
-            RemoteManifest {
-                peer_id: peer.id.clone(),
-                peer_name: peer.name.clone(),
-                saves: remote_saves.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-    }
-
-    // 如果本机有对方清单里没有的标准路径存档，先让对方按标准路径令牌自动补上条目，再重新拉清单比较真实文件时间
-    let need_ensure: Vec<(String, String, SaveKind)> = {
-        let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-        st.entries
+        let sel: Vec<SaveEntry> = st
+            .entries
             .iter()
-            .filter_map(|e| {
-                if remote_saves
-                    .iter()
-                    .any(|r| norm_name(&r.name) == norm_name(&e.name))
-                {
-                    return None;
-                }
-                to_token_path(&e.path).map(|t| (e.name.clone(), t, e.kind))
-            })
-            .collect()
+            .filter(|e| e.sync && !e.name.is_empty() && !e.path.is_empty())
+            .cloned()
+            .collect();
+        (st.device_id.clone(), sel)
     };
+    if selected.is_empty() {
+        return Err("请先勾选要同步的游戏".into());
+    }
+    let resp = fetch_manifest_from(peer, &own_id, 15)?;
+    let mut remote_saves = resp.saves;
+    let _ = shared;
+
+    // 如果本机勾选了对方清单里没有的标准路径存档，让对方按标准路径令牌补上条目（仅手动一键同步时发生）
+    let need_ensure: Vec<(String, String, SaveKind)> = selected
+        .iter()
+        .filter_map(|e| {
+            if remote_saves
+                .iter()
+                .any(|r| norm_name(&r.name) == norm_name(&e.name))
+            {
+                return None;
+            }
+            to_token_path(&e.path).map(|t| (e.name.clone(), t, e.kind))
+        })
+        .collect();
     let mut ensured = false;
     for (name, token, kind) in need_ensure {
-        if !enabled.load(Ordering::Relaxed) {
-            return Err("存档同步已关闭".into());
-        }
         match rpc_ensure(peer, &own_id, &name, &token, kind) {
             Ok(true) => ensured = true,
             Ok(false) => {}
@@ -2196,33 +1961,12 @@ fn run_sync_job(
         }
     }
     if ensured {
-        let r2 = sync_fetch_manifest(store, shared, peer, &own_id, 15, enabled)?;
+        let r2 = fetch_manifest_from(peer, &own_id, 15)?;
         remote_saves = r2.saves;
-        if let Ok(mut s) = shared.lock() {
-            s.remotes.insert(
-                peer.id.clone(),
-                RemoteManifest {
-                    peer_id: peer.id.clone(),
-                    peer_name: peer.name.clone(),
-                    saves: remote_saves.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
-        }
     }
 
-    let local_entries = {
-        let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-        st.entries.clone()
-    };
     let mut summary = SyncSummary::default();
-    for e in &local_entries {
-        if !enabled.load(Ordering::Relaxed) {
-            return Err("存档同步已关闭".into());
-        }
-        if e.name.is_empty() || e.path.is_empty() {
-            continue;
-        }
+    for e in &selected {
         let Some(r) = remote_saves
             .iter()
             .find(|r| norm_name(&r.name) == norm_name(&e.name))
@@ -2230,6 +1974,11 @@ fn run_sync_job(
             summary.unpaired += 1;
             continue;
         };
+        if !r.sync {
+            summary.failed += 1;
+            summary.push_err(&e.name, "对方未勾选该游戏");
+            continue;
+        }
         let files = match collect_local_files(&e.path, e.kind) {
             Ok(f) => f,
             Err(err) => {

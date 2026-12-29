@@ -568,6 +568,43 @@ pub fn draw_icon(p: &Painter, name: &str, c: Pos2, s: f32, color: Color32, w: f3
             p.line_segment([pt(0.0, -0.55), pt(0.0, 0.55)], st);
         }
         "minus" => { p.line_segment([pt(-0.55, 0.0), pt(0.55, 0.0)], st); }
+        "sync" => {
+            // 两段相对箭头（存档同步）
+            for sign in [-1.0f32, 1.0] {
+                let a0 = if sign > 0.0 { -0.15 } else { std::f32::consts::PI - 0.15 };
+                let a1 = a0 + 0.95;
+                let pts = arc(c, 0.66 * u, a0, a1, 14);
+                let end = *pts.last().unwrap();
+                let prev = pts[pts.len() - 3];
+                let ang = (end.y - prev.y).atan2(end.x - prev.x) + sign * 0.55;
+                p.add(Shape::line(pts, st));
+                p.line_segment([end, Pos2::new(end.x - ang.cos() * 0.34 * u, end.y - ang.sin() * 0.34 * u)], st);
+            }
+        }
+        "edit" => {
+            line(vec![
+                pt(-0.72, 0.72),
+                pt(-0.56, 0.24),
+                pt(0.46, -0.78),
+                pt(0.78, -0.46),
+                pt(-0.24, 0.56),
+                pt(-0.72, 0.72),
+            ]);
+            p.line_segment([pt(-0.56, 0.24), pt(-0.24, 0.56)], st);
+        }
+        "trash" => {
+            p.line_segment([pt(-0.72, -0.46), pt(0.72, -0.46)], st);
+            line(vec![pt(-0.26, -0.46), pt(-0.26, -0.72), pt(0.26, -0.72), pt(0.26, -0.46)]);
+            line(vec![pt(-0.52, -0.46), pt(-0.44, 0.74), pt(0.44, 0.74), pt(0.52, -0.46)]);
+            p.line_segment([pt(-0.16, -0.16), pt(-0.16, 0.44)], Stroke::new(w * 0.85, color));
+            p.line_segment([pt(0.16, -0.16), pt(0.16, 0.44)], Stroke::new(w * 0.85, color));
+        }
+        "image" => {
+            let r = Rect::from_min_max(pt(-0.86, -0.66), pt(0.86, 0.66));
+            p.rect_stroke(r, Rounding::same(0.16 * u), st);
+            p.circle_filled(pt(-0.38, -0.28), 0.13 * u, color);
+            line(vec![pt(-0.74, 0.44), pt(-0.22, -0.04), pt(0.08, 0.24), pt(0.36, 0.02), pt(0.74, 0.44)]);
+        }
         "folder" => {
             line(vec![
                 pt(-0.86, -0.54),

@@ -34,6 +34,7 @@ pub mod ids {
     pub const PANEL_HIDE: u64 = 5;
     pub const NAV_MACROS: u64 = 6;
     pub const NAV_PROCESS: u64 = 7;
+    pub const NAV_SAVE: u64 = 8;
 
     pub const HOME_FREEZE: u64 = 10;
     pub const HOME_LIMIT: u64 = 11;
@@ -134,69 +135,51 @@ pub mod ids {
     pub const MACRO_TOOL_OPT_BASE: u64 = 0x3B00_0000;
     pub const MACRO_FPS_PRESET_BASE: u64 = 0x3C00_0000;
     pub const SET_DISPLAY_BASE: u64 = 0x5400_0000;
-    pub const SET_SAVE_SYNC: u64 = 48;
-    pub const SET_SAVE_MANAGE: u64 = 49;
-    pub const SET_SAVE_SYNC_NOW: u64 = 102;
-
-    // ---- 存档同步弹窗 ----
-    pub const SAVE_MANAGE_ADD: u64 = 110;
-    pub const SAVE_MANAGE_CLOSE: u64 = 111;
+    pub const SAVE_ADD: u64 = 110;
+    pub const SAVE_SYNC_NOW: u64 = 102;
+    pub const SAVE_PEER_SELECT: u64 = 117;
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
-    pub const SAVE_MANAGE_DETECT: u64 = 116;
-    pub const SAVE_PEER_BASE: u64 = 0x5500_0000;
-    pub const SAVE_EDIT_BASE: u64 = 0x5600_0000;
-    pub const SAVE_DEL_BASE: u64 = 0x5700_0000;
-    pub const SAVE_REMOTE_ADD_BASE: u64 = 0x5800_0000;
+    pub const SAVE_EDIT_DETECT: u64 = 118;
+    pub const SAVE_EDIT_COVER_SCRAPE: u64 = 119;
+    pub const SAVE_EDIT_COVER_SEARCH: u64 = 120;
+    pub const SAVE_EDIT_COVER_UPLOAD: u64 = 121;
+    pub const SAVE_EDIT_COVER_BACK: u64 = 122;
+    pub const SAVE_TOGGLE_BASE: u64 = 0x5900_0000;
+    pub const SAVE_ROW_EDIT_BASE: u64 = 0x5A00_0000;
+    pub const SAVE_ROW_DEL_BASE: u64 = 0x5B00_0000;
+    pub const SAVE_COVER_RESULT_BASE: u64 = 0x5C00_0000;
 
-    pub fn save_peer(idx: usize) -> u64 {
-        SAVE_PEER_BASE + idx as u64
+    pub fn save_toggle_id(idx: usize) -> u64 {
+        SAVE_TOGGLE_BASE + idx as u64
     }
-    pub fn save_peer_idx(id: u64) -> Option<usize> {
-        if id >= SAVE_PEER_BASE && id < SAVE_PEER_BASE + 0x100 {
-            Some((id - SAVE_PEER_BASE) as usize)
-        } else {
-            None
-        }
+    pub fn save_toggle_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_TOGGLE_BASE)
     }
-    pub fn save_edit_id(idx: usize) -> u64 {
-        SAVE_EDIT_BASE + idx as u64
+    pub fn save_row_edit_id(idx: usize) -> u64 {
+        SAVE_ROW_EDIT_BASE + idx as u64
     }
-    pub fn save_edit_idx(id: u64) -> Option<usize> {
-        if id >= SAVE_EDIT_BASE && id < SAVE_EDIT_BASE + 0x1000 {
-            Some((id - SAVE_EDIT_BASE) as usize)
-        } else {
-            None
-        }
+    pub fn save_row_edit_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_ROW_EDIT_BASE)
     }
-    pub fn save_del_id(idx: usize) -> u64 {
-        SAVE_DEL_BASE + idx as u64
+    pub fn save_row_del_id(idx: usize) -> u64 {
+        SAVE_ROW_DEL_BASE + idx as u64
     }
-    pub fn save_del_idx(id: u64) -> Option<usize> {
-        if id >= SAVE_DEL_BASE && id < SAVE_DEL_BASE + 0x1000 {
-            Some((id - SAVE_DEL_BASE) as usize)
-        } else {
-            None
-        }
+    pub fn save_row_del_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_ROW_DEL_BASE)
     }
-    pub fn save_remote_add_id(idx: usize) -> u64 {
-        SAVE_REMOTE_ADD_BASE + idx as u64
+    /// 列表行（勾选 / 编辑 / 删除任意一个控件）对应的条目下标，用于焦点滚入。
+    pub fn save_row_idx(id: u64) -> Option<usize> {
+        save_toggle_idx(id)
+            .or_else(|| save_row_edit_idx(id))
+            .or_else(|| save_row_del_idx(id))
     }
-    pub fn save_remote_add_idx(id: u64) -> Option<usize> {
-        if id >= SAVE_REMOTE_ADD_BASE && id < SAVE_REMOTE_ADD_BASE + 0x1000 {
-            Some((id - SAVE_REMOTE_ADD_BASE) as usize)
-        } else {
-            None
-        }
+    pub fn save_cover_result_id(idx: usize) -> u64 {
+        SAVE_COVER_RESULT_BASE + idx as u64
     }
-    pub fn is_save_modal_item(id: u64) -> bool {
-        id == SAVE_MANAGE_ADD
-            || id == SAVE_MANAGE_CLOSE
-            || id == SAVE_MANAGE_DETECT
-            || save_edit_idx(id).is_some()
-            || save_del_idx(id).is_some()
-            || save_remote_add_idx(id).is_some()
+    pub fn save_cover_result_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_COVER_RESULT_BASE)
     }
     pub fn display_card(idx: usize) -> u64 {
         SET_DISPLAY_BASE + idx as u64
@@ -330,6 +313,7 @@ pub enum Page {
     Limiter,
     Process,
     Macros,
+    SaveSync,
     Settings,
 }
 
@@ -341,16 +325,18 @@ impl Page {
             Page::Limiter => 2,
             Page::Process => 3,
             Page::Macros => 4,
-            Page::Settings => 5,
+            Page::SaveSync => 5,
+            Page::Settings => 6,
         }
     }
     pub fn from_index(i: i32) -> Page {
-        match i.rem_euclid(6) {
+        match i.rem_euclid(7) {
             0 => Page::Home,
             1 => Page::Fridge,
             2 => Page::Limiter,
             3 => Page::Process,
             4 => Page::Macros,
+            5 => Page::SaveSync,
             _ => Page::Settings,
         }
     }
@@ -510,19 +496,21 @@ pub struct App {
     // 自动更新（读取 GitHub latest.json / 下载 Release / 重启替换）
     pub updater: crate::updater::Updater,
 
-    // 局域网存档同步（共享 saves.json 数据 + 发现/同步服务）
+    // 局域网存档同步（共享 saves.json 数据 + 发现/手动一键同步服务）
     pub save_store: Arc<Mutex<crate::sync::SaveStore>>,
     pub sync: crate::sync::SyncService,
-    pub save_modal: bool,
-    pub save_edit: Option<save_page::SaveEdit>,
-    pub save_manage_scroll: f32,
-    /// 设置页当前展示的设备 id 顺序（最多 6 个），用于把点击索引稳定映射回设备
+    /// 「存档」页列表滚动偏移
+    pub save_sync_scroll: f32,
+    /// 当前在线设备 id 顺序（与设置里的选择同步）
     pub save_peer_ids: Vec<String>,
-    // 自动识别已安装游戏的存档文件夹（后台线程 + 结果回传）
-    pub save_detect_busy: bool,
-    save_detect_auto: bool,
-    pub save_detect_tx: mpsc::Sender<crate::savedetect::DetectOutcome>,
-    pub save_detect_rx: mpsc::Receiver<crate::savedetect::DetectOutcome>,
+    /// 添加 / 编辑游戏弹窗
+    pub save_game_modal: Option<save_page::SaveGameModal>,
+    /// 封面纹理缓存（key = 本地 .rgba 缓存路径；None = 解码失败占位）
+    pub save_cover_tex: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// 封面 / 搜索 / 自动识别存档位置 后台任务通道
+    pub save_bg_tx: mpsc::Sender<save_page::SaveBgMsg>,
+    pub save_bg_rx: mpsc::Receiver<save_page::SaveBgMsg>,
+    pub save_bg_seq: u64,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -588,9 +576,19 @@ impl App {
         let (sleep_tx, sleep_rx) = mpsc::channel::<SleepOutcome>();
         let (macro_tool_tx, macro_tool_rx) = mpsc::channel::<macros::MacroMsg>();
         let save_store = Arc::new(Mutex::new(crate::sync::SaveStore::load()));
-        let sync = crate::sync::SyncService::new(settings.save_sync_enabled, save_store.clone());
-        let (save_detect_tx, save_detect_rx) =
-            mpsc::channel::<crate::savedetect::DetectOutcome>();
+        // 启动时清理不再被任何游戏条目引用的旧封面缓存（避免历史缓存长期占用磁盘）
+        if let Ok(st) = save_store.lock() {
+            let keep: Vec<String> = st
+                .entries
+                .iter()
+                .filter(|e| !e.cover.trim().is_empty())
+                .map(|e| e.cover.clone())
+                .collect();
+            drop(st);
+            crate::cover::gc_unreferenced(&keep);
+        }
+        let sync = crate::sync::SyncService::new(save_store.clone());
+        let (save_bg_tx, save_bg_rx) = mpsc::channel::<save_page::SaveBgMsg>();
 
         Self {
             settings,
@@ -673,14 +671,13 @@ impl App {
             updater: crate::updater::Updater::new(),
             save_store,
             sync,
-            save_modal: false,
-            save_edit: None,
-            save_manage_scroll: 0.0,
+            save_sync_scroll: 0.0,
             save_peer_ids: Vec::new(),
-            save_detect_busy: false,
-            save_detect_auto: false,
-            save_detect_tx,
-            save_detect_rx,
+            save_game_modal: None,
+            save_cover_tex: std::collections::HashMap::new(),
+            save_bg_tx,
+            save_bg_rx,
+            save_bg_seq: 0,
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -732,6 +729,18 @@ impl App {
                         .first()
                         .map(|m| ids::macro_tile(m.id))
                         .unwrap_or(ids::MACRO_ADD)
+                }
+            }
+            Page::SaveSync => {
+                let has_entries = self
+                    .save_store
+                    .lock()
+                    .map(|s| !s.entries.is_empty())
+                    .unwrap_or(false);
+                if has_entries {
+                    ids::save_toggle_id(0)
+                } else {
+                    ids::SAVE_ADD
                 }
             }
             Page::Settings => ids::SET_HOTKEY_PANEL_KEY,
@@ -919,9 +928,9 @@ impl App {
         self.process_search_modal = false;
         self.process_search_buf.clear();
         self.process_focus_pending = false;
-        self.save_modal = false;
-        self.save_edit = None;
-        self.save_manage_scroll = 0.0;
+        self.save_game_modal = None;
+        self.save_sync_scroll = 0.0;
+        self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;
@@ -1083,6 +1092,20 @@ impl App {
         res
     }
 
+    /// 弹出系统「选择图片」对话框（上传游戏封面，守护逻辑同 pick_file_guarded）。
+    pub fn pick_image_guarded(&mut self) -> Option<String> {
+        let res = if self.hwnd != 0 {
+            native::pick_image_dialog(self.hwnd as native::HWND)
+        } else {
+            None
+        };
+        self.focus_guard_until = Instant::now() + Duration::from_millis(420);
+        if self.hwnd != 0 {
+            native::force_foreground(self.hwnd as native::HWND);
+        }
+        res
+    }
+
     /// 每帧推进面板滑入 / 滑出动画；同时低频重新置顶，确保覆盖任务栏。
     fn tick_panel_anim(&mut self, ctx: &Context) {
         if self.hwnd == 0 || !self.visible {
@@ -1175,9 +1198,9 @@ impl App {
             self.macro_delay_modal = None;
             self.macro_fps_modal = None;
             self.vk_modal = None;
-            self.save_modal = false;
-            self.save_edit = None;
-            self.save_manage_scroll = 0.0;
+            self.save_game_modal = None;
+            self.save_sync_scroll = 0.0;
+            self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
             self.args_modal = None;
             self.args_buf.clear();
             self.args_focus_pending = false;
@@ -1245,6 +1268,7 @@ impl App {
                     self.macro_toggle_edit_mode(ctx);
                 }
             }
+            Page::SaveSync => {}
             Page::Settings => {}
         }
         ctx.request_repaint();
@@ -1697,10 +1721,10 @@ impl App {
     }
 
     fn poll_async(&mut self, ctx: &Context) {
-        // ---- 自动识别游戏存档（后台线程结果）----
-        self.poll_save_detect(ctx);
+        // ---- 存档弹窗后台任务：封面刮削 / 搜索 / 自动识别存档位置 ----
+        self.poll_save_bg(ctx);
 
-        // ---- 局域网存档同步：同步结果 / 自动匹配提示 ----
+        // ---- 局域网存档同步：手动一键同步结果 ----
         let sync_notices = self.sync.tick();
         if !sync_notices.is_empty() {
             for (t, e) in sync_notices {
@@ -1882,31 +1906,28 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
-        // 存档编辑弹窗（最上层）：A 保存 / B 取消，其它输入屏蔽（文字由输入框接收）
-        if self.save_edit.is_some() {
-            match ia {
-                InputAction::Accept => self.confirm_save_edit(ctx),
-                InputAction::Back => self.cancel_save_edit(ctx),
-                _ => {}
-            }
-            return;
-        }
-        // 管理存档弹窗：方向键在弹窗控件间移动，A 确认，B 关闭弹窗（回到设置页）
-        if self.save_modal {
+        // 添加 / 编辑游戏弹窗（最上层）：方向键在弹窗按钮间移动，A 触发当前按钮（默认保存），B 取消
+        if self.save_game_modal.is_some() {
             match ia {
                 InputAction::Dir(d) => {
-                    if self.nav.navigate_filtered(d, ids::is_save_modal_item) {
+                    // 正在用键盘编辑输入框时，方向键留给文本光标
+                    let text_focus = ctx.memory(|m| m.focused().is_some());
+                    if !text_focus && self.nav.navigate_filtered(d, save_page::is_save_modal_item) {
                         ctx.request_repaint();
                     }
                 }
                 InputAction::Accept => {
-                    if let Some(cur) = self.nav.current() {
-                        if ids::is_save_modal_item(cur) {
-                            self.handle_action(cur, ctx);
+                    let cur = self.nav.current();
+                    match cur {
+                        Some(ids::SAVE_EDIT_CANCEL) => self.close_save_game_modal(ctx),
+                        Some(ids::SAVE_EDIT_SAVE) => self.confirm_save_game_modal(ctx),
+                        Some(id) if save_page::is_save_modal_item(id) => {
+                            self.handle_save_modal_action(id, ctx)
                         }
+                        _ => self.confirm_save_game_modal(ctx),
                     }
                 }
-                InputAction::Back => self.close_save_modal(ctx),
+                InputAction::Back => self.close_save_game_modal(ctx),
                 _ => {}
             }
             return;
@@ -2061,14 +2082,9 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
-        // 存档编辑弹窗：B / Esc 取消
-        if self.save_edit.is_some() {
-            self.cancel_save_edit(ctx);
-            return;
-        }
-        // 管理存档弹窗：B / Esc 关闭弹窗回到设置页
-        if self.save_modal {
-            self.close_save_modal(ctx);
+        // 添加 / 编辑游戏弹窗：B / Esc 取消
+        if self.save_game_modal.is_some() {
+            self.close_save_game_modal(ctx);
             return;
         }
         // 冰箱结束任务确认框：B 取消
@@ -2139,39 +2155,10 @@ impl App {
         if self.closing {
             return;
         }
-        // ---- 存档编辑弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
-        if self.save_edit.is_some() {
+        // ---- 添加 / 编辑游戏弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
+        if self.save_game_modal.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.cancel_save_edit(ctx);
-            }
-            return;
-        }
-        // ---- 管理存档弹窗：只允许方向键 / Enter / Esc 操作弹窗内控件 ----
-        if self.save_modal {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.handle_input(InputAction::Back, ctx);
-                return;
-            }
-            let mut acts: Vec<InputAction> = Vec::new();
-            ctx.input(|i| {
-                if i.key_pressed(Key::Enter) {
-                    acts.push(InputAction::Accept);
-                }
-                if i.key_pressed(Key::ArrowUp) {
-                    acts.push(InputAction::Dir(NavDir::Up));
-                }
-                if i.key_pressed(Key::ArrowDown) {
-                    acts.push(InputAction::Dir(NavDir::Down));
-                }
-                if i.key_pressed(Key::ArrowLeft) {
-                    acts.push(InputAction::Dir(NavDir::Left));
-                }
-                if i.key_pressed(Key::ArrowRight) {
-                    acts.push(InputAction::Dir(NavDir::Right));
-                }
-            });
-            for a in acts {
-                self.handle_input(a, ctx);
+                self.close_save_game_modal(ctx);
             }
             return;
         }
@@ -2306,6 +2293,9 @@ impl App {
                 actions.push(InputAction::GotoPage(Page::Macros));
             }
             if k(Key::Num6) {
+                actions.push(InputAction::GotoPage(Page::SaveSync));
+            }
+            if k(Key::Num7) {
                 actions.push(InputAction::GotoPage(Page::Settings));
             }
         });
@@ -2466,14 +2456,9 @@ impl App {
         if self.sleep_active {
             return;
         }
-        // 存档编辑 / 管理弹窗打开时：只响应弹窗内控件，屏蔽底层页面
-        if self.save_edit.is_some() {
-            self.handle_save_edit_action(id, ctx);
-            ctx.request_repaint();
-            return;
-        }
-        if self.save_modal {
-            self.handle_save_manage_action(id, ctx);
+        // 添加 / 编辑游戏弹窗打开时：只响应弹窗内控件，屏蔽底层页面
+        if self.save_game_modal.is_some() {
+            self.handle_save_modal_action(id, ctx);
             ctx.request_repaint();
             return;
         }
@@ -2514,6 +2499,16 @@ impl App {
             ids::NAV_LIMITER => self.goto(Page::Limiter),
             ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
+            ids::NAV_SAVE => self.goto(Page::SaveSync),
+            ids::SAVE_ADD | ids::SAVE_SYNC_NOW | ids::SAVE_PEER_SELECT => {
+                self.handle_save_page_action(id, ctx)
+            }
+            _ if ids::save_toggle_idx(id).is_some()
+                || ids::save_row_edit_idx(id).is_some()
+                || ids::save_row_del_idx(id).is_some() =>
+            {
+                self.handle_save_page_action(id, ctx)
+            }
             ids::NAV_SETTINGS => self.goto(Page::Settings),
 
             ids::HOME_FREEZE | ids::FRIDGE_TOGGLE => self.action_freeze(ctx),
@@ -2577,71 +2572,6 @@ impl App {
                         }
                         self.toast(format!("面板已切换到 {}", next.label), false);
                         ctx.request_repaint();
-                    }
-                }
-            }
-            ids::SET_SAVE_SYNC => {
-                let on = !self.settings.save_sync_enabled;
-                self.settings.save_sync_enabled = on;
-                self.settings.save();
-                self.sync.set_enabled(on);
-                if on {
-                    self.toast("已开启存档同步：正在查找局域网设备", false);
-                } else {
-                    self.toast("已关闭存档同步", false);
-                }
-                ctx.request_repaint();
-            }
-            ids::SET_SAVE_MANAGE => {
-                self.open_save_manage_modal(ctx);
-            }
-            ids::SET_SAVE_SYNC_NOW => {
-                if !self.settings.save_sync_enabled {
-                    self.toast("请先开启存档同步", true);
-                } else if self.sync.is_busy() {
-                    self.toast("正在同步中", false);
-                } else {
-                    let peers = self.sync.peers();
-                    if peers.is_empty() {
-                        self.toast("未发现局域网设备", true);
-                    } else {
-                        let count = self.save_store.lock().map(|s| s.entries.len()).unwrap_or(0);
-                        if count == 0 {
-                            self.toast("请先添加要同步的存档", false);
-                            self.open_save_manage_modal(ctx);
-                        } else {
-                            let displayed: Vec<_> = self
-                                .save_peer_ids
-                                .iter()
-                                .filter_map(|id| peers.iter().find(|p| &p.id == id).cloned())
-                                .collect();
-                            let chosen = displayed
-                                .iter()
-                                .find(|p| p.id == self.settings.save_sync_peer)
-                                .cloned()
-                                .or_else(|| displayed.first().cloned())
-                                .unwrap_or_else(|| peers[0].clone());
-                            match self.sync.start_sync(ctx, chosen.clone()) {
-                                Ok(()) => self.toast(format!("开始同步：{}", chosen.name), false),
-                                Err(e) => self.toast(e, true),
-                            }
-                        }
-                    }
-                }
-            }
-            _ if ids::save_peer_idx(id).is_some() => {
-                let idx = ids::save_peer_idx(id).unwrap_or(0);
-                let peers = self.sync.peers();
-                let target_id = self.save_peer_ids.get(idx).cloned();
-                let target = target_id
-                    .as_deref()
-                    .and_then(|id| peers.iter().find(|p| p.id == id))
-                    .or_else(|| peers.get(idx));
-                if let Some(p) = target {
-                    if self.settings.save_sync_peer != p.id {
-                        self.settings.save_sync_peer = p.id.clone();
-                        self.settings.save();
-                        self.toast(format!("已选择设备：{}", p.name), false);
                     }
                 }
             }
@@ -2795,7 +2725,8 @@ impl App {
         theme::panel_background(&p, full);
 
         let header_h = 52.0;
-        let nav_h = 64.0;
+        // 7 个标签分两排（上 4 下 3），比左侧栏更适配窄右面板，也不压缩横向内容
+        let nav_h = 100.0;
         let header = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + header_h));
         let nav_rect = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - nav_h), full.max);
         let content = Rect::from_min_max(
@@ -2830,6 +2761,7 @@ impl App {
             Page::Limiter => self.page_limiter(ui, page_area),
             Page::Process => self.page_process(ui, page_area),
             Page::Macros => self.page_macros(ui, ctx, page_area),
+            Page::SaveSync => self.page_save_sync(ui, page_area),
             Page::Settings => self.page_settings(ui, page_area),
         }
         ui.set_clip_rect(full);
@@ -2845,11 +2777,8 @@ impl App {
         if self.args_modal.is_some() {
             self.draw_args_modal(ui, ctx, content);
         }
-        if self.save_modal {
-            self.draw_save_manage_modal(ui, ctx, content);
-        }
-        if self.save_edit.is_some() {
-            self.draw_save_edit_modal(ui, ctx, content);
+        if self.save_game_modal.is_some() {
+            self.draw_save_game_modal(ui, ctx, content);
         }
     }
 
@@ -2901,34 +2830,34 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let items: [(u64, &str, &str, Page); 6] = [
+        let row1: [(u64, &str, &str, Page); 4] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
             (ids::NAV_PROCESS, "cpu", "进程", Page::Process),
+        ];
+        let row2: [(u64, &str, &str, Page); 3] = [
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
+            (ids::NAV_SAVE, "sync", "存档", Page::SaveSync),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let tw = rect.width() / 6.0;
-        for (i, (id, icon, label, page)) in items.iter().enumerate() {
-            let r = Rect::from_min_size(
-                Pos2::new(rect.left() + i as f32 * tw + 4.0, rect.top() + 4.0),
-                egui::vec2(tw - 8.0, rect.height() - 8.0),
-            );
-            let resp = ui.interact(r, Id::new(*id), Sense::click());
-            let focused = self.nav.register(*id, r);
-            let active = self.page == *page;
+        let row_h = 45.0f32;
+        let gap_y = 2.0f32;
+        let top_pad = 4.0f32;
+        let draw_item = |nav: &mut Nav, pending: &mut Vec<u64>, r: Rect, id: u64, icon: &str, label: &str, page: Page| {
+            let resp = ui.interact(r, Id::new(id), Sense::click());
+            let focused = nav.register(id, r);
+            let active = self.page == page;
             let hovered = resp.hovered();
-            let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", *id)), active, 0.16);
-            let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
+            let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", id)), active, 0.16);
+            let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", id)), hovered, 0.10);
             let bg_t = active_t.max(hover_t * 0.65);
             if bg_t > 0.01 {
                 let target_bg = if active { CARD2 } else { CARD };
                 p.rect_filled(r, Rounding::same(9.0), mix(nav_bg(), target_bg, bg_t));
             }
             if active_t > 0.01 {
-                // 顶部 ROG 红指示条（随激活状态展开）
-                let bw = 30.0 * (0.35 + 0.65 * active_t);
+                let bw = 28.0 * (0.35 + 0.65 * active_t);
                 let bar = Rect::from_min_size(
                     Pos2::new(r.center().x - bw / 2.0, r.top() + 2.0),
                     egui::vec2(bw, 3.0),
@@ -2939,19 +2868,36 @@ impl App {
             let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.6);
             let color = mix(TEXT3, TEXT, text_t);
             let icon_color = mix(color, ROG_RED, active_t);
-            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 23.0), 11.0, icon_color, 1.9);
+            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 16.0), 9.8, icon_color, 1.85);
             p.text(
-                Pos2::new(r.center().x, r.top() + 44.0),
+                Pos2::new(r.center().x, r.top() + 34.0),
                 Align2::CENTER_CENTER,
-                *label,
-                if active { bold(11.0) } else { prop(11.0) },
+                label,
+                if active { bold(10.6) } else { prop(10.6) },
                 color,
             );
             if resp.clicked() {
-                self.nav.focus(*id);
-                self.pending_actions.push(*id);
+                nav.focus(id);
+                pending.push(id);
             }
-            focus_ring(ui, &p, *id, r, 9.0, focused);
+            focus_ring(ui, &p, id, r, 9.0, focused);
+        };
+        let w1 = rect.width() / 4.0;
+        for (i, (id, icon, label, page)) in row1.iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(rect.left() + i as f32 * w1 + 3.0, rect.top() + top_pad),
+                egui::vec2(w1 - 6.0, row_h),
+            );
+            draw_item(&mut self.nav, &mut self.pending_actions, r, *id, icon, label, *page);
+        }
+        let w2 = rect.width() / 3.0;
+        let row2_top = rect.top() + top_pad + row_h + gap_y;
+        for (i, (id, icon, label, page)) in row2.iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(rect.left() + i as f32 * w2 + 4.0, row2_top),
+                egui::vec2(w2 - 8.0, row_h),
+            );
+            draw_item(&mut self.nav, &mut self.pending_actions, r, *id, icon, label, *page);
         }
     }
 
@@ -3330,10 +3276,8 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.save_edit.is_some() {
+        let mk = if self.save_game_modal.is_some() {
             11
-        } else if self.save_modal {
-            10
         } else if self.name_modal.is_some() {
             5
         } else if self.args_modal.is_some() {
@@ -3356,12 +3300,8 @@ impl App {
             0
         };
         if mk != self.modal_kind {
-            // 从存档编辑弹窗退回管理弹窗时沿用原入场时间，避免管理弹窗重复播放动画
-            let keep_open_at = self.modal_kind == 11 && mk == 10;
             self.modal_kind = mk;
-            if !keep_open_at {
-                self.modal_open_at = Instant::now();
-            }
+            self.modal_open_at = Instant::now();
         }
 
         // 5) 绘制
@@ -3422,8 +3362,7 @@ impl App {
             || self.fridge_close_confirm.is_some()
             || self.process_detail.is_some()
             || self.process_search_modal
-            || self.save_modal
-            || self.save_edit.is_some()
+            || self.save_game_modal.is_some()
             || self.sync.is_busy()
             || self
                 .status
@@ -3441,8 +3380,7 @@ impl App {
         } else if self.name_modal.is_some()
             || self.args_modal.is_some()
             || self.process_search_modal
-            || self.save_modal
-            || self.save_edit.is_some()
+            || self.save_game_modal.is_some()
         {
             60
         } else if self.sleep_after_freeze {

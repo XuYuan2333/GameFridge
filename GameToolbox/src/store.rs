@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.14.1";
+pub const APP_VERSION: &str = "0.15.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -134,7 +134,6 @@ pub struct Settings {
     /// 面板显示在哪块屏幕：显示器设备名（如 \.\DISPLAY1）；空 = 主屏
     pub panel_display: String,
     /// 局域网存档同步开关（开启后广播发现同局域网的其它工具箱并开放存档清单/传输）
-    pub save_sync_enabled: bool,
     /// 上次选择的同步目标设备 id（空 = 自动选择第一台在线设备）
     pub save_sync_peer: String,
 }
@@ -159,7 +158,6 @@ impl Default for Settings {
             sleep_wait_secs: 3,
             auto_update: true,
             panel_display: String::new(),
-            save_sync_enabled: false,
             save_sync_peer: String::new(),
         }
     }

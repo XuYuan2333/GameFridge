@@ -415,23 +415,8 @@ fn pick_best_candidate(mut items: Vec<(PathBuf, u64, u32)>) -> Option<PathBuf> {
     Some(items.remove(0).0)
 }
 
-/// 扫描已安装游戏并按内置 Ludusavi 规则匹配存档文件夹。阻塞调用，应放在后台线程执行。
-pub fn scan_detected_saves() -> DetectOutcome {
-    #[cfg(windows)]
-    unsafe {
-        // 后台线程首次调用 SHGetKnownFolderPath 前初始化 COM，保证重定向后的文档 / 存档目录解析正确
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        );
-    }
-    let lib = gamelib::scan_library();
-    let games = lib.games;
-    let installed = games.len();
-    if games.is_empty() {
-        return DetectOutcome::default();
-    }
-    let ctx = RootCtx::new();
+/// 为一组游戏匹配内置数据库里的存档路径模板（按平台 ID / 规范化标题）。
+fn collect_db_templates(games: &[gamelib::GameInstall]) -> Vec<Vec<String>> {
     let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, g) in games.iter().enumerate() {
@@ -487,7 +472,7 @@ pub fn scan_detected_saves() -> DetectOutcome {
         let paths: Vec<&str> = paths_col.split('|').filter(|s| !s.is_empty()).collect();
         for i in hits {
             let slot = &mut matched[i];
-            if slot.len() >= 16 {
+            if slot.len() >= 32 {
                 continue;
             }
             for p in &paths {
@@ -498,6 +483,112 @@ pub fn scan_detected_saves() -> DetectOutcome {
             }
         }
     }
+    matched
+}
+
+/// 按用户输入的游戏名（可选 Steam AppID）尝试识别本机已存在的存档文件夹：
+/// 已安装游戏走完整规则（含 `<base>` / `<root>`），未安装游戏的游戏按标题/ID 匹配标准用户目录模板。
+/// 阻塞调用，应放在后台线程执行。
+pub fn detect_save_for_game(name: &str, steam_appid: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+    let nt = norm_title(name);
+    let appid = steam_appid
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if nt.is_empty() && appid.is_none() {
+        return None;
+    }
+    let lib = gamelib::scan_library();
+    let mut appid = appid;
+    let mut games: Vec<gamelib::GameInstall> = Vec::new();
+    for g in &lib.games {
+        let id_hit = appid
+            .as_deref()
+            .map(|a| g.platform == "Steam" && g.id == a)
+            .unwrap_or(false);
+        let title_hit = !nt.is_empty() && norm_title(&g.name) == nt;
+        if id_hit || title_hit {
+            games.push(g.clone());
+        }
+        if games.len() >= 8 {
+            break;
+        }
+    }
+    if games.is_empty() && appid.is_none() && !nt.is_empty() {
+        // 已安装库里没按标题匹配上（例如 Steam 库名是英文、用户输入中文）：联网用 Steam 商店搜索
+        // 补一个精确同名的 AppID，再回本地已安装库里按 AppID 找真实安装目录；网络失败不影响后续兜底。
+        if let Ok(items) = crate::cover::search_covers(name) {
+            if let Some(it) = items.iter().find(|it| norm_title(&it.name) == nt) {
+                appid = Some(it.appid.clone());
+                for g in &lib.games {
+                    if g.platform == "Steam" && g.id == it.appid {
+                        games.push(g.clone());
+                        if games.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if games.is_empty() {
+        // 未安装或未被平台扫描到：仍按名称 / AppID 匹配标准用户目录模板，供跨电脑路径一致的存档使用
+        let platform = if appid.is_some() { "Steam" } else { "Manual" };
+        games.push(gamelib::GameInstall::synthetic(
+            platform,
+            name,
+            appid.as_deref().unwrap_or(""),
+        ));
+    }
+    let matched = collect_db_templates(&games);
+    let ctx = RootCtx::new();
+    let mut cands: Vec<(PathBuf, u64, u32)> = Vec::new();
+    let mut seen_resolved: HashSet<String> = HashSet::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    for (gi, g) in games.iter().enumerate() {
+        for tpl in &matched[gi] {
+            for path in resolve_template(tpl, g, &ctx) {
+                let key = sync::normalize_win_path(&path.to_string_lossy()).to_lowercase();
+                if !seen_resolved.insert(key) {
+                    continue;
+                }
+                if let Some(c) = finalize_candidate(path, g) {
+                    let k = sync::normalize_win_path(&c.0.to_string_lossy()).to_lowercase();
+                    if seen_candidates.insert(k) {
+                        cands.push(c);
+                    }
+                }
+            }
+        }
+    }
+    pick_best_candidate(cands).map(|p| sync::normalize_win_path(&p.to_string_lossy()))
+}
+
+/// 扫描已安装游戏并按内置 Ludusavi 规则匹配存档文件夹。阻塞调用，应放在后台线程执行。
+pub fn scan_detected_saves() -> DetectOutcome {
+    #[cfg(windows)]
+    unsafe {
+        // 后台线程首次调用 SHGetKnownFolderPath 前初始化 COM，保证重定向后的文档 / 存档目录解析正确
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+    let lib = gamelib::scan_library();
+    let games = lib.games;
+    let installed = games.len();
+    if games.is_empty() {
+        return DetectOutcome::default();
+    }
+    let ctx = RootCtx::new();
+    let matched = collect_db_templates(&games);
 
     let mut detected: Vec<DetectedSave> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
