@@ -1085,14 +1085,33 @@ impl App {
         let disp_grid_h = disp_rows as f32 * DISP_CARD_H
             + (disp_rows as f32 - 1.0).max(0.0) * DISP_CARD_GAP;
         let disp_h = DISP_HEADER + disp_grid_h + DISP_PAD;
-        let pause_top = DISP_TOP + disp_h + CARD_GAP;
+        // 存档同步卡片：开关 + 在线设备列表 + 管理/同步按钮
+        let sync_enabled = self.settings.save_sync_enabled;
+        let peers: Vec<crate::sync::PeerView> = if sync_enabled { self.sync.peers() } else { Vec::new() };
+        let sync_busy = self.sync.is_busy();
+        let peer_count = peers.len().min(6);
+        let sync_list_h = if peer_count == 0 {
+            36.0
+        } else {
+            peer_count as f32 * 40.0 + (peer_count as f32 - 1.0) * 6.0
+        };
+        let sync_h = if sync_enabled {
+            46.0 + sync_list_h + 6.0 + 42.0 + 8.0
+        } else {
+            58.0
+        };
+        let sync_top = DISP_TOP + disp_h + CARD_GAP;
+        let pause_top = sync_top + sync_h + CARD_GAP;
         let update_top = pause_top + 96.0 + CARD_GAP;
         let total_h = update_top + 96.0;
         let track = Rect::from_min_max(
             Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
             Pos2::new(outer.right(), viewport.bottom() - 2.0),
         );
-        let scroll_enabled = self.vk_modal.is_none() && self.recording.is_none();
+        let scroll_enabled = self.vk_modal.is_none()
+            && self.recording.is_none()
+            && !self.save_modal
+            && self.save_edit.is_none();
         if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
             if let Some(cur) = self.nav.current() {
                 let focus_target = match cur {
@@ -1106,6 +1125,14 @@ impl App {
                         let row = i / 2;
                         let top = DISP_TOP + DISP_HEADER + row as f32 * (DISP_CARD_H + DISP_CARD_GAP);
                         Some((top, DISP_CARD_H + 8.0))
+                    }
+                    ids::SET_SAVE_SYNC => Some((sync_top + 4.0, 40.0)),
+                    _ if ids::save_peer_idx(cur).is_some() => {
+                        let i = ids::save_peer_idx(cur).unwrap_or(0).min(peer_count.saturating_sub(1));
+                        Some((sync_top + 46.0 + i as f32 * 46.0, 46.0))
+                    }
+                    ids::SET_SAVE_MANAGE | ids::SET_SAVE_SYNC_NOW => {
+                        Some((sync_top + sync_h - 50.0, 42.0))
                     }
                     ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => Some((pause_top + 4.0, 46.0)),
                     ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some((pause_top + 49.0, 46.0)),
@@ -1371,6 +1398,126 @@ impl App {
                 draw_icon(&p, "check", badge, 3.2, alpha(Color32::WHITE, a), 1.6);
             }
             focus_ring(ui, &p, id, card, 10.0, focused);
+        }
+
+        // ---------- 存档同步：局域网发现另一台开启工具箱的电脑，一键同步存档 ----------
+        let sync_card = Rect::from_min_size(
+            Pos2::new(body.left(), disp_card.bottom() + CARD_GAP),
+            egui::vec2(cw, sync_h),
+        );
+        panel_card(&p, sync_card, CARD2, BORDER);
+        let gis = Rect::from_min_size(
+            Pos2::new(sync_card.left() + 10.0, sync_card.top() + 7.0),
+            egui::vec2(26.0, 26.0),
+        );
+        p.rect_filled(gis, Rounding::same(8.0), BLUE_BG);
+        draw_icon(&p, "refresh", gis.center(), 6.4, BLUE, 1.7);
+        p.text(
+            Pos2::new(sync_card.left() + 44.0, sync_card.top() + 20.0),
+            Align2::LEFT_CENTER,
+            "存档同步",
+            bold(12.5),
+            TEXT,
+        );
+        let sws = Rect::from_min_size(
+            Pos2::new(sync_card.right() - 8.0 - 54.0, sync_card.top() + 5.0),
+            egui::vec2(54.0, 36.0),
+        );
+        if toggle(ui, &p, &mut self.nav, ids::SET_SAVE_SYNC, sws, self.settings.save_sync_enabled, true) {
+            self.pending_actions.push(ids::SET_SAVE_SYNC);
+        }
+        if sync_enabled {
+            let list_top = sync_card.top() + 46.0;
+            let inner_left = sync_card.left() + 8.0;
+            let inner_w = cw - 16.0;
+            let selected_peer_id = if !self.settings.save_sync_peer.is_empty()
+                && peers.iter().any(|p| p.id == self.settings.save_sync_peer)
+            {
+                self.settings.save_sync_peer.clone()
+            } else {
+                peers.first().map(|p| p.id.clone()).unwrap_or_default()
+            };
+            if peer_count == 0 {
+                let wait = Rect::from_min_size(Pos2::new(inner_left, list_top), egui::vec2(inner_w, 36.0));
+                p.rect(wait, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+                let sec = ctx.input(|i| i.time) as f32;
+                let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (sec * 4.0).sin());
+                p.circle_filled(
+                    Pos2::new(wait.left() + 18.0, wait.center().y),
+                    4.5,
+                    alpha(BLUE, (255.0 * pulse) as u8),
+                );
+                p.text(
+                    Pos2::new(wait.left() + 32.0, wait.center().y),
+                    Align2::LEFT_CENTER,
+                    "正在查找局域网设备…",
+                    prop(11.5),
+                    TEXT2,
+                );
+            } else {
+                let ptr_in = ui
+                    .ctx()
+                    .pointer_interact_pos()
+                    .map(|pos| viewport.contains(pos))
+                    .unwrap_or(false);
+                for (i, peer) in peers.iter().take(peer_count).enumerate() {
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(inner_left, list_top + i as f32 * 46.0),
+                        egui::vec2(inner_w, 40.0),
+                    );
+                    let id = ids::save_peer(i);
+                    let resp = ui.interact(row_rect, Id::new(id), Sense::click());
+                    let focused = self.nav.register(id, row_rect);
+                    let hovered = resp.hovered() && !blocked;
+                    if resp.clicked() && !blocked && ptr_in {
+                        self.nav.focus(id);
+                        self.pending_actions.push(id);
+                    }
+                    let selected = peer.id == selected_peer_id;
+                    let hover_t = anim_bool(ui.ctx(), Id::new(("save_peer_hover", i)), hovered, 0.10);
+                    let sel_t = anim_bool(ui.ctx(), Id::new(("save_peer_sel", i)), selected, 0.16);
+                    let fill = mix(mix(CARD, CARD_HOVER, hover_t), PURPLE, 0.14 * sel_t);
+                    let stroke = mix(mix(BORDER, BORDER_LIGHT, hover_t), PURPLE, sel_t);
+                    p.rect(row_rect, Rounding::same(9.0), fill, Stroke::new(1.0 + 0.5 * sel_t, stroke));
+                    p.circle_filled(Pos2::new(row_rect.left() + 16.0, row_rect.center().y), 4.2, GREEN);
+                    let ip_w = if selected { 84.0 } else { 76.0 };
+                    text_elided(
+                        &p,
+                        Pos2::new(row_rect.left() + 29.0, row_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &peer.name,
+                        bold(12.2),
+                        TEXT,
+                        (row_rect.width() - 29.0 - ip_w - 22.0).max(50.0),
+                    );
+                    p.text(
+                        Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        &peer.ip,
+                        prop(10.0),
+                        TEXT3,
+                    );
+                    if sel_t > 0.02 {
+                        let a = (sel_t * 255.0) as u8;
+                        let badge = Pos2::new(row_rect.left() + 16.0, row_rect.center().y);
+                        p.circle_filled(badge, 7.2, alpha(PURPLE, a));
+                        draw_icon(&p, "check", badge, 3.2, alpha(Color32::WHITE, a), 1.6);
+                    }
+                    focus_ring(ui, &p, id, row_rect, 9.0, focused);
+                }
+            }
+            let btn_y = sync_card.bottom() - 8.0 - 42.0;
+            let bw = ((inner_w - 6.0) * 0.5).max(80.0);
+            let manage_b = Rect::from_min_size(Pos2::new(inner_left, btn_y), egui::vec2(bw, 42.0));
+            let sync_b = Rect::from_min_size(Pos2::new(manage_b.right() + 6.0, btn_y), egui::vec2(inner_w - bw - 6.0, 42.0));
+            if button(ui, &p, &mut self.nav, ids::SET_SAVE_MANAGE, manage_b, true, BtnKind::Soft, Some("folder"), "管理存档") {
+                self.pending_actions.push(ids::SET_SAVE_MANAGE);
+            }
+            let can_sync = !sync_busy && !peers.is_empty();
+            let sync_label = if sync_busy { "同步中…" } else { "同步存档" };
+            if button(ui, &p, &mut self.nav, ids::SET_SAVE_SYNC_NOW, sync_b, can_sync, BtnKind::Primary, Some("refresh"), sync_label) {
+                self.pending_actions.push(ids::SET_SAVE_SYNC_NOW);
+            }
         }
 
         // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------

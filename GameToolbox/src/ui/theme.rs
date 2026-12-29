@@ -788,20 +788,30 @@ impl Nav {
     }
 
     pub fn navigate(&mut self, dir: NavDir) -> bool {
+        self.navigate_filtered(dir, |_| true)
+    }
+
+    /// 仅在满足 `allow` 的控件之间做方向导航（用于弹窗屏蔽底层页面控件）。
+    pub fn navigate_filtered(&mut self, dir: NavDir, allow: impl Fn(u64) -> bool) -> bool {
         let Some(scope) = self.scopes.last_mut() else {
             return false;
         };
         let items = &scope.items;
-        let Some(cur_id) = scope.current else {
-            if let Some((id, _)) = items.first() {
-                scope.current = Some(*id);
+        if items.is_empty() {
+            return false;
+        }
+        // 当前焦点无效（不在本帧控件内或不在允许范围内）时，落到第一个允许的控件
+        let cur_valid = scope
+            .current
+            .and_then(|c| items.iter().find(|(id, _)| *id == c).map(|(_, r)| (c, *r)))
+            .filter(|(c, _)| allow(*c));
+        let Some((cur_id, cr)) = cur_valid else {
+            let first = items.iter().find(|(id, _)| allow(*id)).map(|(id, _)| *id);
+            if scope.current != first {
+                scope.current = first;
                 return true;
             }
             return false;
-        };
-        let Some((_, cr)) = items.iter().find(|(id, _)| *id == cur_id) else {
-            scope.current = items.first().map(|(id, _)| *id);
-            return true;
         };
         let cc = cr.center();
         let (dx, dy): (f32, f32) = match dir {
@@ -812,7 +822,7 @@ impl Nav {
         };
         let mut best: Option<(u64, f32)> = None;
         for (id, r) in items.iter() {
-            if *id == cur_id {
+            if *id == cur_id || !allow(*id) {
                 continue;
             }
             let c = r.center();

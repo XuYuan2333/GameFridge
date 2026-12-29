@@ -15,6 +15,7 @@ mod render;
 mod shell;
 mod sleep;
 mod store;
+mod sync;
 mod ui;
 mod updater;
 

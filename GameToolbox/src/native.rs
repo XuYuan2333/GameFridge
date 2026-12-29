@@ -1618,6 +1618,121 @@ pub fn pick_folder_dialog(owner: HWND) -> Option<String> {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KnownFolderGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// 用于存档路径自动匹配的系统已知文件夹：返回 (令牌标签, 本机路径)，按调用顺序（后续会按路径长度排序使用）。
+/// 覆盖文档 / 保存的游戏 / AppData / 用户目录 / 桌面；失败时回退到对应环境变量。
+pub fn known_save_roots() -> Vec<(&'static str, String)> {
+    static CACHE: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let sh = dynamic_fn("shell32.dll", "SHGetKnownFolderPath").map(|p| p as usize);
+            let free = dynamic_fn("ole32.dll", "CoTaskMemFree").map(|p| p as usize);
+            let mut out: Vec<(&'static str, String)> = Vec::new();
+            let mut add = |tag: &'static str, guid: KnownFolderGuid, fallback: Option<String>| {
+                let mut got: Option<String> = None;
+                if let Some(func) = sh {
+                    let f: unsafe extern "system" fn(
+                        *const KnownFolderGuid,
+                        u32,
+                        HANDLE,
+                        *mut *mut u16,
+                    ) -> i32 = unsafe { std::mem::transmute(func) };
+                    let mut ptr: *mut u16 = std::ptr::null_mut();
+                    let hr = unsafe { f(&guid, 0, std::ptr::null_mut(), &mut ptr) };
+                    if hr >= 0 && !ptr.is_null() {
+                        let mut len = 0usize;
+                        unsafe {
+                            while *ptr.add(len) != 0 {
+                                len += 1;
+                                if len > 32768 {
+                                    break;
+                                }
+                            }
+                        }
+                        if len > 0 {
+                            let s = String::from_utf16_lossy(unsafe {
+                                std::slice::from_raw_parts(ptr, len)
+                            });
+                            if !s.trim().is_empty() {
+                                got = Some(s);
+                            }
+                        }
+                        if let Some(fr) = free {
+                            let ff: unsafe extern "system" fn(*mut c_void) =
+                                unsafe { std::mem::transmute(fr) };
+                            unsafe { ff(ptr as *mut c_void) };
+                        }
+                    }
+                }
+                if got.is_none() {
+                    got = fallback;
+                }
+                if let Some(mut p) = got {
+                    while p.ends_with(['\\', '/']) && p.len() > 3 {
+                        p.pop();
+                    }
+                    if !p.is_empty() && p.len() > 1 {
+                        out.push((tag, p));
+                    }
+                }
+            };
+            let profile = std::env::var("USERPROFILE").ok();
+            let appdata = std::env::var("APPDATA").ok();
+            let localappdata = std::env::var("LOCALAPPDATA").ok();
+            let sub = |base: &Option<String>, name: &str| -> Option<String> {
+                base.as_ref()
+                    .filter(|b| !b.trim().is_empty())
+                    .map(|b| format!("{}\\{}", b.trim_end_matches(['\\', '/']), name))
+            };
+            let g = |d1: u32, d2: u16, d3: u16, d4: [u8; 8]| KnownFolderGuid {
+                data1: d1,
+                data2: d2,
+                data3: d3,
+                data4: d4,
+            };
+            add(
+                "LOCALAPPDATA",
+                g(0xF1B32785, 0x6FBA, 0x4FCF, [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91]),
+                localappdata,
+            );
+            add(
+                "APPDATA",
+                g(0x3EB685DB, 0x65F9, 0x4CF6, [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D]),
+                appdata,
+            );
+            add(
+                "DOCUMENTS",
+                g(0xFDD39AD0, 0x238F, 0x46AF, [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7]),
+                sub(&profile, "Documents"),
+            );
+            add(
+                "SAVEDGAMES",
+                g(0x4C5C32FF, 0xBB9D, 0x43B0, [0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4]),
+                sub(&profile, "Saved Games"),
+            );
+            add(
+                "DESKTOP",
+                g(0xB4BFCC3A, 0xDB2C, 0x424C, [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41]),
+                sub(&profile, "Desktop"),
+            );
+            add(
+                "USERPROFILE",
+                g(0x5E6C858F, 0x0E22, 0x4760, [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73]),
+                profile,
+            );
+            out
+        })
+        .clone()
+}
+
 // ============================================================ 托盘图标 / 窗口样式（v4.1 掌机扩展模式）
 
 pub const SW_SHOWNOACTIVATE: i32 = 4;

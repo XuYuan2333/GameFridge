@@ -2,6 +2,7 @@
 mod macro_page;
 pub mod pages;
 mod process_page;
+mod save_page;
 mod splash_view;
 pub mod theme;
 pub mod widgets;
@@ -133,7 +134,69 @@ pub mod ids {
     pub const MACRO_TOOL_OPT_BASE: u64 = 0x3B00_0000;
     pub const MACRO_FPS_PRESET_BASE: u64 = 0x3C00_0000;
     pub const SET_DISPLAY_BASE: u64 = 0x5400_0000;
+    pub const SET_SAVE_SYNC: u64 = 48;
+    pub const SET_SAVE_MANAGE: u64 = 49;
+    pub const SET_SAVE_SYNC_NOW: u64 = 102;
 
+    // ---- 存档同步弹窗 ----
+    pub const SAVE_MANAGE_ADD: u64 = 110;
+    pub const SAVE_MANAGE_CLOSE: u64 = 111;
+    pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
+    pub const SAVE_EDIT_PICK_FILE: u64 = 113;
+    pub const SAVE_EDIT_SAVE: u64 = 114;
+    pub const SAVE_EDIT_CANCEL: u64 = 115;
+    pub const SAVE_PEER_BASE: u64 = 0x5500_0000;
+    pub const SAVE_EDIT_BASE: u64 = 0x5600_0000;
+    pub const SAVE_DEL_BASE: u64 = 0x5700_0000;
+    pub const SAVE_REMOTE_ADD_BASE: u64 = 0x5800_0000;
+
+    pub fn save_peer(idx: usize) -> u64 {
+        SAVE_PEER_BASE + idx as u64
+    }
+    pub fn save_peer_idx(id: u64) -> Option<usize> {
+        if id >= SAVE_PEER_BASE && id < SAVE_PEER_BASE + 0x100 {
+            Some((id - SAVE_PEER_BASE) as usize)
+        } else {
+            None
+        }
+    }
+    pub fn save_edit_id(idx: usize) -> u64 {
+        SAVE_EDIT_BASE + idx as u64
+    }
+    pub fn save_edit_idx(id: u64) -> Option<usize> {
+        if id >= SAVE_EDIT_BASE && id < SAVE_EDIT_BASE + 0x1000 {
+            Some((id - SAVE_EDIT_BASE) as usize)
+        } else {
+            None
+        }
+    }
+    pub fn save_del_id(idx: usize) -> u64 {
+        SAVE_DEL_BASE + idx as u64
+    }
+    pub fn save_del_idx(id: u64) -> Option<usize> {
+        if id >= SAVE_DEL_BASE && id < SAVE_DEL_BASE + 0x1000 {
+            Some((id - SAVE_DEL_BASE) as usize)
+        } else {
+            None
+        }
+    }
+    pub fn save_remote_add_id(idx: usize) -> u64 {
+        SAVE_REMOTE_ADD_BASE + idx as u64
+    }
+    pub fn save_remote_add_idx(id: u64) -> Option<usize> {
+        if id >= SAVE_REMOTE_ADD_BASE && id < SAVE_REMOTE_ADD_BASE + 0x1000 {
+            Some((id - SAVE_REMOTE_ADD_BASE) as usize)
+        } else {
+            None
+        }
+    }
+    pub fn is_save_modal_item(id: u64) -> bool {
+        id == SAVE_MANAGE_ADD
+            || id == SAVE_MANAGE_CLOSE
+            || save_edit_idx(id).is_some()
+            || save_del_idx(id).is_some()
+            || save_remote_add_idx(id).is_some()
+    }
     pub fn display_card(idx: usize) -> u64 {
         SET_DISPLAY_BASE + idx as u64
     }
@@ -446,6 +509,13 @@ pub struct App {
     // 自动更新（读取 GitHub latest.json / 下载 Release / 重启替换）
     pub updater: crate::updater::Updater,
 
+    // 局域网存档同步（共享 saves.json 数据 + 发现/同步服务）
+    pub save_store: Arc<Mutex<crate::sync::SaveStore>>,
+    pub sync: crate::sync::SyncService,
+    pub save_modal: bool,
+    pub save_edit: Option<save_page::SaveEdit>,
+    pub save_manage_scroll: f32,
+
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
     freeze_hold: Option<FreezeHold>,
@@ -509,6 +579,8 @@ impl App {
 
         let (sleep_tx, sleep_rx) = mpsc::channel::<SleepOutcome>();
         let (macro_tool_tx, macro_tool_rx) = mpsc::channel::<macros::MacroMsg>();
+        let save_store = Arc::new(Mutex::new(crate::sync::SaveStore::load()));
+        let sync = crate::sync::SyncService::new(settings.save_sync_enabled, save_store.clone());
 
         Self {
             settings,
@@ -589,6 +661,11 @@ impl App {
             last_ppp: ctx.pixels_per_point(),
             pending_dpi_reapply: false,
             updater: crate::updater::Updater::new(),
+            save_store,
+            sync,
+            save_modal: false,
+            save_edit: None,
+            save_manage_scroll: 0.0,
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -827,6 +904,9 @@ impl App {
         self.process_search_modal = false;
         self.process_search_buf.clear();
         self.process_focus_pending = false;
+        self.save_modal = false;
+        self.save_edit = None;
+        self.save_manage_scroll = 0.0;
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;
@@ -1080,6 +1160,9 @@ impl App {
             self.macro_delay_modal = None;
             self.macro_fps_modal = None;
             self.vk_modal = None;
+            self.save_modal = false;
+            self.save_edit = None;
+            self.save_manage_scroll = 0.0;
             self.args_modal = None;
             self.args_buf.clear();
             self.args_focus_pending = false;
@@ -1599,6 +1682,15 @@ impl App {
     }
 
     fn poll_async(&mut self, ctx: &Context) {
+        // ---- 局域网存档同步：同步结果 / 自动匹配提示 ----
+        let sync_notices = self.sync.tick();
+        if !sync_notices.is_empty() {
+            for (t, e) in sync_notices {
+                self.toast(t, e);
+            }
+            ctx.request_repaint();
+        }
+
         // ---- 磁贴后台线程：工具箱动作 / 完成通知 ----
         self.poll_macro_runtime(ctx);
 
@@ -1772,6 +1864,35 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 存档编辑弹窗（最上层）：A 保存 / B 取消，其它输入屏蔽（文字由输入框接收）
+        if self.save_edit.is_some() {
+            match ia {
+                InputAction::Accept => self.confirm_save_edit(ctx),
+                InputAction::Back => self.cancel_save_edit(ctx),
+                _ => {}
+            }
+            return;
+        }
+        // 管理存档弹窗：方向键在弹窗控件间移动，A 确认，B 关闭弹窗（回到设置页）
+        if self.save_modal {
+            match ia {
+                InputAction::Dir(d) => {
+                    if self.nav.navigate_filtered(d, ids::is_save_modal_item) {
+                        ctx.request_repaint();
+                    }
+                }
+                InputAction::Accept => {
+                    if let Some(cur) = self.nav.current() {
+                        if ids::is_save_modal_item(cur) {
+                            self.handle_action(cur, ctx);
+                        }
+                    }
+                }
+                InputAction::Back => self.close_save_modal(ctx),
+                _ => {}
+            }
+            return;
+        }
         // 启动参数弹窗：手柄 A 保存 / B 取消，其它输入屏蔽（文字由系统键盘 / 屏幕键盘输入）
         if self.args_modal.is_some() {
             match ia {
@@ -1922,6 +2043,16 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
+        // 存档编辑弹窗：B / Esc 取消
+        if self.save_edit.is_some() {
+            self.cancel_save_edit(ctx);
+            return;
+        }
+        // 管理存档弹窗：B / Esc 关闭弹窗回到设置页
+        if self.save_modal {
+            self.close_save_modal(ctx);
+            return;
+        }
         // 冰箱结束任务确认框：B 取消
         if self.fridge_close_confirm.is_some() {
             self.cancel_fridge_close(ctx);
@@ -1988,6 +2119,42 @@ impl App {
 
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
+            return;
+        }
+        // ---- 存档编辑弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
+        if self.save_edit.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.cancel_save_edit(ctx);
+            }
+            return;
+        }
+        // ---- 管理存档弹窗：只允许方向键 / Enter / Esc 操作弹窗内控件 ----
+        if self.save_modal {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.handle_input(InputAction::Back, ctx);
+                return;
+            }
+            let mut acts: Vec<InputAction> = Vec::new();
+            ctx.input(|i| {
+                if i.key_pressed(Key::Enter) {
+                    acts.push(InputAction::Accept);
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    acts.push(InputAction::Dir(NavDir::Up));
+                }
+                if i.key_pressed(Key::ArrowDown) {
+                    acts.push(InputAction::Dir(NavDir::Down));
+                }
+                if i.key_pressed(Key::ArrowLeft) {
+                    acts.push(InputAction::Dir(NavDir::Left));
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    acts.push(InputAction::Dir(NavDir::Right));
+                }
+            });
+            for a in acts {
+                self.handle_input(a, ctx);
+            }
             return;
         }
         // ---- 启动参数弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
@@ -2281,6 +2448,17 @@ impl App {
         if self.sleep_active {
             return;
         }
+        // 存档编辑 / 管理弹窗打开时：只响应弹窗内控件，屏蔽底层页面
+        if self.save_edit.is_some() {
+            self.handle_save_edit_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if self.save_modal {
+            self.handle_save_manage_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
         // 进程页弹窗打开时：只响应弹窗内控件，屏蔽底层页面
         if self.process_search_modal {
             self.handle_process_search_action(id, ctx);
@@ -2381,6 +2559,59 @@ impl App {
                         }
                         self.toast(format!("面板已切换到 {}", next.label), false);
                         ctx.request_repaint();
+                    }
+                }
+            }
+            ids::SET_SAVE_SYNC => {
+                let on = !self.settings.save_sync_enabled;
+                self.settings.save_sync_enabled = on;
+                self.settings.save();
+                self.sync.set_enabled(on);
+                if on {
+                    self.toast("已开启存档同步：正在查找局域网设备", false);
+                } else {
+                    self.toast("已关闭存档同步", false);
+                }
+            }
+            ids::SET_SAVE_MANAGE => {
+                self.open_save_manage_modal(ctx);
+            }
+            ids::SET_SAVE_SYNC_NOW => {
+                if !self.settings.save_sync_enabled {
+                    self.toast("请先开启存档同步", true);
+                } else if self.sync.is_busy() {
+                    self.toast("正在同步中", false);
+                } else {
+                    let peers = self.sync.peers();
+                    if peers.is_empty() {
+                        self.toast("未发现局域网设备", true);
+                    } else {
+                        let count = self.save_store.lock().map(|s| s.entries.len()).unwrap_or(0);
+                        if count == 0 {
+                            self.toast("请先添加要同步的存档", false);
+                            self.open_save_manage_modal(ctx);
+                        } else {
+                            let chosen = peers
+                                .iter()
+                                .find(|p| p.id == self.settings.save_sync_peer)
+                                .cloned()
+                                .unwrap_or_else(|| peers[0].clone());
+                            match self.sync.start_sync(ctx, chosen.clone()) {
+                                Ok(()) => self.toast(format!("开始同步：{}", chosen.name), false),
+                                Err(e) => self.toast(e, true),
+                            }
+                        }
+                    }
+                }
+            }
+            _ if ids::save_peer_idx(id).is_some() => {
+                let idx = ids::save_peer_idx(id).unwrap_or(0);
+                let peers = self.sync.peers();
+                if let Some(p) = peers.get(idx) {
+                    if self.settings.save_sync_peer != p.id {
+                        self.settings.save_sync_peer = p.id.clone();
+                        self.settings.save();
+                        self.toast(format!("已选择设备：{}", p.name), false);
                     }
                 }
             }
@@ -2583,6 +2814,12 @@ impl App {
         }
         if self.args_modal.is_some() {
             self.draw_args_modal(ui, ctx, content);
+        }
+        if self.save_modal {
+            self.draw_save_manage_modal(ui, ctx, content);
+        }
+        if self.save_edit.is_some() {
+            self.draw_save_edit_modal(ui, ctx, content);
         }
     }
 
@@ -3041,6 +3278,7 @@ impl App {
             let fast = self.limiter.active
                 || self.limiter.busy
                 || self.fridge.busy
+                || self.sync.is_busy()
                 || self.sleep_after_freeze
                 || self.macro_running > 0;
             let hidden_delay = if self.sleep_after_freeze || self.macro_running > 0 {
@@ -3062,7 +3300,11 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.name_modal.is_some() {
+        let mk = if self.save_edit.is_some() {
+            11
+        } else if self.save_modal {
+            10
+        } else if self.name_modal.is_some() {
             5
         } else if self.args_modal.is_some() {
             9
@@ -3146,6 +3388,9 @@ impl App {
             || self.fridge_close_confirm.is_some()
             || self.process_detail.is_some()
             || self.process_search_modal
+            || self.save_modal
+            || self.save_edit.is_some()
+            || self.sync.is_busy()
             || self
                 .status
                 .as_ref()
@@ -3162,6 +3407,8 @@ impl App {
         } else if self.name_modal.is_some()
             || self.args_modal.is_some()
             || self.process_search_modal
+            || self.save_modal
+            || self.save_edit.is_some()
         {
             60
         } else if self.sleep_after_freeze {

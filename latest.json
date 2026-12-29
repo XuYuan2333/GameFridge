@@ -1,9 +1,9 @@
 {
-  "version": "0.12.2",
+  "version": "0.13.0",
   "asset": "GameToolbox.exe",
-  "sha256": "cdb327662a0f261e7b494d4e3eee73302b156d7cbfce5df63f64c644bcfdfe51",
-  "size": 4014080,
-  "tag": "v0.12.2",
-  "notes": "显示屏幕选择优化：设置页改为独立卡片，按真实宽高比列出每台显示器示意图，点击卡片直接切换面板所在屏幕并持久化；修复旧单行右侧文字错位，多屏两列自动换行，设置页滚动与焦点滚入同步适配",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.12.2"
+  "sha256": "2171c537bf6bfa1fdf3977920fb300ea39ee58700810193ed35385b776ca426b",
+  "size": 4361216,
+  "tag": "v0.13.0",
+  "notes": "新增局域网通用存档同步：设置页「存档同步」开关开启后自动发现同局域网已开启同步的 GameToolbox（UDP 广播 + 在线设备列表选择）；「管理存档」维护游戏名称+本机路径条目（文件夹/单文件），文档/保存的游戏/AppData/用户目录/桌面等标准目录自动以路径令牌跨电脑匹配，非标准路径可添加对方存档并手动选择本机路径配对；一键同步按最后写入时间整份覆盖旧方（双向逐项判断），覆盖前自动备份旧存档（保留最近 5 份），写入先临时文件再替换、失败回滚。首次开启请允许 Windows 防火墙专用网络入站。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.13.0"
 }
