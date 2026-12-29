@@ -142,7 +142,6 @@ pub mod ids {
     pub const SAVE_MANAGE_ADD: u64 = 110;
     pub const SAVE_MANAGE_CLOSE: u64 = 111;
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
-    pub const SAVE_EDIT_PICK_FILE: u64 = 113;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
     pub const SAVE_PEER_BASE: u64 = 0x5500_0000;

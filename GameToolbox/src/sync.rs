@@ -81,7 +81,7 @@ impl SaveStore {
         for mut e in st.entries.drain(..) {
             e.name = sanitize_save_name(&e.name);
             e.path = normalize_win_path(&e.path);
-            if e.name.is_empty() || e.path.is_empty() {
+            if e.name.is_empty() || e.path.is_empty() || e.kind != SaveKind::Folder {
                 changed = true;
                 continue;
             }
@@ -650,6 +650,15 @@ pub fn validate_save_path(path: &str) -> Result<SaveKind, String> {
     } else {
         Err("路径不是普通文件或文件夹".into())
     }
+}
+
+/// 手动添加 / 编辑存档：只允许选择文件夹（游戏存档按整个文件夹同步）。
+pub fn validate_save_folder(path: &str) -> Result<(), String> {
+    let kind = validate_save_path(path)?;
+    if kind != SaveKind::Folder {
+        return Err("请选择存档文件夹".into());
+    }
+    Ok(())
 }
 
 fn safe_auto_path(path: &Path) -> bool {
@@ -1390,6 +1399,10 @@ fn handle_conn(
             kind,
             ..
         } => {
+            if kind != SaveKind::Folder {
+                send_simple_err(&mut stream, "仅支持同步文件夹存档");
+                return;
+            }
             let display = sanitize_save_name(&name);
             if display.is_empty() {
                 send_simple_err(&mut stream, "存档名称无效");
@@ -1575,6 +1588,9 @@ fn resolve_put_entry(
     token: &Option<String>,
     kind: SaveKind,
 ) -> Option<SaveEntry> {
+    if kind != SaveKind::Folder {
+        return None;
+    }
     let display = sanitize_save_name(name);
     if display.is_empty() {
         return None;
@@ -1637,6 +1653,10 @@ fn handle_put(
     kind: SaveKind,
     files: Vec<FileMeta>,
 ) {
+    if kind != SaveKind::Folder {
+        send_simple_err(stream, "仅支持同步文件夹存档");
+        return;
+    }
     let Some(entry) = resolve_put_entry(store, name, token, kind) else {
         send_simple_err(stream, "对方尚未添加该存档");
         return;
@@ -1815,6 +1835,9 @@ fn auto_add_remote_entries(store: &Arc<Mutex<SaveStore>>, saves: &[RemoteSaveInf
         return added;
     };
     for r in saves {
+        if r.kind != SaveKind::Folder {
+            continue;
+        }
         let name = sanitize_save_name(&r.name);
         if name.is_empty() {
             continue;

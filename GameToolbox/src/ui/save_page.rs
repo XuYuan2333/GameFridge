@@ -17,9 +17,6 @@ pub(crate) struct SaveEdit {
     pub orig_name: Option<String>,
     pub name: String,
     pub path: String,
-    pub kind: SaveKind,
-    /// 从对方存档添加时要求的类型（必须与对方一致，否则无法配对同步）
-    pub expect_kind: Option<SaveKind>,
     pub error: Option<String>,
     pub focus_pending: bool,
 }
@@ -86,7 +83,7 @@ impl App {
         self.sync
             .remote_saves(&peer.id)
             .into_iter()
-            .filter(|r| !local_names.contains(&norm_key(&r.name)))
+            .filter(|r| r.kind == SaveKind::Folder && !local_names.contains(&norm_key(&r.name)))
             .collect()
     }
 
@@ -98,17 +95,6 @@ impl App {
                 if let Some(p) = self.pick_folder_guarded() {
                     if let Some(ed) = self.save_edit.as_mut() {
                         ed.path = sync::normalize_win_path(&p);
-                        ed.kind = SaveKind::Folder;
-                        ed.error = None;
-                    }
-                    ctx.request_repaint();
-                }
-            }
-            ids::SAVE_EDIT_PICK_FILE => {
-                if let Some(p) = self.pick_file_guarded() {
-                    if let Some(ed) = self.save_edit.as_mut() {
-                        ed.path = sync::normalize_win_path(&p);
-                        ed.kind = SaveKind::File;
                         ed.error = None;
                     }
                     ctx.request_repaint();
@@ -131,8 +117,6 @@ impl App {
                     orig_name: None,
                     name: String::new(),
                     path: String::new(),
-                    kind: SaveKind::Folder,
-                    expect_kind: None,
                     error: None,
                     focus_pending: true,
                 },
@@ -152,8 +136,6 @@ impl App {
                         orig_name: Some(e.name.clone()),
                         name: e.name,
                         path: e.path,
-                        kind: e.kind,
-                        expect_kind: None,
                         error: None,
                         focus_pending: false,
                     },
@@ -201,8 +183,6 @@ impl App {
                         orig_name: None,
                         name: r.name,
                         path: String::new(),
-                        kind: r.kind,
-                        expect_kind: Some(r.kind),
                         error: None,
                         focus_pending: true,
                     },
@@ -224,26 +204,11 @@ impl App {
             return;
         }
         let path_raw = ed.path.trim().to_string();
-        let kind = match sync::validate_save_path(&path_raw) {
-            Ok(k) => k,
-            Err(e) => {
-                ed.error = Some(e);
-                self.save_edit = Some(ed);
-                ctx.request_repaint();
-                return;
-            }
-        };
-        if let Some(expect) = ed.expect_kind {
-            if expect != kind {
-                ed.error = Some(if expect == SaveKind::Folder {
-                    "请选择文件夹类型的存档".into()
-                } else {
-                    "请选择单个文件类型的存档".into()
-                });
-                self.save_edit = Some(ed);
-                ctx.request_repaint();
-                return;
-            }
+        if let Err(e) = sync::validate_save_folder(&path_raw) {
+            ed.error = Some(e);
+            self.save_edit = Some(ed);
+            ctx.request_repaint();
+            return;
         }
         let norm_path = sync::normalize_win_path(&path_raw);
         let check: Result<(), String> = match self.save_store.lock() {
@@ -292,7 +257,7 @@ impl App {
                     {
                         entry.name = name.clone();
                         entry.path = norm_path.clone();
-                        entry.kind = kind;
+                        entry.kind = SaveKind::Folder;
                         entry.auto = false;
                         updated = true;
                     }
@@ -301,7 +266,7 @@ impl App {
                     st.entries.push(SaveEntry {
                         name: name.clone(),
                         path: norm_path.clone(),
-                        kind,
+                        kind: SaveKind::Folder,
                         auto: false,
                     });
                 }
@@ -623,7 +588,6 @@ impl App {
         let focus_pending = ed_ref.focus_pending;
         let error = ed_ref.error.clone();
         let is_edit = ed_ref.orig_name.is_some();
-        let kind_hint = ed_ref.kind;
 
         let cw = (area.width() - 24.0).max(260.0);
         let card_h = 300.0f32;
@@ -708,20 +672,15 @@ impl App {
                     clicks.push(ids::SAVE_EDIT_SAVE);
                 }
 
-                // 选择文件夹 / 选择文件
+                // 存档按整个文件夹同步：只提供选择文件夹
                 let pick_y = card.top() + 164.0;
-                let pw = (cw - 36.0 - 8.0) * 0.5;
-                let folder_b = Rect::from_min_size(Pos2::new(card.left() + 18.0, pick_y), egui::vec2(pw, 42.0));
-                let file_b = Rect::from_min_size(Pos2::new(folder_b.right() + 8.0, pick_y), egui::vec2(pw, 42.0));
-                let folder_sel = kind_hint == SaveKind::Folder && !path_buf.trim().is_empty();
-                let file_sel = kind_hint == SaveKind::File && !path_buf.trim().is_empty();
-                let folder_kind = if folder_sel { BtnKind::Primary } else { BtnKind::Soft };
-                let file_kind = if file_sel { BtnKind::Primary } else { BtnKind::Soft };
-                if button(ui, &p, nav, ids::SAVE_EDIT_PICK_FOLDER, folder_b, true, folder_kind, Some("folder"), "选文件夹") {
+                let folder_b = Rect::from_min_size(
+                    Pos2::new(card.left() + 18.0, pick_y),
+                    egui::vec2(cw - 36.0, 42.0),
+                );
+                let folder_kind = if !path_buf.trim().is_empty() { BtnKind::Primary } else { BtnKind::Soft };
+                if button(ui, &p, nav, ids::SAVE_EDIT_PICK_FOLDER, folder_b, true, folder_kind, Some("folder"), "选择存档文件夹") {
                     clicks.push(ids::SAVE_EDIT_PICK_FOLDER);
-                }
-                if button(ui, &p, nav, ids::SAVE_EDIT_PICK_FILE, file_b, true, file_kind, None, "选文件") {
-                    clicks.push(ids::SAVE_EDIT_PICK_FILE);
                 }
 
                 if let Some(err) = &error {
