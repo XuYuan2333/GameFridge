@@ -1522,7 +1522,7 @@ impl App {
 
         // ---------- 长按与休眠：长按冻结秒数 / 休眠等待秒数 ----------
         let pause_card = Rect::from_min_size(
-            Pos2::new(body.left(), disp_card.bottom() + CARD_GAP),
+            Pos2::new(body.left(), sync_card.bottom() + CARD_GAP),
             egui::vec2(cw, 96.0),
         );
         panel_card(&p, pause_card, CARD2, BORDER);

@@ -1,9 +1,9 @@
 {
-  "version": "0.14.0",
+  "version": "0.14.1",
   "asset": "GameToolbox.exe",
-  "sha256": "fbb038465f63f06b424bdda6dac46438c6c6d57b547f9c3db663f1689325d388",
+  "sha256": "06d41a430e630f2a814415984bb0e93167810604d3198ea37d4b704a6f573222",
   "size": 5682688,
-  "tag": "v0.14.0",
-  "notes": "新增自动识别已安装游戏与存档位置：管理存档弹窗顶部「自动识别游戏存档」按钮（首次打开且列表为空自动识别一次），扫描 Steam/Epic/GOG/Xbox 游戏并按内置 Ludusavi Manifest 规则快照自动匹配、校验并添加存档文件夹；继续支持手动选择文件夹兜底。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.14.0"
+  "tag": "v0.14.1",
+  "notes": "修复设置页「存档同步」卡片被下方「长按冻结 / 休眠倒计时」卡片重叠遮挡的问题，入口正常显示在「显示屏幕」下方；同时包含 v0.14.0 自动识别已安装游戏与存档位置功能。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.14.1"
 }
