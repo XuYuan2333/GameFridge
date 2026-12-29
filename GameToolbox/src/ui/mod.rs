@@ -150,6 +150,29 @@ pub mod ids {
     pub const SAVE_ROW_EDIT_BASE: u64 = 0x5A00_0000;
     pub const SAVE_ROW_DEL_BASE: u64 = 0x5B00_0000;
     pub const SAVE_COVER_RESULT_BASE: u64 = 0x5C00_0000;
+    pub const SAVE_REFRESH: u64 = 123;
+    pub const SAVE_EDIT_KB: u64 = 124;
+    pub const SAVE_EDIT_KB_SHIFT: u64 = 125;
+    pub const SAVE_EDIT_KB_SPACE: u64 = 126;
+    pub const SAVE_EDIT_KB_DEL: u64 = 127;
+    pub const SAVE_EDIT_KB_CLEAR: u64 = 128;
+    pub const SAVE_EDIT_KB_CLOSE: u64 = 129;
+    pub const SAVE_EDIT_DELETE: u64 = 130;
+    pub const SAVE_KB_BASE: u64 = 0x5D00_0000;
+    pub const SAVE_REMOTE_JOIN_BASE: u64 = 0x5E00_0000;
+
+    pub fn save_kb_id(idx: usize) -> u64 {
+        SAVE_KB_BASE + idx as u64
+    }
+    pub fn save_kb_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_KB_BASE)
+    }
+    pub fn save_remote_join_id(idx: usize) -> u64 {
+        SAVE_REMOTE_JOIN_BASE + idx as u64
+    }
+    pub fn save_remote_join_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_REMOTE_JOIN_BASE)
+    }
 
     pub fn save_toggle_id(idx: usize) -> u64 {
         SAVE_TOGGLE_BASE + idx as u64
@@ -511,6 +534,20 @@ pub struct App {
     pub save_bg_tx: mpsc::Sender<save_page::SaveBgMsg>,
     pub save_bg_rx: mpsc::Receiver<save_page::SaveBgMsg>,
     pub save_bg_seq: u64,
+    /// 存档页后台任务：自动识别本机游戏 / 拉取对端清单 / 列表封面队列 / 加入对方游戏
+    pub save_auto_tx: mpsc::Sender<save_page::SaveAutoMsg>,
+    pub save_auto_rx: mpsc::Receiver<save_page::SaveAutoMsg>,
+    pub save_auto_ready: bool,
+    pub save_scan_busy: bool,
+    pub save_scan_seq: u64,
+    pub save_join_busy: Option<String>,
+    pub save_remote: Vec<crate::sync::RemoteSaveInfo>,
+    pub save_remote_peer: String,
+    pub save_remote_busy: bool,
+    pub save_remote_err: String,
+    pub save_remote_seq: u64,
+    pub save_cover_failed: std::collections::HashSet<String>,
+    pub save_cover_inflight: std::collections::HashSet<String>,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -589,6 +626,7 @@ impl App {
         }
         let sync = crate::sync::SyncService::new(save_store.clone());
         let (save_bg_tx, save_bg_rx) = mpsc::channel::<save_page::SaveBgMsg>();
+        let (save_auto_tx, save_auto_rx) = mpsc::channel::<save_page::SaveAutoMsg>();
 
         Self {
             settings,
@@ -678,6 +716,19 @@ impl App {
             save_bg_tx,
             save_bg_rx,
             save_bg_seq: 0,
+            save_auto_tx,
+            save_auto_rx,
+            save_auto_ready: false,
+            save_scan_busy: false,
+            save_scan_seq: 0,
+            save_join_busy: None,
+            save_remote: Vec::new(),
+            save_remote_peer: String::new(),
+            save_remote_busy: false,
+            save_remote_err: String::new(),
+            save_remote_seq: 0,
+            save_cover_failed: std::collections::HashSet::new(),
+            save_cover_inflight: std::collections::HashSet::new(),
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -930,6 +981,7 @@ impl App {
         self.process_focus_pending = false;
         self.save_game_modal = None;
         self.save_sync_scroll = 0.0;
+        self.save_remote_peer.clear();
         self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
@@ -1268,7 +1320,28 @@ impl App {
                     self.macro_toggle_edit_mode(ctx);
                 }
             }
-            Page::SaveSync => {}
+            Page::SaveSync => {
+                if self.save_game_modal.is_none() {
+                    match self.nav.current() {
+                        Some(id) if ids::save_row_edit_idx(id).is_some() => {
+                            if let Some(i) = ids::save_row_edit_idx(id) {
+                                self.open_edit_game_modal(i, ctx);
+                            }
+                        }
+                        Some(id) if ids::save_toggle_idx(id).is_some() => {
+                            if let Some(i) = ids::save_toggle_idx(id) {
+                                self.open_edit_game_modal(i, ctx);
+                            }
+                        }
+                        Some(id) if ids::save_remote_join_idx(id).is_some() => {
+                            if let Some(j) = ids::save_remote_join_idx(id) {
+                                self.start_join_remote(j, ctx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Page::Settings => {}
         }
         ctx.request_repaint();
@@ -1723,6 +1796,8 @@ impl App {
     fn poll_async(&mut self, ctx: &Context) {
         // ---- 存档弹窗后台任务：封面刮削 / 搜索 / 自动识别存档位置 ----
         self.poll_save_bg(ctx);
+        // ---- 存档页后台任务：自动识别本机游戏 / 对端清单 / 封面队列 ----
+        self.poll_save_auto(ctx);
 
         // ---- 局域网存档同步：手动一键同步结果 ----
         let sync_notices = self.sync.tick();
@@ -1730,6 +1805,7 @@ impl App {
             for (t, e) in sync_notices {
                 self.toast(t, e);
             }
+            self.invalidate_save_remote();
             ctx.request_repaint();
         }
 
@@ -1910,9 +1986,11 @@ impl App {
         if self.save_game_modal.is_some() {
             match ia {
                 InputAction::Dir(d) => {
-                    // 正在用键盘编辑输入框时，方向键留给文本光标
-                    let text_focus = ctx.memory(|m| m.focused().is_some());
-                    if !text_focus && self.nav.navigate_filtered(d, save_page::is_save_modal_item) {
+                    // 手柄方向键始终用于在弹窗控件间移动；先释放输入框焦点，避免焦点卡在文本框里
+                    if let Some(f) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(f));
+                    }
+                    if self.nav.navigate_filtered(d, save_page::is_save_modal_item) {
                         ctx.request_repaint();
                     }
                 }
@@ -1927,7 +2005,13 @@ impl App {
                         _ => self.confirm_save_game_modal(ctx),
                     }
                 }
-                InputAction::Back => self.close_save_game_modal(ctx),
+                InputAction::Back => {
+                    if self.close_save_modal_kb(ctx) {
+                        ctx.request_repaint();
+                    } else {
+                        self.close_save_game_modal(ctx);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2059,6 +2143,8 @@ impl App {
                 if self.page == Page::Process {
                     self.cpu_tune.request_scan();
                     ctx.request_repaint();
+                } else if self.page == Page::SaveSync {
+                    self.refresh_save_page(ctx);
                 } else {
                     self.do_refresh();
                 }
@@ -2158,7 +2244,11 @@ impl App {
         // ---- 添加 / 编辑游戏弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
         if self.save_game_modal.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.close_save_game_modal(ctx);
+                if self.close_save_modal_kb(ctx) {
+                    ctx.request_repaint();
+                } else {
+                    self.close_save_game_modal(ctx);
+                }
             }
             return;
         }
@@ -2500,12 +2590,14 @@ impl App {
             ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SAVE => self.goto(Page::SaveSync),
-            ids::SAVE_ADD | ids::SAVE_SYNC_NOW | ids::SAVE_PEER_SELECT => {
-                self.handle_save_page_action(id, ctx)
-            }
+            ids::SAVE_ADD
+            | ids::SAVE_SYNC_NOW
+            | ids::SAVE_PEER_SELECT
+            | ids::SAVE_REFRESH => self.handle_save_page_action(id, ctx),
             _ if ids::save_toggle_idx(id).is_some()
                 || ids::save_row_edit_idx(id).is_some()
-                || ids::save_row_del_idx(id).is_some() =>
+                || ids::save_row_del_idx(id).is_some()
+                || ids::save_remote_join_idx(id).is_some() =>
             {
                 self.handle_save_page_action(id, ctx)
             }

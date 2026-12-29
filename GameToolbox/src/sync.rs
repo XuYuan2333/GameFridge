@@ -55,6 +55,9 @@ pub struct SaveEntry {
     /// 本地封面缓存路径（`covers/c_<hash>.rgba`），空 = 未设置封面
     #[serde(default)]
     pub cover: String,
+    /// Steam AppID（仅数字；空 = 未知）。两台电脑优先按 AppID 配对，避免语言 / 名称差异导致配不上
+    #[serde(default)]
+    pub appid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -63,6 +66,94 @@ pub struct SaveStore {
     pub device_id: String,
     #[serde(default)]
     pub entries: Vec<SaveEntry>,
+    /// 用户主动删除过的游戏键（规范化名称 / `steam:<appid>`），自动识别时不再加回
+    #[serde(default)]
+    pub ignored: Vec<String>,
+}
+
+pub fn sanitize_appid(s: &str) -> String {
+    let t = s.trim();
+    if !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_digit()) {
+        t.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn game_keys(name: &str, appid: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let n = norm_name(name);
+    if !n.is_empty() {
+        v.push(n);
+    }
+    let a = sanitize_appid(appid);
+    if !a.is_empty() {
+        v.push(format!("steam:{}", a));
+    }
+    v
+}
+
+impl SaveStore {
+    pub fn is_ignored(&self, name: &str, appid: &str) -> bool {
+        let keys = game_keys(name, appid);
+        self.ignored.iter().any(|k| keys.iter().any(|x| x == k))
+    }
+    pub fn ignore_game(&mut self, name: &str, appid: &str) {
+        for k in game_keys(name, appid) {
+            if !self.ignored.iter().any(|x| *x == k) {
+                self.ignored.push(k);
+            }
+        }
+        if self.ignored.len() > 512 {
+            let cut = self.ignored.len() - 512;
+            self.ignored.drain(0..cut);
+        }
+    }
+    pub fn unignore_game(&mut self, name: &str, appid: &str) {
+        let keys = game_keys(name, appid);
+        self.ignored.retain(|k| !keys.iter().any(|x| x == k));
+    }
+}
+
+/// 判断两边的游戏条目是否同一款：两边都有 AppID 时严格按 AppID 比较；任一方缺少 AppID 时才按规范化名称兜底。
+pub fn same_game(appid_a: &str, name_a: &str, appid_b: &str, name_b: &str) -> bool {
+    let aa = sanitize_appid(appid_a);
+    let ab = sanitize_appid(appid_b);
+    if !aa.is_empty() && !ab.is_empty() {
+        return aa == ab;
+    }
+    let na = norm_name(name_a);
+    !na.is_empty() && na == norm_name(name_b)
+}
+
+fn find_entry_idx(entries: &[SaveEntry], name: &str, appid: &str) -> Option<usize> {
+    let a = sanitize_appid(appid);
+    if !a.is_empty() {
+        if let Some(i) = entries
+            .iter()
+            .position(|e| !e.appid.trim().is_empty() && sanitize_appid(&e.appid) == a)
+        {
+            return Some(i);
+        }
+        // 对方有 AppID 时，名称兜底只匹配本机尚未记录 AppID 的旧条目
+        let n = norm_name(name);
+        if !n.is_empty() {
+            if let Some(i) = entries
+                .iter()
+                .position(|e| e.appid.trim().is_empty() && norm_name(&e.name) == n)
+            {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    let n = norm_name(name);
+    if !n.is_empty() {
+        if let Some(i) = entries.iter().position(|e| norm_name(&e.name) == n) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 impl SaveStore {
@@ -86,6 +177,11 @@ impl SaveStore {
             if e.name.is_empty() || e.path.is_empty() || e.kind != SaveKind::Folder {
                 changed = true;
                 continue;
+            }
+            let clean_appid = sanitize_appid(&e.appid);
+            if clean_appid != e.appid {
+                e.appid = clean_appid;
+                changed = true;
             }
             let key = norm_name(&e.name);
             let path_key = normalize_win_path(&e.path).to_lowercase();
@@ -155,6 +251,8 @@ pub struct RemoteSaveInfo {
     pub digest: String,
     #[serde(default = "default_sync_true")]
     pub sync: bool,
+    #[serde(default)]
+    pub appid: String,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +319,8 @@ enum Request {
         #[serde(default)]
         name: String,
         #[serde(default)]
+        appid: String,
+        #[serde(default)]
         token: String,
         #[serde(default)]
         kind: SaveKind,
@@ -230,12 +330,16 @@ enum Request {
         from_id: String,
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        appid: String,
     },
     Put {
         #[serde(default)]
         from_id: String,
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        appid: String,
         #[serde(default)]
         token: Option<String>,
         #[serde(default)]
@@ -1226,6 +1330,7 @@ fn handle_conn(
         }
         Request::Ensure {
             name,
+            appid,
             token,
             kind,
             ..
@@ -1239,25 +1344,30 @@ fn handle_conn(
                 send_simple_err(&mut stream, "存档名称无效");
                 return;
             }
-            let existing = store
-                .lock()
-                .ok()
-                .and_then(|s| {
-                    s.entries
-                        .iter()
-                        .find(|e| norm_name(&e.name) == norm_name(&display))
-                        .map(|e| e.sync)
-                });
+            let clean_appid = sanitize_appid(&appid);
+            let existing = store.lock().ok().map(|s| {
+                (
+                    s.is_ignored(&display, &clean_appid),
+                    find_entry_idx(&s.entries, &display, &clean_appid)
+                        .map(|i| (s.entries[i].sync, s.entries[i].appid.clone())),
+                )
+            });
             match existing {
-                Some(true) => {
-                    send_simple(&mut stream, true, "", Vec::new(), kind);
-                    return;
+                Some((_, Some((true, old_appid)))) => {
+                    if clean_appid.is_empty() || old_appid == clean_appid {
+                        send_simple(&mut stream, true, "", Vec::new(), kind);
+                        return;
+                    }
                 }
-                Some(false) => {
+                Some((_, Some((false, _)))) => {
                     send_simple(&mut stream, false, "对方未勾选该游戏", Vec::new(), kind);
                     return;
                 }
-                None => {}
+                Some((true, None)) => {
+                    send_simple(&mut stream, false, "对方已忽略该游戏", Vec::new(), kind);
+                    return;
+                }
+                _ => {}
             }
             let Some(path) = resolve_token_local(&token) else {
                 send_simple(&mut stream, false, "无法自动匹配路径", Vec::new(), kind);
@@ -1268,11 +1378,20 @@ fn handle_conn(
                 return;
             }
             let norm = normalize_win_path(&path.to_string_lossy());
-            let key = norm_name(&display);
             let added = match store.lock() {
                 Ok(mut st) => {
-                    if st.entries.iter().any(|e| norm_name(&e.name) == key) {
-                        true
+                    if let Some(idx) = find_entry_idx(&st.entries, &display, &clean_appid) {
+                        if !st.entries[idx].sync {
+                            false
+                        } else {
+                            if st.entries[idx].appid.trim().is_empty() && !clean_appid.is_empty() {
+                                st.entries[idx].appid = clean_appid.clone();
+                                st.save();
+                            }
+                            true
+                        }
+                    } else if st.is_ignored(&display, &clean_appid) {
+                        false
                     } else if st.entries.len() >= 256
                         || st
                             .entries
@@ -1287,6 +1406,7 @@ fn handle_conn(
                             kind,
                             sync: true,
                             cover: String::new(),
+                            appid: clean_appid,
                         });
                         st.save();
                         true
@@ -1296,12 +1416,9 @@ fn handle_conn(
             };
             send_simple(&mut stream, added, if added { "" } else { "保存失败" }, Vec::new(), kind);
         }
-        Request::Get { name, .. } => {
+        Request::Get { name, appid, .. } => {
             let entry = store.lock().ok().and_then(|s| {
-                s.entries
-                    .iter()
-                    .find(|e| norm_name(&e.name) == norm_name(&name))
-                    .cloned()
+                find_entry_idx(&s.entries, &name, &appid).map(|i| s.entries[i].clone())
             });
             let Some(entry) = entry else {
                 send_simple_err(&mut stream, "对方没有这个存档");
@@ -1315,6 +1432,7 @@ fn handle_conn(
         }
         Request::Put {
             name,
+            appid,
             token,
             kind,
             files,
@@ -1325,6 +1443,7 @@ fn handle_conn(
                 &mut reader,
                 &store,
                 &name,
+                &appid,
                 &token,
                 kind,
                 files,
@@ -1357,6 +1476,7 @@ fn build_manifest(store: &Arc<Mutex<SaveStore>>) -> ManifestResp {
             file_count: meta.file_count,
             digest: meta.digest,
             sync: e.sync,
+            appid: e.appid.clone(),
         });
     }
     ManifestResp {
@@ -1432,6 +1552,7 @@ fn handle_get(stream: &mut TcpStream, entry: &SaveEntry) {
 fn resolve_put_entry(
     store: &Arc<Mutex<SaveStore>>,
     name: &str,
+    appid: &str,
     token: &Option<String>,
     kind: SaveKind,
 ) -> Result<SaveEntry, String> {
@@ -1442,17 +1563,18 @@ fn resolve_put_entry(
     if display.is_empty() {
         return Err("存档名称无效".into());
     }
+    let clean_appid = sanitize_appid(appid);
     {
         let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-        if let Some(e) = st
-            .entries
-            .iter()
-            .find(|e| norm_name(&e.name) == norm_name(&display))
-        {
+        if let Some(idx) = find_entry_idx(&st.entries, &display, &clean_appid) {
+            let e = &st.entries[idx];
             if !e.sync {
                 return Err("对方未勾选该游戏".into());
             }
             return Ok(e.clone());
+        }
+        if st.is_ignored(&display, &clean_appid) {
+            return Err("对方已忽略该游戏".into());
         }
     }
     let tok = token.as_deref().ok_or_else(|| "对方尚未添加该存档".to_string())?;
@@ -1461,17 +1583,15 @@ fn resolve_put_entry(
         return Err("对方尚未添加该存档".into());
     }
     let norm = normalize_win_path(&path.to_string_lossy());
-    let key = norm_name(&display);
     let mut st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-    if let Some(e) = st
-        .entries
-        .iter()
-        .find(|e| norm_name(&e.name) == key)
-    {
-        if !e.sync {
+    if let Some(idx) = find_entry_idx(&st.entries, &display, &clean_appid) {
+        if !st.entries[idx].sync {
             return Err("对方未勾选该游戏".into());
         }
-        return Ok(e.clone());
+        return Ok(st.entries[idx].clone());
+    }
+    if st.is_ignored(&display, &clean_appid) {
+        return Err("对方已忽略该游戏".into());
     }
     if st.entries.len() >= 256
         || st
@@ -1487,6 +1607,7 @@ fn resolve_put_entry(
         kind,
         sync: true,
         cover: String::new(),
+        appid: clean_appid,
     };
     st.entries.push(entry.clone());
     st.save();
@@ -1498,6 +1619,7 @@ fn handle_put(
     reader: &mut BufReader<TcpStream>,
     store: &Arc<Mutex<SaveStore>>,
     name: &str,
+    appid: &str,
     token: &Option<String>,
     kind: SaveKind,
     files: Vec<FileMeta>,
@@ -1506,7 +1628,7 @@ fn handle_put(
         send_simple_err(stream, "仅支持同步文件夹存档");
         return;
     }
-    let entry = match resolve_put_entry(store, name, token, kind) {
+    let entry = match resolve_put_entry(store, name, appid, token, kind) {
         Ok(entry) => entry,
         Err(e) => {
             send_simple_err(stream, &e);
@@ -1621,6 +1743,26 @@ fn connect_peer(peer: &PeerView) -> Result<TcpStream, String> {
     connect_peer_with(peer, 900, 20)
 }
 
+/// 只读获取局域网其它电脑的存档清单（手动打开存档页 / 刷新时使用，不会触发任何文件同步）。
+pub fn fetch_peer_saves(peer: &PeerView, own_id: &str) -> Result<Vec<RemoteSaveInfo>, String> {
+    fetch_manifest_from(peer, own_id, 15).map(|r| r.saves)
+}
+
+/// 把对方标准路径令牌映射为本机已存在的存档文件夹；非标准路径 / 本机不存在返回 None。
+pub fn local_path_for_remote(remote: &RemoteSaveInfo) -> Option<String> {
+    let tok = remote.token.as_deref()?;
+    let p = resolve_token_local(tok)?;
+    if !safe_auto_path(&p) {
+        return None;
+    }
+    let norm = normalize_win_path(&p.to_string_lossy());
+    if validate_save_folder(&norm).is_ok() {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
 fn fetch_manifest_from(
     peer: &PeerView,
     own_id: &str,
@@ -1663,6 +1805,7 @@ fn rpc_ensure(
     peer: &PeerView,
     own_id: &str,
     name: &str,
+    appid: &str,
     token: &str,
     kind: SaveKind,
 ) -> Result<bool, String> {
@@ -1670,6 +1813,7 @@ fn rpc_ensure(
     let req = Request::Ensure {
         from_id: own_id.to_string(),
         name: name.to_string(),
+        appid: appid.to_string(),
         token: token.to_string(),
         kind,
     };
@@ -1694,6 +1838,11 @@ fn download_save(
     let req = Request::Get {
         from_id: own_id.to_string(),
         name: remote.name.clone(),
+        appid: if !remote.appid.trim().is_empty() {
+            remote.appid.clone()
+        } else {
+            local.appid.clone()
+        },
     };
     write_json_line(&mut writer, &req)?;
     let read_clone = writer.try_clone().map_err(|e| e.to_string())?;
@@ -1786,6 +1935,7 @@ fn upload_save(peer: &PeerView, own_id: &str, entry: &SaveEntry) -> Result<(), S
     let req = Request::Put {
         from_id: own_id.to_string(),
         name: entry.name.clone(),
+        appid: entry.appid.clone(),
         token,
         kind: entry.kind,
         files: metas,
@@ -1940,21 +2090,21 @@ fn run_sync_job(
     let _ = shared;
 
     // 如果本机勾选了对方清单里没有的标准路径存档，让对方按标准路径令牌补上条目（仅手动一键同步时发生）
-    let need_ensure: Vec<(String, String, SaveKind)> = selected
+    let need_ensure: Vec<(String, String, String, SaveKind)> = selected
         .iter()
         .filter_map(|e| {
             if remote_saves
                 .iter()
-                .any(|r| norm_name(&r.name) == norm_name(&e.name))
+                .any(|r| same_game(&e.appid, &e.name, &r.appid, &r.name))
             {
                 return None;
             }
-            to_token_path(&e.path).map(|t| (e.name.clone(), t, e.kind))
+            to_token_path(&e.path).map(|t| (e.name.clone(), e.appid.clone(), t, e.kind))
         })
         .collect();
     let mut ensured = false;
-    for (name, token, kind) in need_ensure {
-        match rpc_ensure(peer, &own_id, &name, &token, kind) {
+    for (name, appid, token, kind) in need_ensure {
+        match rpc_ensure(peer, &own_id, &name, &appid, &token, kind) {
             Ok(true) => ensured = true,
             Ok(false) => {}
             Err(e) => return Err(e),
@@ -1969,7 +2119,7 @@ fn run_sync_job(
     for e in &selected {
         let Some(r) = remote_saves
             .iter()
-            .find(|r| norm_name(&r.name) == norm_name(&e.name))
+            .find(|r| same_game(&e.appid, &e.name, &r.appid, &r.name))
         else {
             summary.unpaired += 1;
             continue;

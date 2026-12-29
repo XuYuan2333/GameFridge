@@ -18,6 +18,8 @@ const DB: &str = include_str!("../assets/ludusavi_saves.tsv");
 pub struct DetectedSave {
     pub name: String,
     pub path: String,
+    /// Steam AppID（其它平台为空）
+    pub appid: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -631,7 +633,16 @@ pub fn scan_detected_saves() -> DetectOutcome {
         if name.is_empty() {
             continue;
         }
-        detected.push(DetectedSave { name, path: norm });
+        let appid = if g.platform == "Steam" {
+            sync::sanitize_appid(&g.id)
+        } else {
+            String::new()
+        };
+        detected.push(DetectedSave {
+            name,
+            path: norm,
+            appid,
+        });
     }
     detected.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     DetectOutcome {
