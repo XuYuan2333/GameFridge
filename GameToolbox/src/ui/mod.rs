@@ -144,6 +144,7 @@ pub mod ids {
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
+    pub const SAVE_MANAGE_DETECT: u64 = 116;
     pub const SAVE_PEER_BASE: u64 = 0x5500_0000;
     pub const SAVE_EDIT_BASE: u64 = 0x5600_0000;
     pub const SAVE_DEL_BASE: u64 = 0x5700_0000;
@@ -192,6 +193,7 @@ pub mod ids {
     pub fn is_save_modal_item(id: u64) -> bool {
         id == SAVE_MANAGE_ADD
             || id == SAVE_MANAGE_CLOSE
+            || id == SAVE_MANAGE_DETECT
             || save_edit_idx(id).is_some()
             || save_del_idx(id).is_some()
             || save_remote_add_idx(id).is_some()
@@ -516,6 +518,11 @@ pub struct App {
     pub save_manage_scroll: f32,
     /// 设置页当前展示的设备 id 顺序（最多 6 个），用于把点击索引稳定映射回设备
     pub save_peer_ids: Vec<String>,
+    // 自动识别已安装游戏的存档文件夹（后台线程 + 结果回传）
+    pub save_detect_busy: bool,
+    save_detect_auto: bool,
+    pub save_detect_tx: mpsc::Sender<crate::savedetect::DetectOutcome>,
+    pub save_detect_rx: mpsc::Receiver<crate::savedetect::DetectOutcome>,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -582,6 +589,8 @@ impl App {
         let (macro_tool_tx, macro_tool_rx) = mpsc::channel::<macros::MacroMsg>();
         let save_store = Arc::new(Mutex::new(crate::sync::SaveStore::load()));
         let sync = crate::sync::SyncService::new(settings.save_sync_enabled, save_store.clone());
+        let (save_detect_tx, save_detect_rx) =
+            mpsc::channel::<crate::savedetect::DetectOutcome>();
 
         Self {
             settings,
@@ -668,6 +677,10 @@ impl App {
             save_edit: None,
             save_manage_scroll: 0.0,
             save_peer_ids: Vec::new(),
+            save_detect_busy: false,
+            save_detect_auto: false,
+            save_detect_tx,
+            save_detect_rx,
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -1684,6 +1697,9 @@ impl App {
     }
 
     fn poll_async(&mut self, ctx: &Context) {
+        // ---- 自动识别游戏存档（后台线程结果）----
+        self.poll_save_detect(ctx);
+
         // ---- 局域网存档同步：同步结果 / 自动匹配提示 ----
         let sync_notices = self.sync.tick();
         if !sync_notices.is_empty() {

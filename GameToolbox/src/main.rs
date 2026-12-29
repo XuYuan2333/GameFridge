@@ -16,6 +16,7 @@ mod shell;
 mod sleep;
 mod store;
 mod sync;
+mod savedetect;
 mod ui;
 mod updater;
 

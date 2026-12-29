@@ -18,6 +18,14 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default)]
 pub struct GameInstall {
     pub platform: &'static str,
+    /// 平台记录的游戏显示名（Steam appmanifest / Epic DisplayName / GOG 注册表 / Xbox 配置）
+    pub name: String,
+    /// 平台游戏 ID（Steam appid / Epic AppName / GOG 数字 ID / Xbox Identity Name）
+    pub id: String,
+    /// 游戏安装根目录（原始路径）
+    pub install_dir: String,
+    /// 商店根目录：Steam 为 Steam 主目录（用于解析 `<root>/userdata/...`），其它平台为空
+    pub store_root: String,
     norm_root: String,
     norm_exe: String,
 }
@@ -26,9 +34,28 @@ impl GameInstall {
     fn new(root: &str, exe: &str, platform: &'static str) -> Self {
         Self {
             platform,
+            name: String::new(),
+            id: String::new(),
+            install_dir: root.to_string(),
+            store_root: String::new(),
             norm_root: norm_path(root),
             norm_exe: norm_path(exe),
         }
+    }
+
+    fn with_meta(
+        root: &str,
+        exe: &str,
+        platform: &'static str,
+        name: &str,
+        id: &str,
+        store_root: &str,
+    ) -> Self {
+        let mut g = Self::new(root, exe, platform);
+        g.name = name.trim().to_string();
+        g.id = id.trim().to_string();
+        g.store_root = store_root.trim().to_string();
+        g
     }
 }
 
@@ -258,6 +285,13 @@ fn scan_steam() -> Vec<GameInstall> {
         &format!("{}\\Steam", pf86.trim_end_matches(['\\', '/'])),
     );
 
+    // Steam 主目录（存 userdata/<账号ID> 的地方，用于解析 Ludusavi `<root>` 与 Steam 云存档路径）
+    let steam_root = roots
+        .iter()
+        .find(|r| Path::new(r).join("userdata").is_dir())
+        .cloned()
+        .or_else(|| roots.first().cloned())
+        .unwrap_or_default();
     // libraryfolders.vdf 里记录了所有 Steam 库（可能分布在其他盘符）
     let mut libraries = roots.clone();
     let mut seen_libs: HashSet<String> = roots.iter().map(|r| norm_path(r)).collect();
@@ -298,7 +332,14 @@ fn scan_steam() -> Vec<GameInstall> {
             if !full.is_dir() {
                 continue;
             }
-            out.push(GameInstall::new(&full_s, "", "Steam"));
+            out.push(GameInstall::with_meta(
+                &full_s,
+                "",
+                "Steam",
+                &name,
+                &appid,
+                &steam_root,
+            ));
         }
     }
     out
@@ -346,7 +387,39 @@ fn scan_epic() -> Vec<GameInstall> {
         if !dir_exists(&loc) {
             continue;
         }
-        out.push(GameInstall::new(&loc, "", "Epic"));
+        let app_name = v
+            .get("AppName")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let display = v
+            .get("DisplayName")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let fallback = Path::new(&loc)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        let name = if !display.is_empty() {
+            display
+        } else if !app_name.is_empty() {
+            app_name.clone()
+        } else {
+            fallback
+        };
+        let id = if !app_name.is_empty() {
+            app_name
+        } else {
+            v.get("CatalogItemId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        out.push(GameInstall::with_meta(&loc, "", "Epic", &name, &id, ""));
     }
     out
 }
@@ -383,7 +456,12 @@ fn scan_gog() -> Vec<GameInstall> {
                     )
                 }
             };
-            out.push(GameInstall::new(&path, &exe, "GOG"));
+            let game_name = native::reg_read_hklm(&key, "gameName")
+                .or_else(|| native::reg_read_hklm(&key, "name"))
+                .unwrap_or_else(|| id.clone());
+            out.push(GameInstall::with_meta(
+                &path, &exe, "GOG", &game_name, &id, "",
+            ));
         }
     }
     out
@@ -496,7 +574,26 @@ fn scan_xbox() -> Vec<GameInstall> {
                         exe_name.trim().trim_start_matches(['\\', '/'])
                     )
                 };
-                out.push(GameInstall::new(&root_s, &exe, "Xbox"));
+                let folder_name = game_dir
+                    .file_name()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let identity = xml_tag_attr(&text, "Identity", "Name").unwrap_or_default();
+                let display = xml_tag_attr(&text, "ShellVisuals", "DefaultDisplayName")
+                    .filter(|x| !x.trim().is_empty())
+                    .or_else(|| {
+                        let x = xml_tag_attr(&text, "Identity", "Name").unwrap_or_default();
+                        if x.trim().is_empty() {
+                            None
+                        } else {
+                            Some(x)
+                        }
+                    })
+                    .unwrap_or(folder_name);
+                out.push(GameInstall::with_meta(
+                    &root_s, &exe, "Xbox", &display, &identity, "",
+                ));
             }
         }
     }

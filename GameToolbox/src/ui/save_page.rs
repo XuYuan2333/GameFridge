@@ -34,7 +34,16 @@ impl App {
         self.save_manage_scroll = 0.0;
         self.list_scroll.cancel_for(SCROLL_SAVES);
         self.nav.reset_base();
-        self.nav.focus(ids::SAVE_MANAGE_ADD);
+        self.nav.focus(ids::SAVE_MANAGE_DETECT);
+        // 还没有存档时自动识别一次已安装游戏（显式点按钮可重新识别；无结果不弹错误提示）
+        let empty = self
+            .save_store
+            .lock()
+            .map(|s| s.entries.is_empty())
+            .unwrap_or(false);
+        if empty {
+            self.start_save_detect(ctx, true);
+        }
         ctx.request_repaint();
     }
 
@@ -89,6 +98,148 @@ impl App {
 
     // ============================================================ 弹窗动作
 
+    // ============================================================ 自动识别游戏存档
+
+    fn start_save_detect(&mut self, ctx: &Context, auto: bool) {
+        if self.save_detect_busy {
+            return;
+        }
+        self.save_detect_busy = true;
+        self.save_detect_auto = auto;
+        let tx = self.save_detect_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gt-save-detect".into())
+            .spawn(move || {
+                let out = crate::savedetect::scan_detected_saves();
+                let _ = tx.send(out);
+                repaint_ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.save_detect_busy = false;
+            self.save_detect_auto = false;
+            self.toast("无法启动存档识别", true);
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn poll_save_detect(&mut self, ctx: &Context) {
+        loop {
+            match self.save_detect_rx.try_recv() {
+                Ok(out) => {
+                    self.save_detect_busy = false;
+                    let auto = self.save_detect_auto;
+                    self.save_detect_auto = false;
+                    self.apply_detected_saves(out, auto);
+                    ctx.request_repaint();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn apply_detected_saves(&mut self, out: crate::savedetect::DetectOutcome, auto_silent: bool) {
+        if out.installed == 0 {
+            if !auto_silent {
+                self.toast("未发现已安装游戏", true);
+            }
+            return;
+        }
+        if out.detected.is_empty() {
+            if !auto_silent {
+                self.toast("未识别到可用存档目录", true);
+            }
+            return;
+        }
+        let mut added = 0usize;
+        let mut kept = 0usize;
+        let mut capped = false;
+        let store = self.save_store.clone();
+        let Ok(mut st) = store.lock() else {
+            self.toast("识别结果保存失败：存档数据忙", true);
+            return;
+        };
+        let mut changed = false;
+        for d in out.detected {
+            let name = sync::sanitize_save_name(&d.name);
+            let path = sync::normalize_win_path(&d.path);
+            if name.is_empty() || path.is_empty() || sync::validate_save_folder(&path).is_err() {
+                continue;
+            }
+            let key = norm_key(&name);
+            let same_path = st
+                .entries
+                .iter()
+                .position(|e| sync::normalize_win_path(&e.path).eq_ignore_ascii_case(&path));
+            if let Some(idx) = same_path {
+                if norm_key(&st.entries[idx].name) == key {
+                    let before = st.ignored.len();
+                    st.ignored.retain(|k| *k != key);
+                    if st.ignored.len() != before {
+                        changed = true;
+                    }
+                }
+                kept += 1;
+                continue;
+            }
+            if let Some(idx) = st.entries.iter().position(|e| norm_key(&e.name) == key) {
+                let old_exists = std::path::Path::new(&st.entries[idx].path).exists();
+                if st.entries[idx].auto && !old_exists {
+                    st.entries[idx].path = path;
+                    st.entries[idx].kind = SaveKind::Folder;
+                    st.entries[idx].auto = true;
+                    st.ignored.retain(|k| *k != key);
+                    changed = true;
+                    added += 1;
+                } else {
+                    // 用户已有同名条目（手动配置或旧路径仍有效）：保留原配置
+                    kept += 1;
+                }
+                continue;
+            }
+            if st.entries.len() >= 256 {
+                capped = true;
+                continue;
+            }
+            st.entries.push(SaveEntry {
+                name,
+                path,
+                kind: SaveKind::Folder,
+                auto: true,
+            });
+            st.ignored.retain(|k| *k != key);
+            changed = true;
+            added += 1;
+        }
+        if changed {
+            st.save();
+        }
+        drop(st);
+        if added > 0 {
+            if self.save_modal {
+                self.save_manage_scroll = 0.0;
+            }
+            if kept > 0 {
+                self.toast(
+                    format!("已识别 {} 项存档，新增 {} 项", added + kept, added),
+                    false,
+                );
+            } else {
+                self.toast(format!("已新增 {} 项存档", added), false);
+            }
+        } else if capped {
+            if !auto_silent {
+                self.toast("存档数量已达上限，无法继续添加", true);
+            }
+        } else if kept > 0 {
+            if !auto_silent {
+                self.toast(format!("识别到的 {} 项存档已在列表中", kept), false);
+            }
+        } else if !auto_silent {
+            self.toast("未识别到可用存档目录", true);
+        }
+    }
+
     pub(super) fn handle_save_edit_action(&mut self, id: u64, ctx: &Context) {
         match id {
             ids::SAVE_EDIT_PICK_FOLDER => {
@@ -109,6 +260,10 @@ impl App {
     pub(super) fn handle_save_manage_action(&mut self, id: u64, ctx: &Context) {
         if id == ids::SAVE_MANAGE_CLOSE {
             self.close_save_modal(ctx);
+            return;
+        }
+        if id == ids::SAVE_MANAGE_DETECT {
+            self.start_save_detect(ctx, false);
             return;
         }
         if id == ids::SAVE_MANAGE_ADD {
@@ -313,8 +468,9 @@ impl App {
             .unwrap_or_default();
         let remote_peer = self.selected_save_peer();
         let remote_unpaired = self.remote_unpaired_saves(&entries);
+        let detect_busy = self.save_detect_busy;
         let cw = (area.width() - 24.0).max(260.0);
-        let view_max_h = (area.height() - 24.0 - 110.0).max(120.0);
+        let view_max_h = (area.height() - 24.0 - 160.0).max(120.0);
         let local_block_h = if entries.is_empty() {
             46.0
         } else {
@@ -328,7 +484,7 @@ impl App {
         let raw_content_h = local_block_h + remote_block_h + 6.0;
         let list_view_h = raw_content_h.min(view_max_h).max(46.0);
         let content_h = raw_content_h.max(list_view_h);
-        let card_h = 46.0 + list_view_h + 10.0 + 42.0 + 10.0;
+        let card_h = 158.0 + list_view_h;
         let t = if animations_enabled() && self.modal_kind == 10 {
             ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
         } else {
@@ -341,7 +497,11 @@ impl App {
             area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
             egui::vec2(cw, card_h),
         );
-        let list_top = card.top() + 46.0;
+        let detect_rect = Rect::from_min_size(
+            Pos2::new(card.left() + 10.0, card.top() + 46.0),
+            egui::vec2(cw - 20.0, 42.0),
+        );
+        let list_top = card.top() + 96.0;
         let viewport = Rect::from_min_size(
             Pos2::new(card.left() + 10.0, list_top),
             egui::vec2(cw - 20.0, list_view_h),
@@ -386,6 +546,24 @@ impl App {
                     prop(10.5),
                     TEXT3,
                 );
+                let detect_label = if detect_busy {
+                    "正在识别已安装游戏…"
+                } else {
+                    "自动识别游戏存档"
+                };
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_MANAGE_DETECT,
+                    detect_rect,
+                    !detect_busy,
+                    BtnKind::Primary,
+                    Some("search"),
+                    detect_label,
+                ) {
+                    clicks.push(ids::SAVE_MANAGE_DETECT);
+                }
 
                 // 滚动列表（本机存档 + 对方未配对存档）
                 *scroll_off = (*scroll_off).clamp(0.0, (content_h - list_view_h).max(0.0));
@@ -567,7 +745,7 @@ impl App {
                 if button(ui, &p, nav, ids::SAVE_MANAGE_CLOSE, close_rect, true, BtnKind::Ghost, None, "关闭") {
                     clicks.push(ids::SAVE_MANAGE_CLOSE);
                 }
-                if button(ui, &p, nav, ids::SAVE_MANAGE_ADD, add_rect, true, BtnKind::Primary, Some("plus"), "添加存档") {
+                if button(ui, &p, nav, ids::SAVE_MANAGE_ADD, add_rect, true, BtnKind::Soft, Some("plus"), "添加存档") {
                     clicks.push(ids::SAVE_MANAGE_ADD);
                 }
             });

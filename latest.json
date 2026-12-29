@@ -1,9 +1,9 @@
 {
-  "version": "0.13.2",
+  "version": "0.14.0",
   "asset": "GameToolbox.exe",
-  "sha256": "5c9b63e5b536a14f2d8506fab945c00537c6f2dad66793d6cfaa7502320e8403",
-  "size": 4371968,
-  "tag": "v0.13.2",
-  "notes": "存档同步改为按文件夹同步：添加/编辑存档弹窗只保留「选择存档文件夹」按钮，路径必须为文件夹；自动匹配只接受文件夹条目，旧单文件条目载入时忽略；修复 v0.13.1 代码审查发现的发现服务并发阻塞、任务 busy 竞态及传输过程改动校验问题。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.13.2"
+  "sha256": "fbb038465f63f06b424bdda6dac46438c6c6d57b547f9c3db663f1689325d388",
+  "size": 5682688,
+  "tag": "v0.14.0",
+  "notes": "新增自动识别已安装游戏与存档位置：管理存档弹窗顶部「自动识别游戏存档」按钮（首次打开且列表为空自动识别一次），扫描 Steam/Epic/GOG/Xbox 游戏并按内置 Ludusavi Manifest 规则快照自动匹配、校验并添加存档文件夹；继续支持手动选择文件夹兜底。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.14.0"
 }
