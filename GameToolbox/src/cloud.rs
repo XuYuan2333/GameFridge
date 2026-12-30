@@ -31,7 +31,7 @@ const LOGIN_TIMEOUT_MS: u32 = 12_000;
 const TRANSFER_TIMEOUT_MS: u32 = 180_000;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CLOUD_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CLOUD_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CLOUD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const SNAPSHOT_KEEP: usize = 5;
 const PART_SIZE: usize = 20 * 1024 * 1024;
@@ -947,7 +947,7 @@ fn scan_local(entry: &SaveEntry) -> Result<LocalScan, String> {
     let mut latest: u64 = 0;
     for f in &entries {
         if f.size > MAX_CLOUD_FILE_BYTES {
-            return Err(format!("文件 {} 超过 128 MB，云同步不支持", f.rel));
+            return Err(format!("文件 {} 超过 512 MB，云同步不支持", f.rel));
         }
         total = total.saturating_add(f.size);
         if total > MAX_CLOUD_TOTAL_BYTES {

@@ -3288,3 +3288,99 @@ pub fn http_download_with_headers(
         }
     }
 }
+
+// ---------------- 可执行文件版本资源（识别被改名的游戏目录） ----------------
+#[link(name = "version")]
+extern "system" {
+    fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(
+        lptstr_filename: *const u16,
+        dw_handle: u32,
+        dw_len: u32,
+        lp_data: *mut c_void,
+    ) -> BOOL;
+    fn VerQueryValueW(
+        p_block: *const c_void,
+        lp_sub_block: *const u16,
+        lplp_buffer: *mut *mut c_void,
+        pu_len: *mut u32,
+    ) -> BOOL;
+}
+
+/// 读取 exe 的版本资源字符串（ProductName / FileDescription / OriginalFilename 等）。
+/// 仅读取 exe 自身的版本资源块，不加载或执行该程序。
+pub fn file_version_fields(path: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return out;
+    };
+    if !meta.is_file() || meta.len() < 1024 || meta.len() > 512 * 1024 * 1024 {
+        return out;
+    }
+    unsafe {
+        let wpath = wide(path);
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(wpath.as_ptr(), &mut handle);
+        if size == 0 || size > 8 * 1024 * 1024 {
+            return out;
+        }
+        let mut block = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wpath.as_ptr(), 0, size, block.as_mut_ptr() as *mut c_void) == 0 {
+            return out;
+        }
+        // 取翻译表里的语言 / 代码页
+        let mut lang = 0x0409u16;
+        let mut cp = 0x04b0u16;
+        let trans_sub = wide("\\VarFileInfo\\Translation");
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(
+            block.as_ptr() as *const c_void,
+            trans_sub.as_ptr(),
+            &mut ptr,
+            &mut len,
+        ) != 0
+            && !ptr.is_null()
+            && len >= 4
+        {
+            let words = std::slice::from_raw_parts(ptr as *const u16, 2);
+            if words[0] != 0 {
+                lang = words[0];
+                cp = words[1];
+            }
+        }
+        for key in [
+            "ProductName",
+            "FileDescription",
+            "OriginalFilename",
+            "InternalName",
+            "CompanyName",
+        ] {
+            let sub = wide(&format!("\\StringFileInfo\\{:04x}{:04x}\\{}", lang, cp, key));
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let mut l = 0u32;
+            if VerQueryValueW(
+                block.as_ptr() as *const c_void,
+                sub.as_ptr(),
+                &mut p,
+                &mut l,
+            ) == 0
+                || p.is_null()
+                || l == 0
+            {
+                continue;
+            }
+            let u16_len = (l as usize) * 2;
+            let raw = std::slice::from_raw_parts(p as *const u16, u16_len);
+            let text = from_wide(raw).trim().to_string();
+            if text.is_empty() || text.len() > 120 {
+                continue;
+            }
+            if text.chars().any(|c| c.is_control()) {
+                continue;
+            }
+            out.push((key.to_string(), text));
+        }
+    }
+    out
+}

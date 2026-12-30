@@ -387,6 +387,38 @@ pub fn validate_save_folder(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 只校验路径结构（不要求目录已存在）：用于 AI 推荐的存档位置。
+pub fn validate_save_folder_shape(path: &str) -> Result<String, String> {
+    let norm = normalize_win_path(path);
+    if norm.is_empty() {
+        return Err("请选择或输入本机存档文件夹".into());
+    }
+    if !is_drive_absolute(&norm) || norm[3..].split('\\').all(|s| s.is_empty()) {
+        return Err("不能选择磁盘根目录".into());
+    }
+    if is_known_root(&norm) {
+        return Err("不能选择系统文件夹".into());
+    }
+    if is_inside_toolbox_data(&norm) {
+        return Err("不能选择工具箱数据目录".into());
+    }
+    if !acceptable_path_structure(&norm) {
+        return Err("路径无效".into());
+    }
+    Ok(norm)
+}
+
+/// 保存游戏时使用：路径不存在则自动创建（AI 推荐的存档文件夹可能还没被游戏生成），最后按正常规则校验。
+pub fn ensure_save_folder(path: &str) -> Result<String, String> {
+    let norm = validate_save_folder_shape(path)?;
+    let p = Path::new(&norm);
+    if !p.exists() {
+        fs::create_dir_all(p).map_err(|e| format!("无法创建存档文件夹：{e}"))?;
+    }
+    validate_save_folder(&norm)?;
+    Ok(norm)
+}
+
 // ============================================================ 存档文件枚举与摘要 ============================================================
 
 #[derive(Clone)]

@@ -578,8 +578,16 @@ impl App {
                             if !r.game_name.trim().is_empty() {
                                 m.name = r.game_name.clone();
                             }
-                            m.path = r.path.clone();
-                            m.path_note = "已由 AI 自动配置存档文件夹".into();
+                            if !r.path.trim().is_empty() {
+                                m.path = r.path.clone();
+                                m.path_note = if r.path_exists {
+                                    "已由 AI 自动配置存档文件夹".into()
+                                } else {
+                                    "AI 推荐存档位置（保存时自动创建文件夹）".into()
+                                };
+                            } else if m.path.trim().is_empty() {
+                                m.path_note = "AI 未给出存档位置，请手动选择存档文件夹".into();
+                            }
                             m.error = None;
                             if !r.appid.trim().is_empty() {
                                 m.appid = Some(r.appid.clone());
@@ -599,9 +607,15 @@ impl App {
                             // 使用 AI 名称作为封面刮削的完成标记，避免 800ms 后重复刮削
                             m.auto_done_for = title_key(&m.name);
                             m.name_edit_at = None;
-                            let mut note = format!("AI 已识别「{}」并配置存档位置", m.name);
+                            let mut note = if r.path.trim().is_empty() {
+                                format!("AI 已识别「{}」并填好名称与封面；存档位置请手动选择", m.name)
+                            } else if r.path_exists {
+                                format!("AI 已识别「{}」并填好名称、封面与存档位置", m.name)
+                            } else {
+                                format!("AI 已识别「{}」并填好名称、封面与推荐存档位置", m.name)
+                            };
                             if !r.search_used {
-                                note.push_str("（未获取到网页结果）");
+                                note.push_str("（未获取到网页搜索）");
                             }
                             m.ai_note = note;
                             m.delete_armed = false;
@@ -1041,21 +1055,24 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let path = sync::normalize_win_path(&m.path);
-        if path.is_empty() {
+        if m.path.trim().is_empty() {
             if let Some(m) = self.save_game_modal.as_mut() {
                 m.error = Some("请选择或输入本机存档文件夹".into());
             }
             ctx.request_repaint();
             return;
         }
-        if let Err(e) = sync::validate_save_folder(&path) {
-            if let Some(m) = self.save_game_modal.as_mut() {
-                m.error = Some(e);
+        // AI 推荐的存档位置可能还没被游戏创建：保存时自动建文件夹（也兼容手动输入的新目录）
+        let path = match sync::ensure_save_folder(&m.path) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(m) = self.save_game_modal.as_mut() {
+                    m.error = Some(e);
+                }
+                ctx.request_repaint();
+                return;
             }
-            ctx.request_repaint();
-            return;
-        }
+        };
         let editing = m.editing.clone();
         let cover = m.cover.trim().to_string();
         let new_appid = sync::sanitize_appid(m.appid.as_deref().unwrap_or(""));
@@ -2429,7 +2446,7 @@ impl App {
                     };
                     text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, &ai_note, prop(10.0), col, inner_w);
                 } else if !path_note.is_empty() {
-                    let col = if path_note.starts_with("已由") || path_note.starts_with("已手动") || path_note.starts_with("已选择") {
+                    let col = if path_note.starts_with("已由") || path_note.starts_with("已手动") || path_note.starts_with("已选择") || path_note.starts_with("AI 推荐") {
                         GREEN
                     } else {
                         TEXT3

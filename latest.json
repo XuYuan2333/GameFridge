@@ -1,9 +1,9 @@
 {
-  "version": "0.20.3",
+  "version": "0.20.4",
   "asset": "GameToolbox.exe",
-  "sha256": "6b4673cf38224d24f2fe4f201a326845815231d694915955023acac13400bb27",
-  "size": 4601344,
-  "tag": "v0.20.3",
-  "notes": "修复推理模型「模型输出被截断」：测试连接只要接口返回合法响应即判成功；AI 识别并配置遇到截断自动把输出上限 4096→8192→16384 重试，并尝试关闭常见思考模式参数，思考过程中可解析的 JSON 也可作为兜底。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.3"
+  "sha256": "d1013682335205239fb2595e75d315bb86432dde26eb5b2ec632f2a4157a0ee4",
+  "size": 4643328,
+  "tag": "v0.20.4",
+  "notes": "修复「AI 识别并配置」只报错不填写：只要模型返回结果，就自动填好游戏名、AppID、封面与存档位置；本机尚无存档文件夹时填入推荐路径并在保存时自动创建。新增 exe 版本信息/嵌套 steam_appid/Steam 商店名识别，随机命名目录先识别游戏名再联网搜索，自动探测游戏目录内存档子目录；云存档单文件上限提升到 512 MB。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.4"
 }

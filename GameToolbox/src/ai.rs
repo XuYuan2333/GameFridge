@@ -419,6 +419,8 @@ pub struct FolderInfo {
     pub steam_title: String,
     pub summary: String,
     pub queries: Vec<String>,
+    /// 仅根据所选游戏目录内部结构识别出的存档文件夹（绝对路径，含文件的最深目录优先）
+    pub detected_saves: Vec<String>,
 }
 
 fn read_dir_sorted(dir: &Path, want_dir: Option<bool>) -> Vec<(String, bool)> {
@@ -594,6 +596,202 @@ fn collect_save_like(dir: &Path, depth: usize, rel: &str, out: &mut Vec<String>,
     }
 }
 
+fn looks_opaque_folder_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.chars().any(|c| !c.is_ascii()) || t.contains(' ') {
+        return false;
+    }
+    // 纯字母数字且带数字的短目录名（例如解压包的 HPKZ8 / a8f3k2），按它联网搜索只会搜到无关内容
+    t.len() <= 10
+        && t.chars().any(|c| c.is_ascii_digit())
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn generic_version_title(v: &str) -> bool {
+    let l = v.to_lowercase();
+    if v.trim().chars().count() < 2 || v.to_lowercase().ends_with(".exe") {
+        return true;
+    }
+    const BAD: [&str; 18] = [
+        "unity",
+        "unreal engine",
+        "electron",
+        "microsoft",
+        "windows",
+        "crash",
+        "reporter",
+        "helper",
+        "launcher",
+        "redistributable",
+        "directx",
+        "steam",
+        "easy anti-cheat",
+        "battleye",
+        "setup",
+        "installer",
+        "uninstall",
+        "game",
+    ];
+    BAD.iter().any(|b| l == *b || l.starts_with(&format!("{} ", b)) || l.starts_with(&format!("{}-", b)))
+}
+
+fn find_nested_steam_appid(root: &Path) -> Option<String> {
+    fn walk(dir: &Path, depth: usize, budget: &mut usize) -> Option<String> {
+        if depth == 0 || *budget == 0 {
+            return None;
+        }
+        for (name, is_dir) in read_dir_sorted(dir, None) {
+            if *budget == 0 {
+                break;
+            }
+            if is_dir && depth > 1 {
+                let l = name.to_lowercase();
+                if matches!(l.as_str(), "engine" | "content" | "paks" | "windows" | "system32" | ".git" | "node_modules") {
+                    continue;
+                }
+                *budget -= 1;
+                if let Some(found) = walk(&dir.join(&name), depth - 1, budget) {
+                    return Some(found);
+                }
+            } else if !is_dir && name.eq_ignore_ascii_case("steam_appid.txt") {
+                let p = dir.join(&name);
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.len() <= 64 * 1024 {
+                        if let Ok(t) = fs::read_to_string(&p) {
+                            let d: String = t.trim().chars().filter(|c| c.is_ascii_digit()).take(12).collect();
+                            let orig_len = t.trim().chars().filter(|c| c.is_ascii_digit()).count();
+                            if d.len() == orig_len && d.len() >= 3 && d.len() <= 10 {
+                                return Some(sync::sanitize_appid(&d));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    let mut budget = 240usize;
+    walk(root, 4, &mut budget)
+}
+
+fn collect_embedded_save_dirs(root: &Path) -> Vec<String> {
+    fn save_word(name: &str) -> bool {
+        let l = name.to_lowercase();
+        matches!(
+            l.as_str(),
+            "save" | "saves" | "savegame" | "savegames" | "savegame_data" | "savedata" | "save_data"
+                | "saved data" | "savefiles" | "save_files" | "save file" | "save files"
+        )
+    }
+    fn collect_leaves(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, usize, usize)>, budget: &mut usize) {
+        if *budget == 0 || out.len() >= 8 {
+            return;
+        }
+        *budget = budget.saturating_sub(1);
+        let entries = read_dir_sorted(dir, None);
+        let files = entries.iter().filter(|(_, is_dir)| !*is_dir).count();
+        if files > 0 {
+            out.push((dir.to_path_buf(), files, depth));
+        }
+        if depth >= 3 {
+            return;
+        }
+        for (name, is_dir) in entries {
+            if is_dir && !name.starts_with('.') && out.len() < 8 {
+                collect_leaves(&dir.join(&name), depth + 1, out, budget);
+            }
+        }
+    }
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut Vec<(PathBuf, usize, usize)>,
+    ) {
+        if depth == 0 || *budget == 0 {
+            return;
+        }
+        for (name, is_dir) in read_dir_sorted(dir, Some(true)) {
+            if *budget == 0 {
+                break;
+            }
+            let l = name.to_lowercase();
+            if matches!(
+                l.as_str(),
+                "engine" | "content" | "paks" | "binaries" | "cache" | "shader" | "shaders"
+                    | "node_modules" | ".git" | "system32" | "windows"
+            ) {
+                continue;
+            }
+            *budget -= 1;
+            let child = dir.join(&name);
+            if save_word(&name) {
+                collect_leaves(&child, 0, out, budget);
+            } else if depth > 1 {
+                walk(&child, depth - 1, budget, out);
+            }
+        }
+    }
+    let mut budget = 320usize;
+    let mut raw: Vec<(PathBuf, usize, usize)> = Vec::new();
+    walk(root, 5, &mut budget, &mut raw);
+    raw.sort_by(|a, b| a.2.cmp(&b.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+    let mut out: Vec<String> = Vec::new();
+    let mut chosen: Vec<PathBuf> = Vec::new();
+    for (p, _files, _depth) in raw {
+        let norm = sync::normalize_win_path(&p.to_string_lossy());
+        // 已选了父目录就不再选它的子目录（例如 SteamID 下的 1RealTime 备份目录）
+        if chosen.iter().any(|c| {
+            let cs = sync::normalize_win_path(&c.to_string_lossy()).to_lowercase();
+            let nl = norm.to_lowercase();
+            nl.starts_with(&format!("{}\\", cs))
+        }) {
+            continue;
+        }
+        if out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+            continue;
+        }
+        chosen.push(p);
+        out.push(norm);
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// 用 Steam AppID 查商店官方名称（网络失败时返回 None，不阻断识别）。
+fn steam_store_title(appid: &str) -> Option<String> {
+    if appid.is_empty() || !appid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let url = format!(
+        "https://store.steampowered.com/api/appdetails?appids={}&l=schinese",
+        appid
+    );
+    let headers = [("Accept", "application/json")];
+    let (status, bytes) = native::http_get_text_with_headers(&url, &headers, 512 * 1024, 6500).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let name = v
+        .get(appid)?
+        .get("data")?
+        .get("name")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if name.is_empty() || name.len() > 100 {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 /// 读取游戏安装文件夹的轻量摘要（只读文件名与清单，不读取个人文档内容）。
 pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
     let norm = sync::normalize_win_path(dir);
@@ -632,14 +830,16 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
             }
         }
     }
-    if title.is_empty() {
-        title = String::new();
+    if appid.is_empty() {
+        if let Some(found) = find_nested_steam_appid(p) {
+            appid = found;
+        }
     }
-    let derived_name = if !title.is_empty() {
-        title.clone()
-    } else {
-        clean_title_from_folder(&folder_name)
-    };
+    if title.is_empty() && !appid.is_empty() {
+        if let Some(store_title) = steam_store_title(&appid) {
+            title = store_title;
+        }
+    }
     let top_dirs: Vec<String> = read_dir_sorted(p, Some(true))
         .into_iter()
         .take(18)
@@ -656,6 +856,48 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
     let mut save_like = Vec::new();
     let mut sbudget = 60usize;
     collect_save_like(p, 3, "", &mut save_like, &mut sbudget);
+    // 读取 exe 的版本资源：很多掌机游戏 / 绿色版文件夹被改成了随机名（如 HPKZ8），
+    // 真正靠谱的游戏名在产品名 / 文件描述里。
+    let mut meta_title = String::new();
+    let mut meta_lines: Vec<String> = Vec::new();
+    for rel in exes.iter().take(6) {
+        let full = p.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        let fields = native::file_version_fields(&full.to_string_lossy());
+        if fields.is_empty() {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for (k, v) in &fields {
+            let label = match k.as_str() {
+                "ProductName" => "产品名",
+                "FileDescription" => "文件描述",
+                "OriginalFilename" => "原始文件名",
+                "InternalName" => "内部名",
+                "CompanyName" => "公司",
+                other => other,
+            };
+            parts.push(format!("{}: {}", label, v));
+        }
+        meta_lines.push(format!("{} — {}", rel, parts.join(" | ")));
+        if meta_title.is_empty() {
+            for want in ["ProductName", "FileDescription"] {
+                if let Some((_, v)) = fields.iter().find(|(k, _)| k == want) {
+                    if !generic_version_title(v) {
+                        meta_title = v.clone();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let detected_saves = collect_embedded_save_dirs(p);
+    let derived_name = if !title.is_empty() {
+        title.clone()
+    } else if !meta_title.is_empty() {
+        meta_title.clone()
+    } else {
+        clean_title_from_folder(&folder_name)
+    };
     let parent_name = p
         .parent()
         .and_then(|x| x.file_name())
@@ -682,8 +924,32 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
     if !exes.is_empty() {
         s.push_str(&format!("可执行文件: {}\n", exes.join(" | ")));
     }
+    if !meta_lines.is_empty() {
+        s.push_str(&format!("可执行文件版本信息: {}\n", meta_lines.join(" | ")));
+    }
     if !save_like.is_empty() {
         s.push_str(&format!("目录内疑似存档文件夹: {}\n", save_like.join(" | ")));
+    }
+    if !detected_saves.is_empty() {
+        let rels: Vec<String> = detected_saves
+            .iter()
+            .map(|abs| {
+                let n = sync::normalize_win_path(abs);
+                let base = sync::normalize_win_path(&norm);
+                let rel = n
+                    .strip_prefix(&base)
+                    .map(|x| x.trim_start_matches('\\').to_string())
+                    .unwrap_or_else(|| n.clone());
+                let count = fs::read_dir(abs)
+                    .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+                    .unwrap_or(0);
+                format!("{} ({} 个文件)", rel, count)
+            })
+            .collect();
+        s.push_str(&format!(
+            "目录内检测到的存档文件夹（本机真实存在，优先级最高）: {}\n",
+            rels.join(" | ")
+        ));
     }
 
     let mut queries = Vec::new();
@@ -692,7 +958,7 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
     } else {
         derived_name.clone()
     };
-    if !qtitle.trim().is_empty() {
+    if !qtitle.trim().is_empty() && !looks_opaque_folder_name(&qtitle) {
         queries.push(format!("\"{}\" save file location PC", qtitle));
         queries.push(format!("\"{}\" 存档位置", qtitle));
     }
@@ -704,6 +970,7 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
         steam_title: title,
         summary: s,
         queries,
+        detected_saves,
     })
 }
 
@@ -1047,9 +1314,13 @@ fn fetch_page_excerpt(url: &str) -> Option<String> {
 }
 
 fn build_search_context(info: &FolderInfo) -> (String, Vec<String>, bool) {
+    search_from_queries(&info.queries)
+}
+
+fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut hits: Vec<SearchHit> = Vec::new();
-    for q in info.queries.iter().take(2) {
+    for q in queries.iter().take(2) {
         for h in web_search(q) {
             if seen_urls.insert(h.url.to_lowercase()) {
                 hits.push(h);
@@ -1284,6 +1555,16 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
         ("<steamuserdata>", if steam_root.is_empty() { "<UNKNOWN_STEAM>".into() } else { format!("{}\\userdata\\*", steam_root) }),
         ("<username>", username.clone()),
         ("<user>", username.clone()),
+        ("<steamid64>", "*".into()),
+        ("<steamid_64>", "*".into()),
+        ("<steamid>", "*".into()),
+        ("<steam_id>", "*".into()),
+        ("<steamuser>", "*".into()),
+        ("<steam_user>", "*".into()),
+        ("<accountid>", "*".into()),
+        ("<account_id>", "*".into()),
+        ("<userid>", "*".into()),
+        ("<user_id>", "*".into()),
         ("<home>", user_profile.clone()),
         ("<winappdata>", known_root("APPDATA")),
         ("<winlocalappdata>", known_root("LOCALAPPDATA")),
@@ -1467,6 +1748,60 @@ fn pick_local_save_candidate(paths: &[String], game_dir: &str) -> Option<String>
     valid.into_iter().next().map(|(p, _)| p)
 }
 
+/// 把 AI 给出的候选模板变成“即使当前不存在也能填进 UI”的具体路径：
+/// - 无通配符：直接返回展开后的绝对路径（保存时再自动创建文件夹）
+/// - 带 `*` 通配符（如 SteamID64）：退回到通配符前的具体目录（如 ...\SaveGames\Steam），
+///   不至于把星号原样塞进输入框。
+fn predicted_save_candidate(raw: &str, game_dir: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let expanded = expand_placeholders(raw, game_dir);
+    let s = expanded.trim();
+    if s.is_empty() || s.contains('<') || s.contains('>') {
+        return None;
+    }
+    let norm = sync::normalize_win_path(s);
+    if norm.len() < 3 {
+        return None;
+    }
+    let segs: Vec<&str> = norm.split('\\').filter(|x| !x.is_empty()).collect();
+    if segs.len() < 2 || segs.iter().any(|x| *x == "..") {
+        return None;
+    }
+    let wild_pos = segs.iter().position(|x| x.contains('*'));
+    let mut concrete: String = match wild_pos {
+        Some(0) => return None,
+        Some(pos) => segs[..pos].join("\\"),
+        None => norm.clone(),
+    };
+    if concrete.len() < 3 || concrete.as_bytes().get(1) != Some(&b':') {
+        return None;
+    }
+    if concrete.as_bytes().get(2) != Some(&b'\\') {
+        // split 后盘符会变成 `E:game...`，补回反斜杠
+        concrete.insert(2, '\\');
+    }
+    if concrete.len() <= 3 {
+        return None;
+    }
+    let checked = sync::validate_save_folder_shape(&concrete).ok()?;
+    // 不把整个游戏安装目录当成存档目录（会把上百 GB 游戏文件纳入同步）
+    if checked.eq_ignore_ascii_case(&sync::normalize_win_path(game_dir)) {
+        return None;
+    }
+    Some(checked)
+}
+
+fn pick_predicted_save_candidate(paths: &[String], game_dir: &str) -> String {
+    for raw in paths {
+        if let Some(p) = predicted_save_candidate(raw, game_dir) {
+            return p;
+        }
+    }
+    String::new()
+}
+
 fn parse_ai_json(text: &str) -> Result<Value, String> {
     let t = text.trim();
     let t = t
@@ -1495,17 +1830,28 @@ fn parse_ai_json(text: &str) -> Result<Value, String> {
     Err("AI 返回内容不是有效 JSON".to_string())
 }
 
-fn build_prompt(info: &FolderInfo, search_ctx: &str) -> String {
+fn build_prompt(info: &FolderInfo, search_ctx: &str, known_name: &str) -> String {
+    let known_line = if known_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "已初步识别这个游戏是「{}」，请以此名称校准，不要改成别的游戏。\n",
+            known_name.trim()
+        )
+    };
     format!(
         "以下是一台 Windows 电脑上用户选中的游戏安装文件夹摘要：\n{}\n{}联网搜索结果：\n{}\n\
-请根据文件夹信息与搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
+{known_line}请根据文件夹信息与搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
 要求：\n\
 1. 只输出一个 JSON 对象，不要输出 Markdown、代码围栏或额外解释。\n\
 2. JSON 结构：{{\"game_name\":\"游戏官方名称\",\"appid\":\"Steam AppID 纯数字，没有就留空\",\"save_paths\":[{{\"path\":\"存档文件夹\",\"confidence\":0.9,\"note\":\"依据\"}}],\"notes\":\"简短中文说明\"}}。\n\
-3. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件，如果资料给的是文件请取所在文件夹）。\n\
-4. path 优先使用这些跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 可写 <steam>\\userdata\\*\\<appid>\\...；也可以写完整 Windows 路径。\n\
-5. 只有搜索结果/摘要能支持的路径才放前面；不确定时仍可给出常见候选并在 note 说明不确定。不要虚构游戏名。\n\
-6. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n",
+3. 游戏名优先采用可执行文件版本信息 / Steam 清单里的产品名（不要用被改过的安装文件夹名，例如 HPKZ8 这种随机目录名）。\n\
+4. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件，如果资料给的是文件请取所在文件夹）。\n\
+5. 如果摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接用 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
+6. path 优先使用这些跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 可写 <steam>\\userdata\\*\\<appid>\\...。\n\
+7. 动态账号目录（SteamID64、用户 ID 等）必须写成 `*` 通配符，例如 `<gamedir>\\PBZ\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*`；绝对不要写成 `<SteamID64>` 这种尖括号占位符，否则程序无法解析。\n\
+8. 只有搜索结果/摘要能支持的路径才放前面；不确定时仍要给出最可能的候选并在 note 说明不确定，不要留空 save_paths。不要虚构游戏名。\n\
+9. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n",
         info.summary,
         if search_ctx.is_empty() { "（未获取到搜索结果，请基于游戏名与安装文件常识判断）\n" } else { "" },
         search_ctx,
@@ -1516,7 +1862,10 @@ fn build_prompt(info: &FolderInfo, search_ctx: &str) -> String {
 pub struct AiSaveResult {
     pub game_name: String,
     pub appid: String,
+    /// 本机已存在的存档文件夹；若不存在则为 AI 推荐的待创建路径（可能为空）
     pub path: String,
+    /// true = path 是本机已存在的文件夹；false = 预测路径（保存时自动创建）
+    pub path_exists: bool,
     pub cover: String,
     /// 可发给局域网其他电脑的路径令牌（%APPDATA% / %DOCUMENTS% 等）
     pub tokens: Vec<String>,
@@ -1526,6 +1875,8 @@ pub struct AiSaveResult {
 }
 
 /// 完整 AI 流程（后台线程调用）：识别文件夹 → 联网搜索 → 调模型 → 展开并校验本机路径 → 下载封面。
+/// 只要模型返回了合法 JSON，就一定会把能拿到的游戏名 / AppID / 推荐存档路径 / 封面都返回，
+/// 不再因为“本机还没有生成存档文件夹”而整块丢弃识别结果。
 pub fn recognize_and_configure(
     cfg: &AiConfig,
     game_dir: &str,
@@ -1535,18 +1886,55 @@ pub fn recognize_and_configure(
         return Err(cfg.missing_hint());
     }
     let info = inspect_game_folder(game_dir)?;
-    let (search_ctx, sources, search_used) = build_search_context(&info);
-    let user_prompt = build_prompt(&info, &search_ctx);
+    let (search_ctx, mut sources, mut search_used) = build_search_context(&info);
+    let user_prompt = build_prompt(&info, &search_ctx, "");
     let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
     let reply = chat_completion_for_recognition(cfg, system, &user_prompt)?;
-    let v = parse_ai_json(&reply)?;
-
-    let mut name = v
+    let mut v = parse_ai_json(&reply)?;
+    let first_ai_name = v
         .get("game_name")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
+
+    // 文件夹被改名成随机目录（例如 HPKZ8）时第一次不会拿目录名去联网（只会搜到垃圾结果）。
+    // 模型先从 exe 版本信息 / 目录结构认出游戏名后，再用这个名字联网搜索并重新要一次存档路径。
+    if info.queries.is_empty() && !first_ai_name.is_empty() && !looks_opaque_folder_name(&first_ai_name) {
+        let queries = vec![
+            format!("\"{}\" save file location PC", first_ai_name),
+            format!("\"{}\" 存档位置", first_ai_name),
+        ];
+        let (ctx2, src2, used2) = search_from_queries(&queries);
+        if used2 {
+            let follow_prompt = build_prompt(&info, &ctx2, &first_ai_name);
+            if let Ok(reply2) = chat_completion_for_recognition(cfg, system, &follow_prompt) {
+                if let Ok(v2) = parse_ai_json(&reply2) {
+                    let has_paths = v2
+                        .get("save_paths")
+                        .and_then(|x| x.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if has_paths {
+                        v = v2;
+                        sources = src2;
+                        search_used = used2;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ai_name = v
+        .get("game_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ai_name.is_empty() {
+        ai_name = first_ai_name;
+    }
+    let mut name = ai_name.clone();
     if name.is_empty() {
         name = if !info.steam_title.is_empty() {
             info.steam_title.clone()
@@ -1558,7 +1946,6 @@ pub fn recognize_and_configure(
         // 用户手动填写的名称优先作为显示名（保留其习惯叫法），但封面搜索仍可使用 AI 识别名
         name = user_name.trim().to_string();
     }
-    let ai_name = v.get("game_name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let mut appid = sync::sanitize_appid(v.get("appid").and_then(|x| x.as_str()).unwrap_or(""));
     if appid.is_empty() {
         appid = info.steam_appid.clone();
@@ -1584,17 +1971,28 @@ pub fn recognize_and_configure(
             }
         }
     }
-    let local_path = pick_local_save_candidate(&templates, &info.dir).ok_or_else(|| {
-        let mut msg = String::from("AI 未找到本机已存在的存档文件夹");
-        if !name.is_empty() {
-            msg.push_str(&format!("（识别为「{}」）", name));
+    // 所选游戏目录内部直接检测到的存档目录作为本机优先候选（例如 UE 游戏的
+    // ProjectPBZ\Saved\SaveGames\Steam\<SteamID64>，AI 没给对路径也能兜底找到）
+    let base_norm = sync::normalize_win_path(&info.dir);
+    let base_lower = base_norm.to_lowercase();
+    for d in &info.detected_saves {
+        let dn = sync::normalize_win_path(d);
+        let dl = dn.to_lowercase();
+        if dl.starts_with(&format!("{}\\", base_lower)) {
+            let rel = &dn[base_lower.len() + 1..];
+            if !rel.is_empty() {
+                templates.push(format!("<gamedir>\\{}", rel));
+            }
+        } else {
+            templates.push(dn);
         }
-        msg.push_str("，请手动选择存档文件夹");
-        if !notes.is_empty() {
-            msg.push_str(&format!("。{}", notes));
-        }
-        msg
-    })?;
+    }
+
+    let existing = pick_local_save_candidate(&templates, &info.dir);
+    let (local_path, path_exists) = match existing {
+        Some(p) => (p, true),
+        None => (pick_predicted_save_candidate(&templates, &info.dir), false),
+    };
 
     let mut tokens: Vec<String> = Vec::new();
     for raw in &templates {
@@ -1609,7 +2007,7 @@ pub fn recognize_and_configure(
             break;
         }
     }
-    if tokens.is_empty() {
+    if tokens.is_empty() && !local_path.is_empty() && path_exists {
         if let Some(t) = sync::to_token_path(&local_path) {
             tokens.push(t);
         }
@@ -1622,6 +2020,7 @@ pub fn recognize_and_configure(
         game_name: name,
         appid,
         path: local_path,
+        path_exists,
         cover,
         tokens,
         notes,
