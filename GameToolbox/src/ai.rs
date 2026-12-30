@@ -95,47 +95,111 @@ fn parse_api_error(status: u32, body: &[u8]) -> String {
 }
 
 fn extract_content(v: &Value) -> Option<String> {
-    let msg = v.pointer("/choices/0/message")?;
-    let content = msg.get("content")?;
-    if let Some(s) = content.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(arr) = content.as_array() {
-        let mut out = String::new();
-        for it in arr {
-            if let Some(s) = it.get("text").and_then(|x| x.as_str()) {
-                out.push_str(s);
-            } else if let Some(s) = it.get("content").and_then(|x| x.as_str()) {
-                out.push_str(s);
+    let choice = v.pointer("/choices/0")?;
+    if let Some(msg) = choice.get("message") {
+        if let Some(content) = msg.get("content") {
+            if let Some(s) = content.as_str() {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(arr) = content.as_array() {
+                let mut out = String::new();
+                for it in arr {
+                    if let Some(s) = it.get("text").and_then(|x| x.as_str()) {
+                        out.push_str(s);
+                    } else if let Some(s) = it.get("content").and_then(|x| x.as_str()) {
+                        out.push_str(s);
+                    }
+                }
+                if !out.trim().is_empty() {
+                    return Some(out);
+                }
             }
         }
-        if !out.trim().is_empty() {
-            return Some(out);
+        if let Some(s) = msg.as_str() {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
         }
     }
-    if let Some(s) = msg.as_str() {
-        return Some(s.to_string());
+    if let Some(s) = choice.get("text").and_then(|x| x.as_str()) {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
     }
-    v.get("output_text").and_then(|x| x.as_str()).map(|s| s.to_string())
+    if let Some(s) = v.get("output_text").and_then(|x| x.as_str()) {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// 部分推理模型（deepseek-reasoner / qwen3 / 豆包思考模式等）在最终回答为空时只返回 reasoning_content。
+fn extract_reasoning(v: &Value) -> Option<String> {
+    let msg = v.pointer("/choices/0/message")?;
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(s) = msg.get(key).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn response_error_message(v: &Value) -> Option<String> {
+    let err = v.get("error")?;
+    if let Some(s) = err.as_str() {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(s) = err.get("message").and_then(|x| x.as_str()) {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn empty_reply_error(v: &Value) -> String {
+    let finish = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let has_reasoning = extract_reasoning(v).is_some();
+    if finish == "length" {
+        "AI 模型输出被截断（finish_reason=length），没有返回最终内容；请换用非推理模型或调大输出上限".into()
+    } else if has_reasoning {
+        "AI 模型只返回了思考过程，没有最终回答；请换用非推理模型或关闭思考模式".into()
+    } else if finish.is_empty() {
+        "AI 接口没有返回内容（响应缺少 choices/message）".into()
+    } else {
+        format!("AI 接口没有返回内容（finish_reason={}）", finish)
+    }
 }
 
 fn chat_completion_inner(
     cfg: &AiConfig,
     system: &str,
     user: &str,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
     token_field: &str,
     timeout_ms: u32,
 ) -> Result<(u32, Vec<u8>), String> {
-    let body = json!({
+    let mut body = json!({
         "model": cfg.model.trim(),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
         ],
-        "stream": false,
-        token_field: max_tokens
+        "stream": false
     });
+    if let Some(n) = max_tokens {
+        body[token_field] = json!(n);
+    }
     let bytes = serde_json::to_vec(&body).map_err(|e| format!("构造请求失败：{}", e))?;
     let key = cfg.api_key.trim();
     if key.contains(['\r', '\n']) {
@@ -156,6 +220,67 @@ fn chat_completion_inner(
     )
 }
 
+fn chat_completion_impl(
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: Option<u32>,
+    timeout_ms: u32,
+    allow_reasoning_fallback: bool,
+) -> Result<String, String> {
+    if !cfg.is_configured() {
+        return Err(cfg.missing_hint());
+    }
+    let mut res = chat_completion_inner(
+        cfg,
+        system,
+        user,
+        max_tokens,
+        "max_tokens",
+        timeout_ms,
+    )?;
+    // 新一代推理模型 / OpenAI 新模型不再接受 max_tokens，改用 max_completion_tokens 重试一次
+    if matches!(res.0, 400 | 422) && max_tokens.is_some() {
+        if let Ok(r2) = chat_completion_inner(
+            cfg,
+            system,
+            user,
+            max_tokens,
+            "max_completion_tokens",
+            timeout_ms,
+        ) {
+            res = r2;
+        }
+    }
+    let (status, bytes) = res;
+    if !(200..300).contains(&status) {
+        return Err(parse_api_error(status, &bytes));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "AI 接口返回的不是有效 JSON".to_string())?;
+    // 部分中转 / 网关在 HTTP 200 里返回 {"error": {...}}，直接展示真实原因
+    if let Some(err) = response_error_message(&v) {
+        return Err(format!("AI 接口返回错误：{}", err));
+    }
+    if let Some(s) = extract_content(&v) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+    if allow_reasoning_fallback {
+        if let Some(r) = extract_reasoning(&v) {
+            let r = r.trim().to_string();
+            if !r.is_empty() {
+                return Ok(r);
+            }
+        }
+    }
+    Err(empty_reply_error(&v))
+}
+
 /// 调用 OpenAI 兼容 Chat Completions 接口，返回助手文本。
 pub fn chat_completion(
     cfg: &AiConfig,
@@ -164,48 +289,27 @@ pub fn chat_completion(
     max_tokens: u32,
     timeout_ms: u32,
 ) -> Result<String, String> {
-    if !cfg.is_configured() {
-        return Err(cfg.missing_hint());
-    }
-    let mut res = chat_completion_inner(cfg, system, user, max_tokens, "max_tokens", timeout_ms)?;
-    if res.0 == 400 {
-        let body_text = String::from_utf8_lossy(&res.1).to_lowercase();
-        if body_text.contains("max_tokens") {
-            if let Ok(r2) = chat_completion_inner(
-                cfg,
-                system,
-                user,
-                max_tokens,
-                "max_completion_tokens",
-                timeout_ms,
-            ) {
-                res = r2;
-            }
-        }
-    }
-    let (status, bytes) = res;
-    if !(200..300).contains(&status) {
-        return Err(parse_api_error(status, &bytes));
-    }
-    let v: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "AI 接口返回的不是有效 JSON".to_string())?;
-    extract_content(&v)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "AI 接口没有返回内容".to_string())
+    chat_completion_impl(cfg, system, user, Some(max_tokens), timeout_ms, false)
 }
 
 /// 设置页「测试」按钮：发一条极短的请求验证地址 / 模型 / Key。
+/// 不设 max_tokens：推理模型（deepseek-reasoner / qwen3 / 豆包思考模式等）会先输出思考过程，
+/// 之前固定 16 token 时思考没结束就把额度耗尽，导致最终 content 为空而误报「没有返回内容」。
 pub fn test_connection(cfg: &AiConfig) -> Result<String, String> {
-    let reply = chat_completion(
+    let reply = chat_completion_impl(
         cfg,
         "You are a connectivity test. Reply with OK only.",
         "Reply OK",
-        16,
-        18_000,
+        None,
+        30_000,
+        true,
     )?;
     let t: String = reply.trim().chars().take(40).collect();
-    Ok(if t.is_empty() { "连接成功".into() } else { format!("连接成功：{}", t) })
+    Ok(if t.is_empty() {
+        "连接成功".into()
+    } else {
+        format!("连接成功：{}", t)
+    })
 }
 
 // ============================================================ 游戏文件夹检查 ============================================================
@@ -1338,7 +1442,7 @@ pub fn recognize_and_configure(
     let (search_ctx, sources, search_used) = build_search_context(&info);
     let user_prompt = build_prompt(&info, &search_ctx);
     let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
-    let reply = chat_completion(cfg, system, &user_prompt, 1000, 45_000)?;
+    let reply = chat_completion(cfg, system, &user_prompt, 4096, 45_000)?;
     let v = parse_ai_json(&reply)?;
 
     let mut name = v
@@ -1433,6 +1537,21 @@ pub fn recognize_and_configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_content_handles_message_and_reasoning_variants() {
+        let normal = json!({"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]});
+        assert_eq!(extract_content(&normal).as_deref(), Some("OK"));
+        let parts = json!({"choices":[{"message":{"content":[{"type":"text","text":"O"},{"type":"text","text":"K"}]}}]});
+        assert_eq!(extract_content(&parts).as_deref(), Some("OK"));
+        let legacy = json!({"choices":[{"text":"OK"}]});
+        assert_eq!(extract_content(&legacy).as_deref(), Some("OK"));
+        let reasoning_only = json!({"choices":[{"message":{"content":null,"reasoning_content":"thinking..."},"finish_reason":"length"}]});
+        assert!(extract_content(&reasoning_only).is_none());
+        assert_eq!(extract_reasoning(&reasoning_only).as_deref(), Some("thinking..."));
+        let err = empty_reply_error(&reasoning_only);
+        assert!(err.contains("输出被截断") || err.contains("思考过程"));
+    }
 
     #[test]
     fn chat_url_handles_base_and_full_endpoint() {

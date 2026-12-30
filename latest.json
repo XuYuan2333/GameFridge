@@ -1,9 +1,9 @@
 {
-  "version": "0.20.0",
+  "version": "0.20.1",
   "asset": "GameToolbox.exe",
-  "sha256": "6bdb43199017c644e1bffea47272368bad077e9e8b8627897c480057a217761f",
-  "size": 4584960,
-  "tag": "v0.20.0",
-  "notes": "云存档改为单个游戏手动同步：移除批量勾选与底部同步按钮，点按游戏卡片即同步；云端没有存档自动上传，已有存档且内容不同时弹出确认框显示本地 / 云端存档时间与来源设备，由用户选择拉取云端覆盖本机或上传本机覆盖云端；内容一致提示已是最新；未登录时点卡片扫码成功后自动继续同步该游戏。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.0"
+  "sha256": "f0c23ef991aa2c82f72d744901f1d25c14ae84af30ff7fc4ef87e77afcb72c8a",
+  "size": 4591104,
+  "tag": "v0.20.1",
+  "notes": "修复 AI 测试连接误报「AI 接口没有返回内容」：测试请求不再限制 16 token，推理模型思考过程不会再耗尽输出额度；超时放宽到 30 秒，兼容 max_completion_tokens、choices[0].text 与 HTTP 200 内嵌 error；若模型只输出思考过程或输出被截断会给出明确中文提示；AI 存档识别输出上限提高到 4096 token。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.1"
 }
