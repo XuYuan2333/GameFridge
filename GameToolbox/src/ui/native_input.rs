@@ -85,6 +85,12 @@ impl NativeInput {
         self.inner.active_id()
     }
 
+    /// 当前正在编辑的字段 ID 与原生 EDIT 里的最新文本（不结束编辑），
+    /// 用于面板失去焦点 / 收起前把最后一个字符也写回业务状态。
+    pub fn active_text(&self) -> Option<(u64, String)> {
+        self.inner.active_text()
+    }
+
     /// 每帧绘制完成后调用：跟随后台文字变化、处理点击外部失焦与窗口隐藏。
     pub fn end_frame(&mut self, ctx: &Context, panel_visible: bool, ppp: f32) {
         self.inner.end_frame(ctx, panel_visible, ppp);
@@ -606,6 +612,11 @@ mod imp {
             self.active.as_ref().map(|a| a.id)
         }
 
+        pub fn active_text(&self) -> Option<(u64, String)> {
+            let a = self.active.as_ref()?;
+            Some((a.id, unsafe { self.read_edit() }))
+        }
+
         pub fn blur(&mut self) {
             if self.active.is_some() {
                 unsafe {
@@ -713,6 +724,7 @@ mod imp {
         }
         pub fn is_active(&self) -> bool { false }
         pub fn active_id(&self) -> Option<u64> { None }
+        pub fn active_text(&self) -> Option<(u64, String)> { None }
         pub fn blur(&mut self) {}
         pub fn end_frame(&mut self, _ctx: &Context, _panel_visible: bool, _ppp: f32) {}
         pub fn take_keys(&mut self) -> Vec<EditKey> { Vec::new() }

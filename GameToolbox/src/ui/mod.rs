@@ -22,7 +22,7 @@ use egui::{
     Align2, Color32, Context, Event, Id, Key, Modifiers, Order, Pos2, Rect, Rounding, Sense,
     Stroke, Ui, ViewportCommand,
 };
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
@@ -924,8 +924,10 @@ impl App {
         self.closing = false;
         self.focus_seen = false;
         self.focus_guard_until = Instant::now() + Duration::from_millis(280);
+        // 重新呼出时保留上次的页面 / 弹窗 / 滚动位置 / 焦点；只有从未获得过焦点时才回到默认焦点
+        let cur = self.nav.current();
         self.nav.reset_base();
-        let f = self.default_focus(self.page);
+        let f = cur.unwrap_or_else(|| self.default_focus(self.page));
         self.nav.focus(f);
 
         unsafe {
@@ -956,45 +958,49 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 面板失焦收起前，把当前原生输入框里的最新文本写回设置 / 添加游戏弹窗。
+    fn commit_active_native_text(&mut self) {
+        let Some((id, text)) = self.native_input.active_text() else {
+            return;
+        };
+        match id {
+            132 => {
+                if self.settings.ai_base_url != text {
+                    self.settings.ai_base_url = text;
+                    self.settings_dirty = true;
+                }
+            }
+            133 => {
+                if self.settings.ai_model != text {
+                    self.settings.ai_model = text;
+                    self.settings_dirty = true;
+                }
+            }
+            134 => {
+                if self.settings.ai_api_key != text {
+                    self.settings.ai_api_key = text;
+                    self.settings_dirty = true;
+                }
+            }
+            _ => self.commit_save_native_field(id, &text),
+        }
+    }
+
     fn hide_panel(&mut self, ctx: &Context) {
         if !self.visible || self.closing {
             return;
         }
+        self.commit_active_native_text();
         self.native_input.blur();
         if self.settings_dirty {
             self.settings_dirty = false;
             self.settings.save();
         }
-        // 收起时清掉弹窗 / 编辑器临时状态，下次打开回到干净的当前页
-        self.macro_modal = None;
-        self.macro_delay_modal = None;
-        self.macro_fps_modal = None;
-        self.vk_modal = None;
-        self.vk_mods = 0;
-        self.name_modal = None;
-        self.name_buf.clear();
-        self.name_focus_pending = false;
-        self.args_modal = None;
-        self.args_buf.clear();
-        self.args_focus_pending = false;
+        // 收起时保留当前页面、弹窗、编辑内容、滚动位置与焦点：下次呼出直接回到之前的位置。
+        // 只停掉拖动惯性和瞬时动画，避免后台状态在隐藏期间继续搅动界面。
         self.list_scroll.cancel_all();
-        self.macro_editing = None;
-        self.macro_edit_mode = false;
-        self.last_macro_editing = false;
+        self.page_slide = None;
         self.macro_view_anim = None;
-        self.fridge_close_confirm = None;
-        self.process_detail = None;
-        self.process_search_modal = false;
-        self.process_search_buf.clear();
-        self.process_focus_pending = false;
-        self.save_game_modal = None;
-        self.save_sync_scroll = 0.0;
-        self.cloud_login_gen.fetch_add(1, Ordering::SeqCst);
-        self.cloud_login = None;
-        self.save_cloud_choice = None;
-        self.save_cloud_active = None;
-        self.cloud_pending_sync = None;
-        self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
             self.recording = None;

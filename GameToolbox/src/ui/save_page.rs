@@ -1965,6 +1965,53 @@ impl App {
         }
     }
 
+    /// 面板失焦收起前，把原生 EDIT 中尚未回写到界面缓存的最后文本同步进添加 / 编辑游戏弹窗。
+    pub(super) fn commit_save_native_field(&mut self, id: u64, text: &str) {
+        let Some(m) = self.save_game_modal.as_mut() else {
+            return;
+        };
+        match id {
+            FIELD_NAME if m.name != text => {
+                m.name = text.to_string();
+                m.name_edit_at = Some(Instant::now());
+                m.auto_done_for.clear();
+                m.appid = None;
+                m.error = None;
+                m.ai_note.clear();
+                m.delete_armed = false;
+                if m.cover_busy || m.search_busy || m.ai_busy || m.results_open {
+                    self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
+                    m.gen = self.save_bg_seq;
+                    m.cover_busy = false;
+                    m.search_busy = false;
+                    m.ai_busy = false;
+                    m.results_open = false;
+                    m.results.clear();
+                    m.path_note.clear();
+                    m.cover_note.clear();
+                }
+            }
+            FIELD_GAME_DIR if m.game_dir != text => {
+                m.game_dir = text.to_string();
+                m.error = None;
+                if m.ai_busy {
+                    self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
+                    m.gen = self.save_bg_seq;
+                    m.ai_busy = false;
+                }
+                if !m.ai_note.starts_with("AI 已识别") {
+                    m.ai_note.clear();
+                }
+            }
+            FIELD_PATH if m.path != text => {
+                m.path = text.to_string();
+                m.error = None;
+                m.path_note = "已手动修改存档文件夹".into();
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn handle_save_page_action(&mut self, id: u64, ctx: &Context) {
         match id {
             ids::SAVE_ADD => self.open_add_game_modal(ctx),
