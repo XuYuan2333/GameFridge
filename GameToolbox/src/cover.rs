@@ -230,24 +230,26 @@ fn write_raw_cache(out: &[u8]) -> Result<String, String> {
     let target = cover_file_for(&data);
     let dir = covers_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建封面目录失败：{e}"))?;
-    if !target.is_file() {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let tmp = dir.join(format!(
-            "tmpraw_{}_{}.bin",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::write(&tmp, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
-        let _ = fs::rename(&tmp, &target);
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp = dir.join(format!(
+        "tmpraw_{}_{}.bin",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
+    // Windows 下 rename 不能覆盖已存在文件：先删旧缓存再改名，顺带修复损坏的历史缓存。
+    if target.is_file() {
+        let _ = fs::remove_file(&target);
     }
+    let _ = fs::rename(&tmp, &target);
     Ok(target.to_string_lossy().into_owned())
 }
 
+/// 用 WIC 内存流按文件内容（不依赖扩展名）解码图片成 RGBA 像素。
+/// 注意：不能用 CreateDecoderFromFilename 解码 `.img` 临时文件——WIC 会按扩展名判断格式并失败，
+/// 所以封面和二维码统一走内存流解码。
 #[cfg(windows)]
-fn decode_and_cache(path: &Path) -> Result<String, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::GENERIC_READ;
+fn decode_stream_rgba(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapDitherTypeNone,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect, GUID_WICPixelFormat32bppRGBA,
@@ -256,23 +258,17 @@ fn decode_and_cache(path: &Path) -> Result<String, String> {
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_DISABLE_OLE1DDE,
         COINIT_MULTITHREADED,
     };
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let (w, h, mut buf) = unsafe {
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|_| "WIC 解码器不可用".to_string())?;
+        let stream = factory.CreateStream().map_err(|_| "WIC 流创建失败".to_string())?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|_| "图片数据无效".to_string())?;
         let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .map_err(|_| "不支持的图片格式".to_string())?;
         let frame = decoder
             .GetFrame(0)
@@ -294,7 +290,7 @@ fn decode_and_cache(path: &Path) -> Result<String, String> {
         converter
             .GetSize(&mut w, &mut h)
             .map_err(|_| "读取图片尺寸失败".to_string())?;
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
             return Err("图片尺寸无效".to_string());
         }
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -307,8 +303,14 @@ fn decode_and_cache(path: &Path) -> Result<String, String> {
         converter
             .CopyPixels(&rect, w * 4, &mut buf)
             .map_err(|_| "图片解码失败".to_string())?;
-        (w, h, buf)
-    };
+        Ok((w, h, buf))
+    }
+}
+
+#[cfg(windows)]
+fn decode_and_cache(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("读取临时图片失败：{e}"))?;
+    let (w, h, mut buf) = decode_stream_rgba(&bytes, 16384)?;
     let out = box_downscale(&buf, w, h);
     buf.clear();
     write_raw_cache(&out)
@@ -322,61 +324,8 @@ fn decode_and_cache(_path: &Path) -> Result<String, String> {
 /// 将内存中的图片字节（JPEG / PNG / BMP）解码成 RGBA 像素（用于阿里云盘登录二维码）。
 #[cfg(windows)]
 pub fn decode_image_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapDitherTypeNone,
-        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect, GUID_WICPixelFormat32bppRGBA,
-    };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_DISABLE_OLE1DDE,
-        COINIT_MULTITHREADED,
-    };
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| "WIC 解码器不可用".to_string())?;
-        let stream = factory.CreateStream().map_err(|_| "WIC 流创建失败".to_string())?;
-        stream
-            .InitializeFromMemory(bytes)
-            .map_err(|_| "二维码图片数据无效".to_string())?;
-        let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .map_err(|_| "二维码图片格式不支持".to_string())?;
-        let frame = decoder
-            .GetFrame(0)
-            .map_err(|_| "二维码图片帧读取失败".to_string())?;
-        let converter = factory
-            .CreateFormatConverter()
-            .map_err(|_| "WIC 格式转换不可用".to_string())?;
-        converter
-            .Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppRGBA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(|_| "二维码图片格式转换失败".to_string())?;
-        let (mut w, mut h) = (0u32, 0u32);
-        converter
-            .GetSize(&mut w, &mut h)
-            .map_err(|_| "读取二维码尺寸失败".to_string())?;
-        if w == 0 || h == 0 || w > 4096 || h > 4096 {
-            return Err("二维码图片尺寸无效".to_string());
-        }
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        let rect = WICRect {
-            X: 0,
-            Y: 0,
-            Width: w as i32,
-            Height: h as i32,
-        };
-        converter
-            .CopyPixels(&rect, w * 4, &mut buf)
-            .map_err(|_| "二维码图片解码失败".to_string())?;
-        Ok((w as usize, h as usize, buf))
-    }
+    let (w, h, buf) = decode_stream_rgba(bytes, 4096)?;
+    Ok((w as usize, h as usize, buf))
 }
 
 #[cfg(not(windows))]
@@ -607,7 +556,6 @@ fn looks_like_page_image_meta(attrs: &[(String, String)]) -> bool {
 /// 从网页 HTML 里提取封面图：OpenGraph / Twitter / image_src，失败再查 JSON-LD 的 image。
 fn extract_page_cover(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    let bytes = html.as_bytes();
     // 只扫前 160KB（头部 meta 一定在这里），避免大页面浪费时间
     let limit = html.len().min(160 * 1024);
     let mut i = 0usize;
@@ -955,7 +903,7 @@ pub fn web_cover_candidates(query: &str) -> Vec<CoverItem> {
         return Vec::new();
     }
     let (tx, rx) = mpsc::channel::<Vec<CoverItem>>();
-    let mut spawn = |f: fn(&str) -> Vec<CoverItem>, q: String| {
+    let spawn = |f: fn(&str) -> Vec<CoverItem>, q: String| {
         let tx = tx.clone();
         let _ = std::thread::Builder::new()
             .name("gt-cover-web".into())
@@ -1045,9 +993,10 @@ pub fn fetch_cover_by_url(url: &str) -> Result<String, String> {
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         return Err("封面地址无效".into());
     }
+    // 不声明支持 webp/avif：WIC 默认没有 WebP/AVIF 解码器，部分图床会按 Accept 返回 webp 导致解码失败
     let headers = [
         ("User-Agent", BROWSER_UA),
-        ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+        ("Accept", "image/jpeg,image/png,image/bmp,image/*;q=0.8,*/*;q=0.5"),
     ];
     let (status, bytes) = native::http_get_text_with_headers(
         u,

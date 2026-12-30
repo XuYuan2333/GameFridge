@@ -623,12 +623,26 @@ impl App {
                             // 使用 AI 名称作为封面刮削的完成标记，避免 800ms 后重复刮削
                             m.auto_done_for = title_key(&m.name);
                             m.name_edit_at = None;
-                            let mut note = if r.path.trim().is_empty() {
-                                format!("AI 已识别「{}」并填好名称与封面；存档位置请手动选择", m.name)
-                            } else if r.path_exists {
-                                format!("AI 已识别「{}」并填好名称、封面与存档位置", m.name)
-                            } else {
-                                format!("AI 已识别「{}」并填好名称、封面与推荐存档位置", m.name)
+                            let has_cover = !r.cover.trim().is_empty();
+                            let mut note = match (has_cover, r.path.trim().is_empty(), r.path_exists) {
+                                (true, true, _) => {
+                                    format!("AI 已识别「{}」并填好名称与封面；存档位置请手动选择", m.name)
+                                }
+                                (true, false, true) => {
+                                    format!("AI 已识别「{}」并填好名称、封面与存档位置", m.name)
+                                }
+                                (true, false, false) => {
+                                    format!("AI 已识别「{}」并填好名称、封面与推荐存档位置", m.name)
+                                }
+                                (false, true, _) => {
+                                    format!("AI 已识别「{}」并填好名称；封面未找到，存档位置请手动选择", m.name)
+                                }
+                                (false, false, true) => {
+                                    format!("AI 已识别「{}」并填好名称与存档位置；封面未找到，可点搜索封面或上传", m.name)
+                                }
+                                (false, false, false) => {
+                                    format!("AI 已识别「{}」并填好名称与推荐存档位置；封面未找到，可点搜索封面或上传", m.name)
+                                }
                             };
                             if !r.search_used {
                                 note.push_str("（未获取到网页搜索）");
