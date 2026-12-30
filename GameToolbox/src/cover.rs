@@ -3,11 +3,13 @@
 //! 界面只读很小尺寸的原始像素上传纹理，内存占用极低；网络与解码都在后台线程执行。
 use crate::native;
 use crate::store::data_dir;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub const COVER_W: u32 = 160;
 pub const COVER_H: u32 = 90;
@@ -15,9 +17,46 @@ const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CoverItem {
+    /// Steam AppID；网络来源的封面为空。
     pub appid: String,
     pub name: String,
+    /// 网络封面的图片直链；Steam 来源为空（按 AppID 下载）。
+    pub image_url: String,
+    /// 来源标签（Steam / 联网搜索 / Bangumi / 维基百科 / 必应图片）。
+    pub source: String,
 }
+
+impl CoverItem {
+    fn steam(appid: String, name: String) -> Self {
+        Self {
+            appid,
+            name,
+            image_url: String::new(),
+            source: "Steam".into(),
+        }
+    }
+
+    fn network(name: String, image_url: String, source: &str) -> Self {
+        Self {
+            appid: String::new(),
+            name,
+            image_url,
+            source: source.into(),
+        }
+    }
+
+    /// 搜索结果列表里展示的名称（带来源，方便区分 Steam 与联网结果）。
+    pub fn display_label(&self) -> String {
+        if self.source.trim().is_empty() || self.source == "Steam" {
+            self.name.clone()
+        } else {
+            format!("{}  ·  {}", self.name, self.source)
+        }
+    }
+}
+
+const API_UA: &str = "GameToolbox/0.20 (https://github.com/XuYuan2333/GameFridge)";
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 pub fn covers_dir() -> PathBuf {
     data_dir().join("covers")
@@ -382,7 +421,7 @@ fn parse_search_items(v: &Value) -> Vec<CoverItem> {
         if appid.is_empty() || name.is_empty() {
             continue;
         }
-        out.push(CoverItem { appid, name });
+        out.push(CoverItem::steam(appid, name));
         if out.len() >= 12 {
             break;
         }
@@ -397,42 +436,630 @@ fn title_key(s: &str) -> String {
         .collect()
 }
 
-fn rank_items(mut items: Vec<CoverItem>, query: &str) -> Vec<CoverItem> {
+fn html_decode(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn name_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            w.chars().count() >= 3
+                && !matches!(
+                    *w,
+                    "the" | "and" | "for" | "with" | "of" | "game" | "games" | "cover" | "art"
+                        | "box" | "edition" | "pc" | "steam"
+                )
+        })
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// 候选标题是否与查询名相关（用于过滤 Bing 图片等搜索里大量跑偏的结果）。
+fn relevant_name(candidate: &str, query: &str) -> bool {
     let qk = title_key(query);
-    if qk.is_empty() {
+    let ck = title_key(candidate);
+    if qk.is_empty() || ck.is_empty() {
+        return false;
+    }
+    if ck == qk || ck.contains(&qk) || qk.contains(&ck) {
+        return true;
+    }
+    let qt = name_tokens(query);
+    let ct = name_tokens(candidate);
+    if qt.is_empty() || ct.is_empty() {
+        // 中文等无空格语言：两字窗口有重叠即可
+        let qc: Vec<char> = qk.chars().collect();
+        let cc: Vec<char> = ck.chars().collect();
+        if qc.len() >= 2 && cc.len() >= 2 {
+            return qc.windows(2).any(|w| cc.windows(2).any(|x| x == w));
+        }
+        return false;
+    }
+    let need = if qt.len() >= 2 { 2 } else { 1 };
+    let hit = qt
+        .iter()
+        .filter(|t| ct.iter().any(|c| c == *t || c.contains(t.as_str()) || t.contains(c.as_str())))
+        .count();
+    hit >= need
+}
+
+fn match_score(name: &str, query: &str) -> u8 {
+    let qk = title_key(query);
+    let k = title_key(name);
+    if qk.is_empty() || k.is_empty() {
+        return 4;
+    }
+    if k == qk {
+        0
+    } else if k.starts_with(&qk) || qk.starts_with(&k) {
+        1
+    } else if k.contains(&qk) || qk.contains(&k) {
+        2
+    } else if relevant_name(name, query) {
+        3
+    } else {
+        4
+    }
+}
+
+fn rank_items(mut items: Vec<CoverItem>, query: &str) -> Vec<CoverItem> {
+    if title_key(query).is_empty() {
         return items;
     }
-    // 稳定排序：完全同名 > 前缀/包含 > 其它，避免搜「Hades」先命中「Hades II」的封面
-    let score = |name: &str| -> u8 {
-        let k = title_key(name);
-        if k == qk {
-            0
-        } else if k.starts_with(&qk) || qk.starts_with(&k) {
-            1
-        } else if k.contains(&qk) {
-            2
-        } else {
-            3
-        }
-    };
-    items.sort_by_key(|it| score(&it.name));
+    // 稳定排序：完全同名 > 前缀/包含 > 关键词重合 > 其它，Steam 结果在同分时靠前
+    items.sort_by_key(|it| match_score(&it.name, query));
     items
 }
 
-/// 用游戏名在 Steam 商店搜索候选游戏（用于自动刮削封面 / 手动搜索封面）。阻塞网络调用。
+fn usable_image_url(url: &str) -> bool {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return false;
+    }
+    let low = u.to_lowercase();
+    if low.contains("logo") || low.contains("favicon") || low.contains("sprite") || low.contains("avatar") {
+        return false;
+    }
+    let path = low.split(['?', '#']).next().unwrap_or(&low);
+    !(path.ends_with(".svg") || path.ends_with(".webp") || path.ends_with(".gif") || path.ends_with(".ico"))
+}
+
+fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'<' | b'/' | b'>')) {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let ns = i;
+        while i < n && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        let name = tag[ns..i].trim().to_ascii_lowercase();
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < n && bytes[i] == b'=' {
+            i += 1;
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < n && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = html_decode(&tag[vs..i]);
+                if i < n {
+                    i += 1;
+                }
+                if !name.is_empty() {
+                    out.push((name, val));
+                }
+            } else {
+                let vs = i;
+                while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if !name.is_empty() {
+                    out.push((name, html_decode(&tag[vs..i])));
+                }
+            }
+        } else if !name.is_empty() {
+            out.push((name, String::new()));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn looks_like_page_image_meta(attrs: &[(String, String)]) -> bool {
+    let key_match = |v: &str| {
+        let l = v.to_ascii_lowercase();
+        l == "og:image"
+            || l == "og:image:url"
+            || l == "og:image:secure_url"
+            || l == "twitter:image"
+            || l == "twitter:image:src"
+            || l == "image_src"
+    };
+    attrs.iter().any(|(k, v)| {
+        (k == "property" || k == "name" || k == "rel" || k == "itemprop") && key_match(v)
+    })
+}
+
+/// 从网页 HTML 里提取封面图：OpenGraph / Twitter / image_src，失败再查 JSON-LD 的 image。
+fn extract_page_cover(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    // 只扫前 160KB（头部 meta 一定在这里），避免大页面浪费时间
+    let limit = html.len().min(160 * 1024);
+    let mut i = 0usize;
+    while i < limit {
+        let next_tag = lower[i..limit].find('<').map(|p| i + p)?;
+        let end = lower[next_tag..limit].find('>').map(|p| next_tag + p)?;
+        let tag = &html[next_tag..=end];
+        let tl = tag.as_bytes();
+        let is_meta = tl.len() >= 5 && tag[..5.min(tag.len())].eq_ignore_ascii_case("<meta");
+        let is_link = tl.len() >= 5 && tag[..5.min(tag.len())].eq_ignore_ascii_case("<link");
+        if is_meta || is_link {
+            let attrs = parse_tag_attrs(tag);
+            if looks_like_page_image_meta(&attrs) {
+                let val = attrs
+                    .iter()
+                    .find(|(k, _)| k == "content" || k == "href")
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                if usable_image_url(&val) {
+                    return Some(val);
+                }
+            }
+        }
+        i = end + 1;
+    }
+    // JSON-LD 兜底："image":"https://..." 或 "image":{"url":"https://..."}
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..limit].find("\"image\"") {
+        let s = pos + rel + 7;
+        let e = (s + 500).min(limit);
+        let seg = &html[s..e];
+        if let Some(h) = seg.find("http") {
+            let rest = &seg[h..];
+            let end = rest
+                .find(|c: char| c == '"' || c == '\\' || c == '\'' || c == '<' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let u = html_decode(&rest[..end]);
+            if usable_image_url(&u) {
+                return Some(u);
+            }
+        }
+        pos = s;
+    }
+    None
+}
+
+fn extract_html_title(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(s) = lower.find("<title") else {
+        return String::new();
+    };
+    let Some(gt) = lower[s..].find('>') else {
+        return String::new();
+    };
+    let start = s + gt + 1;
+    let Some(end_rel) = lower[start..].find("</title>") else {
+        return String::new();
+    };
+    html_decode(html[start..start + end_rel].trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect()
+}
+
+fn search_steam_covers(query: &str) -> Result<Vec<CoverItem>, String> {
+    let url = format!(
+        "https://store.steampowered.com/api/storesearch/?term={}&l=schinese&cc=CN",
+        url_encode(query)
+    );
+    let bytes = native::http_get_bytes(&url, 1024 * 1024, 7000)
+        .map_err(|_| "无法连接 Steam 商店（请检查网络）".to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "商店返回数据无法解析".to_string())?;
+    Ok(rank_items(parse_search_items(&v), query))
+}
+
+fn bangumi_cover_items(query: &str) -> Vec<CoverItem> {
+    let body = json!({"keyword": query, "filter": {"type": [4]}}).to_string();
+    let headers = [
+        ("User-Agent", API_UA),
+        ("Accept", "application/json"),
+        ("Content-Type", "application/json"),
+    ];
+    let Ok((200, bytes)) = native::http_post_json(
+        "https://api.bgm.tv/v0/search/subjects?limit=5",
+        &headers,
+        body.as_bytes(),
+        512 * 1024,
+        6500,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Some(arr) = v.get("data").and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for it in arr.iter().take(5) {
+        let name_cn = it.get("name_cn").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let disp = if !name_cn.is_empty() { name_cn } else { name };
+        if disp.is_empty() {
+            continue;
+        }
+        let images = it.get("images");
+        let img = images
+            .and_then(|im| {
+                ["large", "common", "medium", "small"]
+                    .iter()
+                    .find_map(|k| im.get(*k).and_then(|x| x.as_str()))
+            })
+            .unwrap_or("")
+            .trim();
+        if !usable_image_url(img) {
+            continue;
+        }
+        out.push(CoverItem::network(
+            disp.chars().take(80).collect(),
+            img.to_string(),
+            "Bangumi",
+        ));
+    }
+    out
+}
+
+fn wikipedia_cover_items(lang: &str, query: &str) -> Vec<CoverItem> {
+    let url = format!(
+        "https://{}.wikipedia.org/w/api.php?action=query&generator=search&gsrnamespace=0&gsrsearch={}&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=800&format=json&redirects=1",
+        lang,
+        url_encode(query)
+    );
+    let headers = [("User-Agent", API_UA), ("Accept", "application/json")];
+    let Ok((200, bytes)) =
+        native::http_get_text_with_headers(&url, &headers, 512 * 1024, 6500)
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(pages) = v.get("query").and_then(|x| x.get("pages")).and_then(|x| x.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut list: Vec<(u64, String, String)> = Vec::new();
+    for p in pages.values() {
+        let idx = p.get("index").and_then(|x| x.as_u64()).unwrap_or(999);
+        let title = p.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let img = p
+            .get("thumbnail")
+            .and_then(|x| x.get("source"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() || !usable_image_url(&img) {
+            continue;
+        }
+        list.push((idx, title, img));
+    }
+    list.sort_by_key(|x| x.0);
+    list.into_iter()
+        .take(2)
+        .map(|(_, title, img)| CoverItem::network(title.chars().take(80).collect(), img, "维基百科"))
+        .collect()
+}
+
+fn bing_image_cover_items(query: &str) -> Vec<CoverItem> {
+    let q = format!("{} 游戏封面", query);
+    let url = format!(
+        "https://www.bing.com/images/search?q={}&form=HDRSC2&first=1",
+        url_encode(&q)
+    );
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+    ];
+    let Ok((200, bytes)) =
+        native::http_get_text_with_headers(&url, &headers, 900 * 1024, 6500)
+    else {
+        return Vec::new();
+    };
+    let text = html_decode(&String::from_utf8_lossy(&bytes));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut from = 0usize;
+    while out.len() < 4 {
+        let Some(rel) = text[from..].find("\"murl\":\"") else {
+            break;
+        };
+        let ms = from + rel + 8;
+        let Some(me_rel) = text[ms..].find('"') else {
+            break;
+        };
+        let img = text[ms..ms + me_rel].trim().to_string();
+        let after = ms + me_rel;
+        let mut title = String::new();
+        if let Some(trel) = text[after..(after + 900).min(text.len())].find("\"t\":\"") {
+            let ts = after + trel + 5;
+            if let Some(te) = text[ts..].find('"') {
+                title = html_decode(text[ts..ts + te].trim());
+            }
+        }
+        from = after + 1;
+        if !usable_image_url(&img) || title.is_empty() || !relevant_name(&title, query) {
+            continue;
+        }
+        if !seen.insert(img.to_lowercase()) {
+            continue;
+        }
+        out.push(CoverItem::network(
+            title.chars().take(80).collect(),
+            img,
+            "必应图片",
+        ));
+    }
+    out
+}
+
+fn fetch_page_cover(url: &str) -> Option<(String, String)> {
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+    ];
+    let (status, bytes) = native::http_get_text_with_headers(url, &headers, 500 * 1024, 5200).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    let img = extract_page_cover(&html)?;
+    let title = extract_html_title(&html);
+    Some((img, title))
+}
+
+fn page_hit_score(url: &str, title: &str) -> i32 {
+    let u = url.to_lowercase();
+    let _ = title;
+    if u.contains("youtube.com") || u.contains("youtu.be") || u.contains("bilibili.com/video") || u.contains("pinterest.") {
+        return -10;
+    }
+    let mut score = 0;
+    for (needle, add) in [
+        ("wikipedia.org", 4),
+        ("fandom.com", 4),
+        ("pcgamingwiki.com", 4),
+        ("steamgriddb.com", 4),
+        ("igdb.com", 3),
+        ("giantbomb.com", 3),
+        ("mobygames.com", 3),
+        ("vndb.org", 3),
+        ("bangumi.tv", 3),
+        ("bgm.tv", 3),
+        ("gamefaqs.gamespot.com", 3),
+        ("gamespot.com", 2),
+        ("ign.com", 2),
+        ("metacritic.com", 2),
+        ("store.steampowered.com", 3),
+        ("gog.com", 2),
+        ("baike.baidu.com", 2),
+        ("3dmgame.com", 2),
+        ("ali213.net", 2),
+        ("gamersky.com", 2),
+        ("steamcommunity.com", 2),
+        ("reddit.com", 1),
+    ] {
+        if u.contains(needle) {
+            score += add;
+        }
+    }
+    score
+}
+
+fn og_page_cover_items(query: &str) -> Vec<CoverItem> {
+    let q = format!("{} 游戏封面 cover", query);
+    let hits = crate::ai::web_search(&q);
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(i32, String, String)> = hits
+        .into_iter()
+        .map(|h| (page_hit_score(&h.url, &h.title), h.url, h.title))
+        .filter(|(s, u, _)| *s > -5 && u.starts_with("http"))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for (_, url, title) in ranked {
+        if targets.len() >= 4 {
+            break;
+        }
+        if seen.insert(url.to_lowercase()) {
+            targets.push((url, title));
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let (tx, rx) = mpsc::channel::<(Option<(String, String)>, String)>();
+    for (url, title) in targets {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("gt-cover-og".into())
+            .spawn(move || {
+                let _ = tx.send((fetch_page_cover(&url), title));
+            });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_millis(6000);
+    let mut out = Vec::new();
+    let mut got = 0usize;
+    while got < 4 {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let Ok((res, hit_title)) = rx.recv_timeout(remain) else {
+            break;
+        };
+        got += 1;
+        if let Some((img, page_title)) = res {
+            if usable_image_url(&img) {
+                let name = if !page_title.is_empty() { page_title } else { hit_title };
+                out.push(CoverItem::network(
+                    name.chars().take(80).collect(),
+                    img,
+                    "联网搜索",
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 联网搜索游戏封面（Bangumi / 维基百科 / 必应图片 / 网页 OpenGraph），不依赖 Steam。
+/// 多来源并发，最长等待约 7.5 秒；有关键词相关的封面结果会提前返回。
+pub fn web_cover_candidates(query: &str) -> Vec<CoverItem> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let (tx, rx) = mpsc::channel::<Vec<CoverItem>>();
+    let mut spawn = |f: fn(&str) -> Vec<CoverItem>, q: String| {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("gt-cover-web".into())
+            .spawn(move || {
+                let _ = tx.send(f(&q));
+            });
+    };
+    spawn(|x| bangumi_cover_items(x), q.to_string());
+    spawn(|x| wikipedia_cover_items("zh", x), q.to_string());
+    spawn(|x| wikipedia_cover_items("en", x), q.to_string());
+    spawn(|x| bing_image_cover_items(x), q.to_string());
+    spawn(|x| og_page_cover_items(x), q.to_string());
+    drop(tx);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(7500);
+    let mut done = 0usize;
+    let mut items: Vec<CoverItem> = Vec::new();
+    let mut seen_img = HashSet::new();
+    while done < 5 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if items.len() >= 3 && now.duration_since(start) >= Duration::from_millis(1000) {
+            break;
+        }
+        if !items.is_empty() && now.duration_since(start) >= Duration::from_millis(4000) {
+            break;
+        }
+        // 有结果时不必死等最慢的来源：1 秒后（凑够 3 条）/ 4 秒后（任意 1 条）提前返回
+        let check_at = if items.len() >= 3 {
+            start + Duration::from_millis(1000)
+        } else if !items.is_empty() {
+            start + Duration::from_millis(4000)
+        } else {
+            deadline
+        };
+        let wait = check_at.min(deadline).saturating_duration_since(now);
+        match rx.recv_timeout(wait.max(Duration::from_millis(10))) {
+            Ok(mut part) => {
+                done += 1;
+                for it in part.drain(..) {
+                    if it.image_url.is_empty() || !seen_img.insert(it.image_url.to_lowercase()) {
+                        continue;
+                    }
+                    items.push(it);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let mut ranked = rank_items(items, q);
+    ranked.truncate(8);
+    ranked
+}
+
+/// 用游戏名搜索封面：Steam 商店 + 通用联网来源（非 Steam / 主机游戏也能找到封面）。
+/// 阻塞网络调用，由后台线程调用。
 pub fn search_covers(query: &str) -> Result<Vec<CoverItem>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("请先输入游戏名称".into());
     }
-    let url = format!(
-        "https://store.steampowered.com/api/storesearch/?term={}&l=schinese&cc=CN",
-        url_encode(q)
-    );
-    let bytes = native::http_get_bytes(&url, 1024 * 1024, 7000)
-        .map_err(|_| "无法连接 Steam 商店（请检查网络）".to_string())?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "商店返回数据无法解析".to_string())?;
-    Ok(rank_items(parse_search_items(&v), q))
+    let steam = search_steam_covers(q);
+    let mut items = match &steam {
+        Ok(v) => v.clone(),
+        Err(_) => Vec::new(),
+    };
+    let web = web_cover_candidates(q);
+    let has_web = !web.is_empty();
+    items.extend(web);
+    let ranked = rank_items(items, q);
+    if ranked.is_empty() {
+        return Err(if steam.is_err() && !has_web {
+            "无法连接 Steam，联网搜索也未找到相关封面，请换关键词或上传封面".into()
+        } else {
+            "未找到相关游戏封面，请换关键词、上传封面或检查网络".into()
+        });
+    }
+    Ok(ranked)
+}
+
+/// 按图片直链下载网络封面（手动搜索结果选择 / 自动刮削兜底）。
+pub fn fetch_cover_by_url(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("封面地址无效".into());
+    }
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+    ];
+    let (status, bytes) = native::http_get_text_with_headers(
+        u,
+        &headers,
+        MAX_IMAGE_BYTES + 4096,
+        9000,
+    )
+    .map_err(|e| format!("封面下载失败：{e}"))?;
+    if status != 200 {
+        return Err(format!("封面下载失败（HTTP {}）", status));
+    }
+    save_cover_bytes(&bytes)
 }
 
 fn download_cover_for_appid(appid: &str) -> Result<String, String> {
@@ -503,6 +1130,7 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
 }
 
 /// 按游戏名（可带 Steam AppID 提示）自动刮削封面，返回本地缓存路径。
+/// 顺序：Steam AppID 提示 → Steam 商店搜索 → 通用联网封面（Bangumi / 维基百科 / 必应图片 / 网页 OG）。
 pub fn scrape_cover(name: &str, appid_hint: Option<&str>) -> Result<String, String> {
     let mut tried: HashSet<String> = HashSet::new();
     let mut last_err: Option<String> = None;
@@ -513,13 +1141,18 @@ pub fn scrape_cover(name: &str, appid_hint: Option<&str>) -> Result<String, Stri
             Err(e) => last_err = Some(e),
         }
     }
-    let items = search_covers(name)?;
-    if items.is_empty() {
-        return Err("未找到匹配的游戏封面".into());
-    }
+    let steam_items = match search_steam_covers(name.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            if last_err.is_none() {
+                last_err = Some(e);
+            }
+            Vec::new()
+        }
+    };
     let mut tried_dl = 0usize;
-    for it in &items {
-        if !tried.insert(it.appid.clone()) {
+    for it in &steam_items {
+        if it.appid.is_empty() || !tried.insert(it.appid.clone()) {
             continue;
         }
         tried_dl += 1;
@@ -531,7 +1164,22 @@ pub fn scrape_cover(name: &str, appid_hint: Option<&str>) -> Result<String, Stri
             break;
         }
     }
-    Err(last_err.unwrap_or_else(|| "封面下载失败，可手动上传".to_string()))
+    let web_items = rank_items(web_cover_candidates(name.trim()), name.trim());
+    let mut tried_url = 0usize;
+    for it in &web_items {
+        if it.image_url.is_empty() {
+            continue;
+        }
+        tried_url += 1;
+        match fetch_cover_by_url(&it.image_url) {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+        if tried_url >= 4 {
+            break;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "未找到匹配的游戏封面，可手动搜索或上传".to_string()))
 }
 
 /// 按指定 AppID 下载封面（搜索结果选择时使用）。
@@ -553,6 +1201,7 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].appid, "1145360");
         assert_eq!(items[0].name, "Hades");
+        assert_eq!(items[0].source, "Steam");
         assert_eq!(items[1].appid, "367520");
     }
 
@@ -572,11 +1221,44 @@ mod tests {
     #[test]
     fn ranking_prefers_exact_title_match() {
         let items = vec![
-            CoverItem { appid: "1".into(), name: "Hades II".into() },
-            CoverItem { appid: "2".into(), name: "Hades".into() },
+            CoverItem::steam("1".into(), "Hades II".into()),
+            CoverItem::steam("2".into(), "Hades".into()),
+            CoverItem::network(
+                "王权陨落".into(),
+                "https://example.com/a.jpg".into(),
+                "维基百科",
+            ),
         ];
         let ranked = rank_items(items, "hades");
         assert_eq!(ranked[0].appid, "2");
+    }
+
+    #[test]
+    fn page_cover_meta_extraction_handles_attr_orders() {
+        let html = r#"<html><head><meta content="https://img.example.com/cover.jpg" property="og:image"></head></html>"#;
+        assert_eq!(
+            extract_page_cover(html).as_deref(),
+            Some("https://img.example.com/cover.jpg")
+        );
+        let html2 = r#"<html><head><meta name="twitter:image" content="https://img.example.com/t.png?x=1&amp;y=2"></head></html>"#;
+        assert_eq!(
+            extract_page_cover(html2).as_deref(),
+            Some("https://img.example.com/t.png?x=1&y=2")
+        );
+        let html3 = r#"<html><head><link rel="image_src" href="https://img.example.com/i.jpg"></head></html>"#;
+        assert_eq!(
+            extract_page_cover(html3).as_deref(),
+            Some("https://img.example.com/i.jpg")
+        );
+        let logo_only = r#"<html><head><meta property="og:image" content="https://img.example.com/logo.png"></head></html>"#;
+        assert!(extract_page_cover(logo_only).is_none());
+    }
+
+    #[test]
+    fn bing_image_titles_are_filtered_by_game_name() {
+        assert!(relevant_name("Ace Combat Zero box art - IGN", "Ace Combat Zero"));
+        assert!(!relevant_name("关于腾讯 ACE 暴力扫盘的那些说法", "Ace Combat Zero"));
+        assert!(relevant_name("影之刃零 官方海报", "影之刃零"));
     }
 
     #[test]

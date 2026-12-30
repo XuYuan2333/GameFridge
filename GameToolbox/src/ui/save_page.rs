@@ -252,6 +252,7 @@ pub(crate) fn is_cloud_choice_item(id: u64) -> bool {
 enum CoverJobMode {
     Scrape,
     AppId(String),
+    Url(String),
     Local(String),
 }
 
@@ -462,8 +463,8 @@ impl App {
         m.cover_busy = true;
         m.error = None;
         m.cover_note = match &mode {
-            CoverJobMode::Scrape => "正在刮削封面…".into(),
-            CoverJobMode::AppId(_) => "正在下载封面…".into(),
+            CoverJobMode::Scrape => "正在刮削封面（Steam + 联网搜索）…".into(),
+            CoverJobMode::AppId(_) | CoverJobMode::Url(_) => "正在下载封面…".into(),
             CoverJobMode::Local(_) => "正在处理图片…".into(),
         };
         let gen = m.gen;
@@ -472,6 +473,7 @@ impl App {
             let result = match mode {
                 CoverJobMode::Scrape => cover::scrape_cover(&name, appid.as_deref()),
                 CoverJobMode::AppId(id) => cover::fetch_cover_by_appid(&id),
+                CoverJobMode::Url(url) => cover::fetch_cover_by_url(&url),
                 CoverJobMode::Local(path) => cover::save_cover_from_file(&path),
             };
             SaveBgMsg::Cover { gen, result }
@@ -495,7 +497,7 @@ impl App {
         }
         m.search_busy = true;
         m.error = None;
-        m.cover_note = "正在搜索封面…".into();
+        m.cover_note = "正在搜索封面（Steam + 联网搜索）…".into();
         m.results_open = false;
         m.results.clear();
         let gen = m.gen;
@@ -1358,13 +1360,24 @@ impl App {
                         .as_ref()
                         .and_then(|m| m.results.get(j).cloned());
                     if let Some(item) = chosen {
+                        let mode = if !item.appid.trim().is_empty() {
+                            if let Some(m) = self.save_game_modal.as_mut() {
+                                m.appid = Some(item.appid.clone());
+                            }
+                            Some(CoverJobMode::AppId(item.appid.clone()))
+                        } else if !item.image_url.trim().is_empty() {
+                            Some(CoverJobMode::Url(item.image_url.clone()))
+                        } else {
+                            None
+                        };
                         if let Some(m) = self.save_game_modal.as_mut() {
                             m.results_open = false;
                             m.results.clear();
-                            m.appid = Some(item.appid.clone());
                         }
                         self.nav.focus(ids::SAVE_EDIT_COVER_SEARCH);
-                        self.launch_cover_job(ctx, CoverJobMode::AppId(item.appid));
+                        if let Some(mode) = mode {
+                            self.launch_cover_job(ctx, mode);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -2830,7 +2843,7 @@ impl App {
                             &p,
                             Pos2::new(rr.left() + 10.0, rr.center().y),
                             Align2::LEFT_CENTER,
-                            &item.name,
+                            &item.display_label(),
                             prop(11.5),
                             TEXT,
                             rr.width() - 20.0,

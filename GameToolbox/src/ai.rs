@@ -1317,19 +1317,78 @@ fn build_search_context(info: &FolderInfo) -> (String, Vec<String>, bool) {
     search_from_queries(&info.queries)
 }
 
+fn save_guide_page_score(url: &str, snippet: &str) -> i32 {
+    let u = url.to_lowercase();
+    let s = snippet.to_lowercase();
+    let mut score = 0;
+    for needle in [
+        "pcgamingwiki.com",
+        "steamcommunity.com",
+        "gamepressure.com",
+        "gamesradar.com",
+        "gamefaqs.gamespot.com",
+        "thegamer.com",
+        "gameskinny.com",
+        "savegame.pro",
+        "powerpyx.com",
+        "segmentnext.com",
+        "gamerpillar.com",
+        "game8.co",
+        "gamewith.net",
+        "altarofgaming.com",
+        "wotpack.ru",
+        "pushsquare.com",
+        "trueachievements.com",
+        "gamespot.com",
+        "ign.com",
+        "pcgamer.com",
+        "3dmgame.com",
+        "ali213.net",
+        "gamersky.com",
+        "bilibili.com",
+        "zhihu.com",
+        "baike.baidu.com",
+        "reddit.com",
+        "nexusmods.com",
+    ] {
+        if u.contains(needle) {
+            score += 3;
+            break;
+        }
+    }
+    if s.contains("appdata")
+        || s.contains("%userprofile%")
+        || s.contains("saved games")
+        || s.contains("save location")
+        || s.contains("save file")
+        || s.contains("存档位置")
+        || s.contains("存档路径")
+        || s.contains(".sav")
+    {
+        score += 2;
+    }
+    if u.ends_with(".pdf") || u.contains("youtube.com") || u.contains("youtu.be") {
+        score -= 4;
+    }
+    score
+}
+
 fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut hits: Vec<SearchHit> = Vec::new();
+    // 每个关键词取前几条，中英文查询都用上（不再只依赖第一条查询）
     for q in queries.iter().take(2) {
+        let mut got = 0usize;
         for h in web_search(q) {
             if seen_urls.insert(h.url.to_lowercase()) {
                 hits.push(h);
+                got += 1;
             }
-            if hits.len() >= 7 {
+            if got >= 4 || hits.len() >= 8 {
                 break;
             }
         }
-        if hits.len() >= 7 {
+        if hits.len() >= 8 {
             break;
         }
     }
@@ -1345,19 +1404,20 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
             h.snippet
         ));
     }
+    // 按「存档攻略站 + 摘要里带存档路径线索」排序，抓取前 3 个页面的存档段落（不再只看固定 4 个站）
+    let mut order: Vec<(i32, usize)> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (save_guide_page_score(&h.url, &h.snippet), i))
+        .filter(|(sc, _)| *sc > 0)
+        .collect();
+    order.sort_by(|a, b| b.0.cmp(&a.0));
     let mut fetched = 0usize;
-    for h in &hits {
-        if fetched >= 2 {
+    for (_, i) in order {
+        if fetched >= 3 {
             break;
         }
-        let u = h.url.to_lowercase();
-        let good = u.contains("pcgamingwiki.com/wiki/")
-            || u.contains("steamcommunity.com/")
-            || u.contains("gamepressure.com/")
-            || u.contains("gamesradar.com/");
-        if !good {
-            continue;
-        }
+        let h = &hits[i];
         if let Some(ex) = fetch_page_excerpt(&h.url) {
             ctx.push_str(&format!("页面摘录（{}）：\n{}\n\n", h.url, ex));
             fetched += 1;
