@@ -161,6 +161,8 @@ pub mod ids {
     pub const SAVE_CLOUD_CANCEL: u64 = 151;
     pub const SAVE_CLOUD_PULL: u64 = 152;
     pub const SAVE_CLOUD_PUSH: u64 = 153;
+    pub const SAVE_ACTION_PUSH: u64 = 154;
+    pub const SAVE_ACTION_PULL: u64 = 155;
 
     pub fn save_toggle_id(idx: usize) -> u64 {
         SAVE_TOGGLE_BASE + idx as u64
@@ -511,6 +513,8 @@ pub struct App {
     pub save_store: Arc<Mutex<crate::sync::SaveStore>>,
     /// 「存档」页列表滚动偏移
     pub save_sync_scroll: f32,
+    /// 「存档」页当前选中的游戏卡片（点击卡片后显示底部「上传存档 / 拉取存档」操作栏）
+    pub save_selected: Option<usize>,
     /// 添加 / 编辑游戏弹窗
     pub save_game_modal: Option<save_page::SaveGameModal>,
     /// 封面纹理缓存（key = 本地 .rgba 缓存路径；None = 解码失败占位）
@@ -534,6 +538,8 @@ pub struct App {
     /// 登录会话代号：关闭 / 重新生成时递增，旧后台线程看到后自动退出
     pub cloud_login_gen: Arc<AtomicU64>,
     pub cloud_pending_sync: Option<usize>,
+    /// 未登录时点「上传存档 / 拉取存档」记住待执行动作，扫码登录成功后自动继续
+    pub cloud_pending_action: Option<save_page::SaveCloudAction>,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
@@ -708,6 +714,7 @@ impl App {
             updater: crate::updater::Updater::new(),
             save_store,
             save_sync_scroll: 0.0,
+            save_selected: None,
             save_game_modal: None,
             save_cover_tex: std::collections::HashMap::new(),
             save_bg_tx,
@@ -723,6 +730,7 @@ impl App {
             cloud_login_rx,
             cloud_login_gen: Arc::new(AtomicU64::new(0)),
             cloud_pending_sync: None,
+            cloud_pending_action: None,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
             native_input: native_input::NativeInput::new(hwnd),
@@ -2723,9 +2731,11 @@ impl App {
             ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SAVE => self.goto(Page::SaveSync),
-            ids::SAVE_ADD | ids::SAVE_CLOUD_ACCOUNT | ids::SAVE_REFRESH => {
-                self.handle_save_page_action(id, ctx)
-            }
+            ids::SAVE_ADD
+            | ids::SAVE_CLOUD_ACCOUNT
+            | ids::SAVE_REFRESH
+            | ids::SAVE_ACTION_PUSH
+            | ids::SAVE_ACTION_PULL => self.handle_save_page_action(id, ctx),
             _ if ids::save_toggle_idx(id).is_some()
                 || ids::save_row_edit_idx(id).is_some()
                 || ids::save_row_del_idx(id).is_some() =>
@@ -2904,7 +2914,7 @@ impl App {
             }
             ids::SET_CLOUD_LOGIN => {
                 self.native_input.blur();
-                self.open_cloud_login(ctx, None);
+                self.open_cloud_login(ctx, None, None);
             }
             ids::SET_CLOUD_LOGOUT => {
                 self.native_input.blur();

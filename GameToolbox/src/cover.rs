@@ -439,7 +439,35 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
     if appid.is_empty() || !appid.bytes().all(|b| b.is_ascii_digit()) {
         return Err("游戏 ID 无效".into());
     }
-    let urls = [
+    // Steam 新版游戏封面已经改成带哈希的 store_item_assets 路径，旧的固定 header.jpg 会 404：
+    // 先查 appdetails 拿官方 header_image（中文商店优先），再用旧静态地址兜底。
+    let mut urls: Vec<String> = Vec::new();
+    for lang in ["schinese", "english"] {
+        let api = format!(
+            "https://store.steampowered.com/api/appdetails?appids={}&l={}&cc=CN",
+            appid, lang
+        );
+        let Ok(bytes) = native::http_get_bytes(&api, 3 * 1024 * 1024, 8000) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(data) = v.get(appid).and_then(|x| x.get("data")) else {
+            continue;
+        };
+        for key in ["header_image", "capsule_image", "capsule_imagev5"] {
+            if let Some(u) = data.get(key).and_then(|x| x.as_str()).map(|x| x.trim()) {
+                if u.starts_with("http") && !urls.iter().any(|x| x == u) {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        if !urls.is_empty() {
+            break;
+        }
+    }
+    for url in [
         format!(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
             appid
@@ -452,7 +480,15 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
             "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
             appid
         ),
-    ];
+        format!(
+            "https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg",
+            appid
+        ),
+    ] {
+        if !urls.iter().any(|x| x == &url) {
+            urls.push(url);
+        }
+    }
     let mut last = "封面下载失败".to_string();
     for url in &urls {
         match native::http_get_bytes(url, 3 * 1024 * 1024, 8000) {

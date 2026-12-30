@@ -1,9 +1,9 @@
 {
-  "version": "0.20.4",
+  "version": "0.20.5",
   "asset": "GameToolbox.exe",
-  "sha256": "d1013682335205239fb2595e75d315bb86432dde26eb5b2ec632f2a4157a0ee4",
-  "size": 4643328,
-  "tag": "v0.20.4",
-  "notes": "修复「AI 识别并配置」只报错不填写：只要模型返回结果，就自动填好游戏名、AppID、封面与存档位置；本机尚无存档文件夹时填入推荐路径并在保存时自动创建。新增 exe 版本信息/嵌套 steam_appid/Steam 商店名识别，随机命名目录先识别游戏名再联网搜索，自动探测游戏目录内存档子目录；云存档单文件上限提升到 512 MB。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.4"
+  "sha256": "dc668a93bb31e6ee2fbe32cd5e7345e01555ef868edd9b0596387e8b7ec9632f",
+  "size": 4657152,
+  "tag": "v0.20.5",
+  "notes": "存档页改为主动操作：点击卡片仅选中，底部显示「上传存档 / 拉取存档」按钮；上传直接推送本机存档，拉取先检查云端（云端无存档提示先上传、本机为空直接拉取、两边都有对比本机/云端时间并确认覆盖）。修复新版 Steam 游戏封面 404 不显示：通过 appdetails 获取 header_image 并自动重下失效封面。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.5"
 }

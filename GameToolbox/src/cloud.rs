@@ -1309,6 +1309,30 @@ pub fn sync_single_entry(
     (res, client.auth.clone())
 }
 
+/// 拉取存档前的只读预览：只读取云端最新清单并与本机比较，不改动本机或云端。
+/// 返回 None 表示云端没有该游戏的存档。
+pub fn preview_cloud_entry(
+    entry: &SaveEntry,
+    auth: &CloudAuth,
+) -> (Result<Option<CloudCompare>, String>, CloudAuth) {
+    let mut client = CloudClient::new(auth.clone());
+    let res = (|| -> Result<Option<CloudCompare>, String> {
+        if !auth.is_logged_in() {
+            return Err("请先扫码登录阿里云盘".into());
+        }
+        let scan = scan_local(entry)?;
+        let remote = find_remote(&mut client, entry)?;
+        let Some((_, _, m)) = remote else {
+            return Ok(None);
+        };
+        if m.kind != entry.kind {
+            return Err("云端与本机存档类型不一致".into());
+        }
+        Ok(Some(compare_info(&scan, &m)))
+    })();
+    (res, client.auth.clone())
+}
+
 /// 用户在覆盖确认弹窗中选择方向后强制执行：Pull 拉取云端覆盖本机，Push 上传本机覆盖云端。
 pub fn sync_entry_direction(
     entry: &SaveEntry,
