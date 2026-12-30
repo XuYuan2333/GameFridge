@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.17.0";
+pub const APP_VERSION: &str = "0.18.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -140,6 +140,11 @@ pub struct Settings {
     pub ai_base_url: String,
     pub ai_model: String,
     pub ai_api_key: String,
+    /// 第三方云盘 WebDAV 云存档（设置 → 云存档，兼容 Alist / OpenList / CloudDrive2 / 坚果云）
+    pub cloud_webdav_url: String,
+    pub cloud_webdav_user: String,
+    pub cloud_webdav_pass: String,
+    pub cloud_webdav_dir: String,
 }
 
 impl Default for Settings {
@@ -166,6 +171,10 @@ impl Default for Settings {
             ai_base_url: "https://api.openai.com/v1".to_string(),
             ai_model: "gpt-4o-mini".to_string(),
             ai_api_key: String::new(),
+            cloud_webdav_url: String::new(),
+            cloud_webdav_user: String::new(),
+            cloud_webdav_pass: String::new(),
+            cloud_webdav_dir: "GameToolbox/Saves".to_string(),
         }
     }
 }

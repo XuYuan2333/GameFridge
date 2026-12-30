@@ -480,9 +480,9 @@ fn version_newer(new_v: &str, current_v: &str) -> bool {
     }
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     use std::io::Read;
-    let mut f = fs::File::open(path).map_err(|e| format!("无法读取更新文件：{}", e))?;
+    let mut f = fs::File::open(path).map_err(|e| format!("无法读取文件：{}", e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -492,18 +492,17 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finish();
-    let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Ok(out)
+    Ok(hasher.finish_hex())
+}
+
+pub(crate) fn sha256_bytes_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_hex()
 }
 
 /// 轻量流式 SHA-256（避免更新时整文件读入内存）。
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -511,7 +510,7 @@ struct Sha256 {
 }
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
@@ -592,7 +591,7 @@ impl Sha256 {
         state[7] = state[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.len = self.len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -615,6 +614,17 @@ impl Sha256 {
             self.buf[..data.len()].copy_from_slice(data);
             self.buf_len = data.len();
         }
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        let digest = self.finish();
+        let mut out = String::with_capacity(64);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for b in digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
     }
 
     fn finish(mut self) -> [u8; 32] {

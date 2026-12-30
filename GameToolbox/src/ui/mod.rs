@@ -155,6 +155,8 @@ pub mod ids {
     pub const SET_AI_TEST: u64 = 131;
     pub const SAVE_EDIT_AI: u64 = 135;
     pub const SAVE_EDIT_PICK_GAME_DIR: u64 = 136;
+    pub const SAVE_CLOUD_SYNC: u64 = 137;
+    pub const SET_CLOUD_TEST: u64 = 140;
     pub const SAVE_REMOTE_JOIN_BASE: u64 = 0x5E00_0000;
 
     pub fn save_remote_join_id(idx: usize) -> u64 {
@@ -533,6 +535,7 @@ pub struct App {
     pub save_remote_busy: bool,
     pub save_remote_err: String,
     pub save_remote_seq: u64,
+    pub save_cloud_busy: bool,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
@@ -542,6 +545,11 @@ pub struct App {
     pub ai_test_msg: Option<(String, bool)>,
     ai_test_tx: mpsc::Sender<Result<String, String>>,
     ai_test_rx: mpsc::Receiver<Result<String, String>>,
+    /// WebDAV 云存档测试连接后台状态
+    pub cloud_test_busy: bool,
+    pub cloud_test_msg: Option<(String, bool)>,
+    cloud_test_tx: mpsc::Sender<Result<String, String>>,
+    cloud_test_rx: mpsc::Receiver<Result<String, String>>,
     /// 延迟保存设置（AI 输入框打字时避免每次按键都写文件）
     pub settings_dirty: bool,
     last_settings_save: Instant,
@@ -625,6 +633,7 @@ impl App {
         let (save_bg_tx, save_bg_rx) = mpsc::channel::<save_page::SaveBgMsg>();
         let (save_auto_tx, save_auto_rx) = mpsc::channel::<save_page::SaveAutoMsg>();
         let (ai_test_tx, ai_test_rx) = mpsc::channel::<Result<String, String>>();
+        let (cloud_test_tx, cloud_test_rx) = mpsc::channel::<Result<String, String>>();
 
         Self {
             settings,
@@ -722,6 +731,7 @@ impl App {
             save_remote_busy: false,
             save_remote_err: String::new(),
             save_remote_seq: 0,
+            save_cloud_busy: false,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
             native_input: native_input::NativeInput::new(hwnd),
@@ -729,6 +739,10 @@ impl App {
             ai_test_msg: None,
             ai_test_tx,
             ai_test_rx,
+            cloud_test_busy: false,
+            cloud_test_msg: None,
+            cloud_test_tx,
+            cloud_test_rx,
             settings_dirty: false,
             last_settings_save: Instant::now(),
             freeze_rect: None,
@@ -1821,6 +1835,21 @@ impl App {
             }
             ctx.request_repaint();
         }
+        // ---- WebDAV 云存档测试连接结果 ----
+        while let Ok(res) = self.cloud_test_rx.try_recv() {
+            self.cloud_test_busy = false;
+            match res {
+                Ok(msg) => {
+                    self.cloud_test_msg = Some((msg.clone(), false));
+                    self.toast(format!("云存档：{}", msg), false);
+                }
+                Err(e) => {
+                    self.cloud_test_msg = Some((e.clone(), true));
+                    self.toast(format!("云存档连接失败：{}", e), true);
+                }
+            }
+            ctx.request_repaint();
+        }
         // ---- 存档弹窗后台任务：封面刮削 / 搜索 / AI 识别存档位置 ----
         self.poll_save_bg(ctx);
         // ---- 存档页后台任务：自动识别本机游戏 / 对端清单 / 封面队列 ----
@@ -2647,6 +2676,7 @@ impl App {
             ids::NAV_SAVE => self.goto(Page::SaveSync),
             ids::SAVE_ADD
             | ids::SAVE_SYNC_NOW
+            | ids::SAVE_CLOUD_SYNC
             | ids::SAVE_PEER_SELECT
             | ids::SAVE_REFRESH => self.handle_save_page_action(id, ctx),
             _ if ids::save_toggle_idx(id).is_some()
@@ -2823,6 +2853,39 @@ impl App {
                             ctx2.request_repaint();
                         });
                     self.toast("正在测试 AI 连接…", false);
+                }
+                ctx.request_repaint();
+            }
+            ids::SET_CLOUD_TEST => {
+                self.native_input.blur();
+                self.settings.cloud_webdav_url = self.settings.cloud_webdav_url.trim().to_string();
+                self.settings.cloud_webdav_user = self.settings.cloud_webdav_user.trim().to_string();
+                self.settings.cloud_webdav_dir = self.settings.cloud_webdav_dir.trim().to_string();
+                if self.settings.cloud_webdav_dir.is_empty() {
+                    self.settings.cloud_webdav_dir = "GameToolbox/Saves".to_string();
+                }
+                self.settings.save();
+                self.settings_dirty = false;
+                let cfg = crate::cloud::WebDavConfig::from_settings(&self.settings);
+                if let Err(e) = cfg.validate() {
+                    self.cloud_test_msg = Some((e.clone(), true));
+                    self.toast(e, true);
+                } else if !self.cloud_test_busy {
+                    self.cloud_test_busy = true;
+                    self.cloud_test_msg = None;
+                    let tx = self.cloud_test_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("gt-cloud-test".into())
+                        .spawn(move || {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::cloud::test_connection(&cfg)
+                            }))
+                            .unwrap_or_else(|_| Err("测试过程异常中断，请重试".to_string()));
+                            let _ = tx.send(res);
+                            ctx2.request_repaint();
+                        });
+                    self.toast("正在测试 WebDAV 连接…", false);
                 }
                 ctx.request_repaint();
             }

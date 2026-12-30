@@ -221,13 +221,13 @@ struct SaveMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct FileMeta {
+pub(crate) struct FileMeta {
     #[serde(default)]
-    rel: String,
+    pub(crate) rel: String,
     #[serde(default)]
-    size: u64,
+    pub(crate) size: u64,
     #[serde(default)]
-    mtime_ms: u64,
+    pub(crate) mtime_ms: u64,
 }
 
 /// 对局域网其它工具箱公开的单个存档摘要。
@@ -546,7 +546,7 @@ pub fn sanitize_save_name(s: &str) -> String {
         .collect()
 }
 
-fn norm_name(s: &str) -> String {
+pub(crate) fn norm_name(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
@@ -729,22 +729,22 @@ fn safe_auto_path(path: &Path) -> bool {
 // ============================================================ 存档文件枚举与摘要 ============================================================
 
 #[derive(Clone)]
-struct LocalFile {
-    rel: String,
-    abs: PathBuf,
-    size: u64,
-    mtime_ms: u64,
+pub(crate) struct LocalFile {
+    pub(crate) rel: String,
+    pub(crate) abs: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) mtime_ms: u64,
 }
 
 /// 传输前后比对文件快照（相对路径 / 大小 / 修改时间），防止游戏同时写存档导致半截文件被提交。
-fn files_match_snapshot(a: &[LocalFile], b: &[LocalFile]) -> bool {
+pub(crate) fn files_match_snapshot(a: &[LocalFile], b: &[LocalFile]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
             .all(|(x, y)| x.rel == y.rel && x.size == y.size && x.mtime_ms == y.mtime_ms)
 }
 
-fn collect_local_files(path: &str, kind: SaveKind) -> Result<Vec<LocalFile>, String> {
+pub(crate) fn collect_local_files(path: &str, kind: SaveKind) -> Result<Vec<LocalFile>, String> {
     let p = Path::new(path);
     if !p.exists() {
         return Ok(Vec::new());
@@ -878,7 +878,7 @@ fn valid_rel(rel: &str) -> bool {
     true
 }
 
-fn validate_incoming_files(files: &[FileMeta], kind: SaveKind) -> Result<u64, String> {
+pub(crate) fn validate_incoming_files(files: &[FileMeta], kind: SaveKind) -> Result<u64, String> {
     if files.is_empty() {
         return Err("存档为空".into());
     }
@@ -910,7 +910,7 @@ fn validate_incoming_files(files: &[FileMeta], kind: SaveKind) -> Result<u64, St
 
 // ============================================================ 文件读写 / 备份替换 ============================================================
 
-fn join_rel(root: &Path, rel: &str) -> PathBuf {
+pub(crate) fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     for seg in rel.split('/') {
         p.push(seg);
@@ -1002,7 +1002,7 @@ fn read_exact_to_file<R: Read>(
     Ok(())
 }
 
-fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
+pub(crate) fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("save");
     let stamp = SystemTime::now()
@@ -1012,7 +1012,7 @@ fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
     parent.join(format!(".{}.{}_{}_{}", name, tag, std::process::id(), stamp))
 }
 
-fn remove_path(p: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_path(p: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(p) {
         Ok(meta) => {
             if meta.is_dir() {
@@ -1064,7 +1064,7 @@ fn backup_dir_for(name: &str) -> PathBuf {
 }
 
 /// 覆盖前把本机旧存档复制一份到数据目录（每个存档最多保留最近 5 份）。
-fn backup_existing(name: &str, target: &Path, kind: SaveKind) -> Result<(), String> {
+pub(crate) fn backup_existing(name: &str, target: &Path, kind: SaveKind) -> Result<(), String> {
     if !target.exists() {
         return Ok(());
     }
@@ -1105,7 +1105,7 @@ fn backup_existing(name: &str, target: &Path, kind: SaveKind) -> Result<(), Stri
 }
 
 /// 用同盘临时目录 / 文件替换目标；先改名为旧备份临时名，失败时尽量回滚。
-fn replace_target(target: &Path, stage: &Path) -> Result<(), String> {
+pub(crate) fn replace_target(target: &Path, stage: &Path) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "无效的存档路径".to_string())?;

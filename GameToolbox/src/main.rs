@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod cloud;
 mod appicon;
 mod audio;
 mod cover;

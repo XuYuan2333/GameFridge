@@ -1089,7 +1089,9 @@ impl App {
         let update_top = pause_top + 96.0 + CARD_GAP;
         let ai_top = update_top + 96.0 + CARD_GAP;
         const AI_H: f32 = 248.0;
-        let total_h = ai_top + AI_H;
+        let cloud_top = ai_top + AI_H + CARD_GAP;
+        const CLOUD_H: f32 = 294.0;
+        let total_h = cloud_top + CLOUD_H;
         let track = Rect::from_min_max(
             Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
             Pos2::new(outer.right(), viewport.bottom() - 2.0),
@@ -1116,6 +1118,7 @@ impl App {
                     ids::SET_AUTO_UPDATE => Some((update_top + 4.0, 46.0)),
                     ids::SET_UPDATE_ACTION => Some((update_top + 49.0, 46.0)),
                     ids::SET_AI_TEST => Some((ai_top + 190.0, 48.0)),
+                    ids::SET_CLOUD_TEST => Some((cloud_top + 242.0, 48.0)),
                     _ => None,
                 };
                 if let Some((top, h)) = focus_target {
@@ -1639,6 +1642,157 @@ impl App {
             if self.ai_test_busy { "测试中" } else { "测试" },
         ) {
             self.pending_actions.push(ids::SET_AI_TEST);
+        }
+
+        // ---------- 云存档：第三方网盘 WebDAV（Alist / OpenList / CloudDrive2 / 坚果云） ----------
+        let cloud_card = Rect::from_min_size(
+            Pos2::new(body.left(), cloud_top),
+            egui::vec2(cw, CLOUD_H),
+        );
+        panel_card(&p, cloud_card, CARD2, BORDER);
+        let gcl = Rect::from_min_size(
+            Pos2::new(cloud_card.left() + 10.0, cloud_card.top() + 8.0),
+            egui::vec2(28.0, 28.0),
+        );
+        p.rect_filled(gcl, Rounding::same(8.0), BLUE_BG);
+        draw_icon(&p, "cloud", gcl.center(), 7.0, BLUE, 1.8);
+        p.text(
+            Pos2::new(cloud_card.left() + 46.0, cloud_card.top() + 16.0),
+            Align2::LEFT_CENTER,
+            "云存档（WebDAV）",
+            bold(12.5),
+            TEXT,
+        );
+        text_elided(
+            &p,
+            Pos2::new(cloud_card.left() + 46.0, cloud_card.top() + 30.0),
+            Align2::LEFT_CENTER,
+            "Alist / OpenList / CloudDrive2 / 坚果云 · 手动一键云同步",
+            prop(9.2),
+            TEXT3,
+            cw - 58.0,
+        );
+        let old_cl_url = self.settings.cloud_webdav_url.clone();
+        let old_cl_user = self.settings.cloud_webdav_user.clone();
+        let old_cl_pass = self.settings.cloud_webdav_pass.clone();
+        let old_cl_dir = self.settings.cloud_webdav_dir.clone();
+        // (原生输入框 id, 标签, 占位提示, 最大字符数, 是否密码框)
+        let cloud_fields: [(u64, &str, &str, usize, bool); 4] = [
+            (141, "地址", "http://192.168.1.10:5244/dav/网盘名", 260, false),
+            (142, "用户名", "Alist / WebDAV 账号", 120, false),
+            (143, "密码", "密码 / 应用密码", 200, true),
+            (144, "远端目录", "GameToolbox/Saves", 120, false),
+        ];
+        for (i, (fid, label, hint, max_chars, password)) in cloud_fields.iter().enumerate() {
+            let row_top = cloud_card.top() + 38.0 + i as f32 * 50.0;
+            let row = Rect::from_min_size(
+                Pos2::new(cloud_card.left() + 8.0, row_top),
+                egui::vec2(cw - 16.0, 46.0),
+            );
+            p.rect(row, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+            p.text(
+                Pos2::new(row.left() + 10.0, row.center().y),
+                Align2::LEFT_CENTER,
+                *label,
+                prop(10.6),
+                TEXT2,
+            );
+            let input_rect = Rect::from_min_size(
+                Pos2::new(row.left() + 86.0, row.top() + 4.0),
+                egui::vec2((row.width() - 94.0).max(80.0), 38.0),
+            );
+            let active_before = self.native_input.active_id() == Some(*fid);
+            p.rect(
+                input_rect,
+                Rounding::same(8.0),
+                mix(CARD3, BLUE_BG, if active_before { 0.30 } else { 0.0 }),
+                Stroke::new(1.0_f32, BORDER_LIGHT),
+            );
+            let value: &mut String = match *fid {
+                141 => &mut self.settings.cloud_webdav_url,
+                142 => &mut self.settings.cloud_webdav_user,
+                143 => &mut self.settings.cloud_webdav_pass,
+                _ => &mut self.settings.cloud_webdav_dir,
+            };
+            let opts = if *password {
+                crate::ui::native_input::FieldOpts::password(*max_chars, 11.0)
+            } else {
+                crate::ui::native_input::FieldOpts::normal(*max_chars, 11.0)
+            };
+            let inner = input_rect.shrink2(egui::vec2(10.0, 5.0));
+            let fully_visible = input_rect.top() >= viewport.top()
+                && input_rect.bottom() <= viewport.bottom();
+            let editing = fully_visible
+                && self
+                    .native_input
+                    .field(ui, *fid, input_rect, value, hint, opts);
+            if editing {
+                p.rect(
+                    input_rect,
+                    Rounding::same(8.0),
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.4_f32, BLUE),
+                );
+            } else {
+                crate::ui::native_input::paint_field_text(
+                    &p,
+                    inner,
+                    value,
+                    hint,
+                    *password,
+                    prop(11.0),
+                    if *password && !value.is_empty() { TEXT2 } else { TEXT },
+                    TEXT3,
+                );
+            }
+        }
+        if self.settings.cloud_webdav_url != old_cl_url
+            || self.settings.cloud_webdav_user != old_cl_user
+            || self.settings.cloud_webdav_pass != old_cl_pass
+            || self.settings.cloud_webdav_dir != old_cl_dir
+        {
+            self.settings_dirty = true;
+        }
+        let cl_srow = Rect::from_min_size(
+            Pos2::new(cloud_card.left() + 8.0, cloud_card.top() + 38.0 + 200.0 + 4.0),
+            egui::vec2(cw - 16.0, 44.0),
+        );
+        p.rect(cl_srow, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let cl_ready = !self.settings.cloud_webdav_url.trim().is_empty();
+        let (cl_status, cl_col) = if self.cloud_test_busy {
+            ("正在测试 WebDAV 连接…".to_string(), TEXT2)
+        } else if let Some((msg, err)) = &self.cloud_test_msg {
+            (msg.clone(), if *err { RED } else { GREEN })
+        } else if cl_ready {
+            ("已配置，可点击右侧测试连接".to_string(), GREEN)
+        } else {
+            ("填地址后可在存档页点击「云同步」".to_string(), TEXT3)
+        };
+        let cl_btn = Rect::from_min_size(
+            Pos2::new(cl_srow.right() - 8.0 - 78.0, cl_srow.top() + 5.0),
+            egui::vec2(78.0, 34.0),
+        );
+        text_elided(
+            &p,
+            Pos2::new(cl_srow.left() + 10.0, cl_srow.center().y),
+            Align2::LEFT_CENTER,
+            &cl_status,
+            prop(9.8),
+            cl_col,
+            (cl_btn.left() - 10.0 - (cl_srow.left() + 10.0)).max(30.0),
+        );
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::SET_CLOUD_TEST,
+            cl_btn,
+            !self.cloud_test_busy,
+            BtnKind::Soft,
+            Some("refresh"),
+            if self.cloud_test_busy { "测试中" } else { "测试" },
+        ) {
+            self.pending_actions.push(ids::SET_CLOUD_TEST);
         }
 
         // ---------- 恢复裁切，绘制滚动条与固定底部按钮 ----------

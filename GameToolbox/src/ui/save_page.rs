@@ -48,6 +48,9 @@ pub(crate) enum SaveAutoMsg {
         remote: sync::RemoteSaveInfo,
         result: Option<String>,
     },
+    Cloud {
+        result: Result<crate::cloud::CloudSyncSummary, String>,
+    },
 }
 
 /// 后台任务（封面 / 搜索 / 自动识别存档位置）回传消息。
@@ -785,6 +788,12 @@ impl App {
                         }
                     }
                 }
+                SaveAutoMsg::Cloud { result } => {
+                    self.save_cloud_busy = false;
+                    let (msg, err) = crate::cloud::format_summary(result);
+                    self.toast(msg, err);
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -1103,7 +1112,7 @@ impl App {
     }
 
     pub(super) fn start_save_sync(&mut self, ctx: &Context) {
-        if self.sync.is_busy() {
+        if self.sync.is_busy() || self.save_cloud_busy {
             self.toast("正在同步中", false);
             return;
         }
@@ -1495,12 +1504,21 @@ impl App {
             );
         }
 
-        // ---------- 底部：大号一键同步按钮 ----------
+        // ---------- 底部：局域网一键同步 + WebDAV 云同步 ----------
+        let cloud_gap = 8.0f32;
+        let cloud_w = (cw * 0.34).clamp(104.0, 136.0);
+        let lan_w = (cw - cloud_w - cloud_gap).max(120.0);
         let sync_btn = Rect::from_min_size(
             Pos2::new(body.left(), body.bottom() - SYNC_BTN_H),
-            egui::vec2(cw, SYNC_BTN_H),
+            egui::vec2(lan_w, SYNC_BTN_H),
         );
-        let can_sync = selected_count > 0 && !peers.is_empty() && !entries.is_empty();
+        let cloud_btn = Rect::from_min_size(
+            Pos2::new(sync_btn.right() + cloud_gap, body.bottom() - SYNC_BTN_H),
+            egui::vec2(cloud_w, SYNC_BTN_H),
+        );
+        let cloud_busy = self.save_cloud_busy;
+        let cloud_ready = !self.settings.cloud_webdav_url.trim().is_empty();
+        let can_sync = selected_count > 0 && !peers.is_empty() && !entries.is_empty() && !cloud_busy;
         let sync_label = if busy {
             "同步中…".to_string()
         } else if entries.is_empty() {
@@ -1524,12 +1542,37 @@ impl App {
             &mut self.nav,
             ids::SAVE_SYNC_NOW,
             sync_btn,
-            !busy && !modal_open,
+            !busy && !cloud_busy && !modal_open,
             sync_kind,
             Some(sync_icon),
             &sync_label,
         ) {
             self.pending_actions.push(ids::SAVE_SYNC_NOW);
+        }
+        let cloud_label = if cloud_busy {
+            "同步中…".to_string()
+        } else {
+            "云同步".to_string()
+        };
+        let can_cloud = selected_count > 0 && cloud_ready && !cloud_busy;
+        let cloud_kind = if can_cloud && !can_sync {
+            BtnKind::Primary
+        } else {
+            BtnKind::Soft
+        };
+        let cloud_icon = if cloud_busy { "clock" } else { "cloud" };
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::SAVE_CLOUD_SYNC,
+            cloud_btn,
+            !busy && !cloud_busy && !modal_open,
+            cloud_kind,
+            Some(cloud_icon),
+            &cloud_label,
+        ) {
+            self.pending_actions.push(ids::SAVE_CLOUD_SYNC);
         }
 
         // ---------- 2 列游戏卡片网格 ----------
@@ -1806,10 +1849,45 @@ impl App {
         }
     }
 
+    pub(super) fn start_cloud_sync(&mut self, ctx: &Context) {
+        if self.save_cloud_busy || self.sync.is_busy() {
+            self.toast("正在同步中", false);
+            return;
+        }
+        let cfg = crate::cloud::WebDavConfig::from_settings(&self.settings);
+        if let Err(e) = cfg.validate() {
+            self.toast(format!("请先在 设置 → 云存档 配置 WebDAV：{}", e), true);
+            ctx.request_repaint();
+            return;
+        }
+        let selected = self
+            .save_store
+            .lock()
+            .map(|s| s.entries.iter().filter(|e| e.sync).count())
+            .unwrap_or(0);
+        if selected == 0 {
+            self.toast("请先勾选要同步的游戏", true);
+            ctx.request_repaint();
+            return;
+        }
+        self.save_cloud_busy = true;
+        self.toast(format!("开始云同步（{} 个游戏）…", selected), false);
+        let store = self.save_store.clone();
+        self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::cloud::run_cloud_sync(&store, &cfg)
+            }))
+            .unwrap_or_else(|_| Err("云同步过程异常中断".to_string()));
+            SaveAutoMsg::Cloud { result }
+        });
+        ctx.request_repaint();
+    }
+
     pub(super) fn handle_save_page_action(&mut self, id: u64, ctx: &Context) {
         match id {
             ids::SAVE_ADD => self.open_add_game_modal(ctx),
             ids::SAVE_SYNC_NOW => self.start_save_sync(ctx),
+            ids::SAVE_CLOUD_SYNC => self.start_cloud_sync(ctx),
             ids::SAVE_PEER_SELECT => self.select_next_save_peer(ctx),
             ids::SAVE_REFRESH => self.refresh_save_page(ctx),
             _ => {

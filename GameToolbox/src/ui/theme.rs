@@ -442,6 +442,16 @@ pub fn draw_icon(p: &Painter, name: &str, c: Pos2, s: f32, color: Color32, w: f3
         p.add(Shape::line(pts, st));
     };
     match name {
+        "cloud" => {
+            p.circle_filled(pt(-0.36, 0.10), 0.30 * u, color);
+            p.circle_filled(pt(0.02, -0.14), 0.42 * u, color);
+            p.circle_filled(pt(0.40, 0.12), 0.28 * u, color);
+            p.rect_filled(
+                Rect::from_min_max(pt(-0.42, 0.16), pt(0.50, 0.42)),
+                Rounding::same(0.10 * u),
+                color,
+            );
+        }
         "home" => {
             line(vec![pt(-0.88, -0.05), pt(0.0, -0.88), pt(0.88, -0.05)]);
             line(vec![

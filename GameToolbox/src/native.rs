@@ -3063,3 +3063,199 @@ pub fn http_get_text_with_headers(
     }
     http_request("GET", url, &h, None, max_bytes, timeout_ms)
 }
+
+/// 通用原始 HTTP 请求（支持任意方法：PROPFIND / MKCOL / PUT / DELETE 等 WebDAV 动词）。
+/// 返回 (HTTP 状态码, 响应体)；调用方负责检查状态码。请求头每行用 `Name: Value\r\n` 分隔。
+pub fn http_request_raw(
+    method: &str,
+    url: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    max_bytes: usize,
+    timeout_ms: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    for line in headers.lines() {
+        if line.contains('\r') || line.contains('\n') || !line.contains(':') {
+            return Err("请求头格式无效".into());
+        }
+    }
+    http_request(method, url, headers, body, max_bytes, timeout_ms)
+}
+
+/// 带自定义请求头的流式 GET 下载到本机文件（WebDAV 云存档用）。
+/// 仅 2xx 写入 `dest_path`，非 2xx 不创建文件并返回最多 8KB 响应体用于错误提示。
+/// 返回 (HTTP 状态码, 已写入字节数, 非 2xx 时的响应体片段)。
+pub fn http_download_with_headers(
+    url: &str,
+    headers: &str,
+    dest_path: &str,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Result<(u32, u64, Vec<u8>), String> {
+    for line in headers.lines() {
+        if line.contains('\r') || line.contains('\n') || !line.contains(':') {
+            return Err("请求头格式无效".into());
+        }
+    }
+    let (https, host, port, path) = parse_http_url(url)?;
+    unsafe {
+        let session = InternetOpenW(
+            wide("GameToolbox").as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err(format!("网络初始化失败（Win32={}）", GetLastError()));
+        }
+        set_inet_timeouts(session, timeout_ms);
+        let connect = InternetConnectW(
+            session,
+            wide(&host).as_ptr(),
+            port,
+            std::ptr::null(),
+            std::ptr::null(),
+            3,
+            if https { 0x8000_0000 } else { 0 },
+            0,
+        );
+        if connect.is_null() {
+            let e = GetLastError();
+            InternetCloseHandle(session);
+            return Err(format!("连接服务器失败（Win32={}）", e));
+        }
+        set_inet_timeouts(connect, timeout_ms);
+        let flags = INTERNET_FLAG_RELOAD
+            | INTERNET_FLAG_NO_CACHE_WRITE
+            | 0x0000_0200
+            | 0x0100_0000
+            | if https { 0x8000_0000 } else { 0 };
+        let req = HttpOpenRequestW(
+            connect,
+            wide("GET").as_ptr(),
+            wide(&path).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            flags,
+            0,
+        );
+        if req.is_null() {
+            let e = GetLastError();
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            return Err(format!("创建请求失败（Win32={}）", e));
+        }
+        set_inet_timeouts(req, timeout_ms);
+        let hdr_w = if headers.trim().is_empty() {
+            None
+        } else {
+            Some(wide(headers))
+        };
+        let ok = HttpSendRequestW(
+            req,
+            hdr_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            hdr_w.as_ref().map(|v| (v.len() - 1) as u32).unwrap_or(0),
+            std::ptr::null(),
+            0,
+        );
+        if ok == 0 {
+            let e = GetLastError();
+            InternetCloseHandle(req);
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            return Err(format!("发送请求失败（Win32={}）", e));
+        }
+        let mut status: u32 = 0;
+        let mut slen = std::mem::size_of::<u32>() as u32;
+        let _ = HttpQueryInfoW(
+            req,
+            19 | 0x2000_0000,
+            &mut status as *mut u32 as *mut c_void,
+            &mut slen,
+            std::ptr::null_mut(),
+        );
+        let mut buf = [0u8; 16 * 1024];
+        if (200..300).contains(&status) {
+            let mut file = match std::fs::File::create(dest_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    InternetCloseHandle(req);
+                    InternetCloseHandle(connect);
+                    InternetCloseHandle(session);
+                    return Err(format!("写入文件失败：{}", e));
+                }
+            };
+            let mut total = 0u64;
+            loop {
+                let mut read: u32 = 0;
+                let r = InternetReadFile(
+                    req,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut read,
+                );
+                if r == 0 {
+                    let e = GetLastError();
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    InternetCloseHandle(req);
+                    InternetCloseHandle(connect);
+                    InternetCloseHandle(session);
+                    return Err(format!("读取响应失败（Win32={}）", e));
+                }
+                if read == 0 {
+                    break;
+                }
+                let n = read as usize;
+                if total + n as u64 > max_bytes {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    InternetCloseHandle(req);
+                    InternetCloseHandle(connect);
+                    InternetCloseHandle(session);
+                    return Err("文件超过大小上限".into());
+                }
+                use std::io::Write as _;
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    InternetCloseHandle(req);
+                    InternetCloseHandle(connect);
+                    InternetCloseHandle(session);
+                    return Err(format!("写入文件失败：{}", e));
+                }
+                total += n as u64;
+            }
+            drop(file);
+            InternetCloseHandle(req);
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            Ok((status, total, Vec::new()))
+        } else {
+            let mut err_body = Vec::new();
+            loop {
+                let mut read: u32 = 0;
+                let r = InternetReadFile(
+                    req,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut read,
+                );
+                if r == 0 || read == 0 {
+                    break;
+                }
+                let n = read as usize;
+                if err_body.len() < 8192 {
+                    let take = n.min(8192 - err_body.len());
+                    err_body.extend_from_slice(&buf[..take]);
+                }
+            }
+            InternetCloseHandle(req);
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            Ok((status, 0, err_body))
+        }
+    }
+}
