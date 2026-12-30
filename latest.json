@@ -1,9 +1,9 @@
 {
-  "version": "0.20.8",
+  "version": "0.20.9",
   "asset": "GameToolbox.exe",
-  "sha256": "ad7a1a3449b51fb8c8d33c4f7ee9a87a812187edc03735e9e1025c1d6354f4a2",
-  "size": 4749824,
-  "tag": "v0.20.8",
-  "notes": "继续修复封面不显示：缓存直接覆盖写入并回读校验、路径校验忽略大小写、重新刮削清旧纹理缓存；封面加载失败时显示具体原因。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.8"
+  "sha256": "1b44a516edd2e7241f84efc23246c5e75b913a068a4c50ae7ab409979f3b26f0",
+  "size": 4751360,
+  "tag": "v0.20.9",
+  "notes": "修复封面像素长度不符：封面缓存原子写入，避免并发读写导致半截缓存；不完整旧缓存自动重下；编辑弹窗打开时暂停后台刮削。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.9"
 }

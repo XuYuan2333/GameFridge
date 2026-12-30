@@ -1092,7 +1092,11 @@ impl App {
             editing: Some(e.name.clone()),
             name: e.name.clone(),
             path: e.path.clone(),
-            cover: e.cover.clone(),
+            cover: if cover::is_valid_cover_path(&e.cover) {
+                e.cover.clone()
+            } else {
+                String::new()
+            },
             error: None,
             focus_pending: false,
             game_dir: String::new(),
@@ -1427,7 +1431,10 @@ impl App {
             .map(|s| s.entries.clone())
             .unwrap_or_default();
         // 列表内封面缺失时后台自动补齐（并发 2，失败不重试）
-        self.ensure_save_covers(&ctx, &entries);
+        // 添加/编辑弹窗打开时暂停列表自动刮削，避免和弹窗内的自动刮削 / AI 识别同时写同一张封面缓存。
+        if self.save_game_modal.is_none() {
+            self.ensure_save_covers(&ctx, &entries);
+        }
         let selected_idx = self.save_selected.filter(|&i| i < entries.len());
         if selected_idx != self.save_selected {
             self.save_selected = selected_idx;

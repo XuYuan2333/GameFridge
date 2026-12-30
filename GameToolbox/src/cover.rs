@@ -6,6 +6,7 @@ use crate::store::data_dir;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -101,7 +102,7 @@ pub fn is_valid_cover_path(path: &str) -> bool {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_string();
-    parent_norm.eq_ignore_ascii_case(&want_norm)
+    parent_norm.eq_ignore_ascii_case(&want_norm) && raw_cache_complete(p)
 }
 
 /// 清理不再被任何存档条目引用的封面缓存 / 残留临时文件（启动时调用一次，低内存占用）。
@@ -242,6 +243,21 @@ fn box_downscale(src: &[u8], sw: u32, sh: u32) -> Vec<u8> {
     out
 }
 
+fn raw_cache_complete(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut hdr = [0u8; 8];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let w = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+    let h = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+    if w != COVER_W as usize || h != COVER_H as usize {
+        return false;
+    }
+    let Ok(md) = f.metadata() else { return false };
+    md.len() == (8 + COVER_W as u64 * COVER_H as u64 * 4)
+}
+
 fn write_raw_cache(out: &[u8]) -> Result<String, String> {
     let mut data = Vec::with_capacity(8 + out.len());
     data.extend_from_slice(&(COVER_W as u16).to_le_bytes());
@@ -250,16 +266,45 @@ fn write_raw_cache(out: &[u8]) -> Result<String, String> {
     let target = cover_file_for(&data);
     let dir = covers_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建封面目录失败：{e}"))?;
-    // 直接覆盖写入目标文件：不再走临时文件 rename（避免 Windows 文件占用 / 覆盖失败被静默吞掉），
-    // 写入失败会真实返回错误，也会顺便修复损坏的历史缓存。
-    if target.is_file() {
-        let _ = fs::remove_file(&target);
+    // 已存在且完整（文件头 + 尺寸 + 长度都正确）就直接复用，绝不截断正在被界面读取的文件。
+    if raw_cache_complete(&target) {
+        return Ok(target.to_string_lossy().into_owned());
     }
-    fs::write(&target, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
-    if !target.is_file() {
-        return Err("写入封面缓存失败：文件未生成".into());
+    // 先写唯一临时文件，再原子替换目标文件：多线程同时刮削同一封面时不会出现读到半截文件的
+    // 「封面像素长度不符」，也不会留下写了一半的损坏缓存。
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp = dir.join(format!(
+        "tmpraw_{}_{}.bin",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
+    for attempt in 0..3 {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => {
+                if raw_cache_complete(&target) {
+                    return Ok(target.to_string_lossy().into_owned());
+                }
+                let _ = fs::remove_file(&target);
+            }
+            Err(e) => {
+                // 其它线程已经写好完整文件：直接复用并删除自己的临时文件。
+                if raw_cache_complete(&target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(target.to_string_lossy().into_owned());
+                }
+                // 目标是损坏旧缓存或 Windows 下 replace 失败：删掉旧目标后重试 rename。
+                if attempt < 2 {
+                    let _ = fs::remove_file(&target);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("写入封面缓存失败：{e}"));
+                }
+            }
+        }
     }
-    Ok(target.to_string_lossy().into_owned())
+    let _ = fs::remove_file(&tmp);
+    Err("写入封面缓存失败，请重试".into())
 }
 
 /// 用 WIC 内存流按文件内容（不依赖扩展名）解码图片成 RGBA 像素。
