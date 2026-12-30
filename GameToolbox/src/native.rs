@@ -2134,6 +2134,9 @@ const INTERNET_OPTION_SEND_TIMEOUT: u32 = 5;
 const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 6;
 const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
 const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
+const INTERNET_FLAG_NO_UI: u32 = 0x0000_0200;
+const INTERNET_FLAG_KEEP_CONNECTION: u32 = 0x0040_0000;
+const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
 
 fn set_inet_timeouts(handle: HANDLE, ms: u32) {
     if handle.is_null() {
@@ -2898,7 +2901,7 @@ fn http_request(
             std::ptr::null(),
             std::ptr::null(),
             3, // INTERNET_SERVICE_HTTP
-            if https { 0x8000_0000 } else { 0 }, // INTERNET_FLAG_SECURE
+            if https { INTERNET_FLAG_SECURE } else { 0 },
             0,
         );
         if connect.is_null() {
@@ -2909,9 +2912,9 @@ fn http_request(
         set_inet_timeouts(connect, timeout_ms);
         let flags = INTERNET_FLAG_RELOAD
             | INTERNET_FLAG_NO_CACHE_WRITE
-            | 0x0000_0200 // INTERNET_FLAG_NO_UI：失败不弹系统对话框
-            | 0x0100_0000 // INTERNET_FLAG_KEEP_CONNECTION
-            | if https { 0x8000_0000 } else { 0 };
+            | INTERNET_FLAG_NO_UI // 失败不弹系统对话框
+            | INTERNET_FLAG_KEEP_CONNECTION
+            | if https { INTERNET_FLAG_SECURE } else { 0 };
         let req = HttpOpenRequestW(
             connect,
             wide(method).as_ptr(),
@@ -3117,7 +3120,7 @@ pub fn http_download_with_headers(
             std::ptr::null(),
             std::ptr::null(),
             3,
-            if https { 0x8000_0000 } else { 0 },
+            if https { INTERNET_FLAG_SECURE } else { 0 },
             0,
         );
         if connect.is_null() {
@@ -3128,9 +3131,9 @@ pub fn http_download_with_headers(
         set_inet_timeouts(connect, timeout_ms);
         let flags = INTERNET_FLAG_RELOAD
             | INTERNET_FLAG_NO_CACHE_WRITE
-            | 0x0000_0200
-            | 0x0100_0000
-            | if https { 0x8000_0000 } else { 0 };
+            | INTERNET_FLAG_NO_UI
+            | INTERNET_FLAG_KEEP_CONNECTION
+            | if https { INTERNET_FLAG_SECURE } else { 0 };
         let req = HttpOpenRequestW(
             connect,
             wide("GET").as_ptr(),

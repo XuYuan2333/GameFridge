@@ -1,9 +1,9 @@
 {
-  "version": "0.19.0",
+  "version": "0.19.1",
   "asset": "GameToolbox.exe",
-  "sha256": "8e3629c6d6c7db8448f1133653bf16746e62125526f4b613b77b5b46291e3793",
+  "sha256": "d7125345df2ba94979d7e8916b13f319062c41b1bc48653728a67f409ec3df65",
   "size": 4598784,
-  "tag": "v0.19.0",
-  "notes": "云存档重构：彻底移除局域网同步与 WebDAV，仅保留阿里云盘。设置页 / 存档页扫码登录阿里云盘（开放平台官方 OAuth 二维码，状态直查官方接口，扫码后自动保存令牌、drive_id 与昵称，过期自动刷新，无需填写参数），存档页勾选游戏后底部单一按钮手动一键云同步；文件全部直连阿里云盘开放平台 API 直传云盘，云端不可变快照保留 5 份，较新修改时间覆盖并逐文件 SHA-256 校验，本机旧存档备份 5 份；因开放平台暂不对个人开放注册，扫码申请与令牌换取 / 刷新通过 OpenList 公共登录服务托管的应用凭证完成。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.0"
+  "tag": "v0.19.1",
+  "notes": "修复扫码登录时「生成登录二维码失败：发送请求失败（Win32=2）」：更正 WinINet 请求标志（原先误用 INTERNET_FLAG_OFFLINE 与错误的 SECURE 常量），同时恢复阿里云盘开放平台 API、扫码状态查询、AI 联网搜索 / OpenAI 接口与文件下载等全部 HTTPS 请求；其余同 v0.19.0（仅阿里云盘云存档、扫码登录、直传云盘、手动一键同步，移除局域网与 WebDAV）。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.1"
 }
