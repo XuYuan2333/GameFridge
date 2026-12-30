@@ -1,9 +1,9 @@
 {
-  "version": "0.19.2",
+  "version": "0.19.3",
   "asset": "GameToolbox.exe",
-  "sha256": "97e583380a07e5ba61b971fc8e58bd36faa2dc925a1802cc69a5bdd307a837c8",
-  "size": 4566016,
-  "tag": "v0.19.2",
-  "notes": "修复扫码后出现第二个二维码：阿里云盘开放平台返回的 qrCodeUrl 是二维码 JPEG 图片而非登录地址，现下载官方二维码图片并用 WIC 解码后直接显示，移除内置 qrcode 编码依赖；扫码状态直查阿里云盘官方接口，确认后自动换取 token 并同步。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.2"
+  "sha256": "19addf74782ab15673a3eb366bc1420d1a4e192890af2f7e865784801dea1979",
+  "size": 4570624,
+  "tag": "v0.19.3",
+  "notes": "修复扫码确认后卡住：换令牌回调改用会话号 sid，失败立即提示并缩短登录超时，WinINet POST/PUT 自动补 Content-Length；扫码弹窗新增三段进度条与已扫码/确认/换取令牌/读取云盘信息状态提示；设置页软件更新新增下载进度条、百分比与大小显示。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.3"
 }

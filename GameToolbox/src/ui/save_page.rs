@@ -153,14 +153,30 @@ fn cloud_login_worker(
                 ctx.request_repaint();
                 return;
             }
-            Ok(crate::cloud::QrPoll::Confirmed {
-                access_token,
-                refresh_token,
-                user_name,
-            }) => {
+            Ok(crate::cloud::QrPoll::Confirmed) => {
                 let _ = tx.send(CloudLoginMsg::Status {
                     gen,
-                    text: "已确认，正在获取云盘信息…".into(),
+                    text: "已扫码并确认，正在换取登录令牌…".into(),
+                });
+                ctx.request_repaint();
+                let (access_token, refresh_token, user_name) =
+                    match crate::cloud::exchange_login(&info.session_id) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let _ = tx.send(CloudLoginMsg::Done {
+                                gen,
+                                result: Err(e),
+                            });
+                            ctx.request_repaint();
+                            return;
+                        }
+                    };
+                if !alive() {
+                    return;
+                }
+                let _ = tx.send(CloudLoginMsg::Status {
+                    gen,
+                    text: "已获取令牌，正在读取云盘信息…".into(),
                 });
                 ctx.request_repaint();
                 let res = crate::cloud::finish_qr_login(&access_token, &refresh_token, &user_name);
@@ -170,6 +186,13 @@ fn cloud_login_worker(
             }
             Err(e) => {
                 errs += 1;
+                if errs == 1 {
+                    let _ = tx.send(CloudLoginMsg::Status {
+                        gen,
+                        text: "网络波动，正在重试…".into(),
+                    });
+                    ctx.request_repaint();
+                }
                 if errs >= 4 {
                     let _ = tx.send(CloudLoginMsg::Done {
                         gen,
@@ -191,6 +214,8 @@ pub(crate) struct CloudLoginModal {
     pub error: Option<String>,
     pub busy: bool,
     pub scanned: bool,
+    /// 登录进度：0 生成二维码 / 1 等待扫码 / 2 已扫码待确认 / 3 确认后登录中
+    pub step: u8,
     /// 从存档页「云同步」触发时为 true：登录成功后自动开始同步
     pub pending_sync: bool,
 }
@@ -742,23 +767,29 @@ impl App {
                         );
                         modal.busy = false;
                         modal.scanned = false;
+                        modal.step = 1;
                         modal.error = None;
                         modal.qr_tex = Some(tex);
-                        modal.status = "请用阿里云盘 App 扫码登录".into();
+                        modal.status = "等待扫码…".into();
                     }
                     Err(e) => {
                         modal.busy = false;
                         modal.scanned = false;
+                        modal.step = 0;
                         modal.qr_tex = None;
                         modal.error = Some(e);
                         modal.status = "获取二维码失败".into();
                     }
                 },
                 CloudLoginMsg::Status { text, .. } => {
+                    if text.contains("换取") || text.contains("读取") {
+                        modal.step = 3;
+                    }
                     modal.status = text;
                 }
                 CloudLoginMsg::Scanned { .. } => {
                     modal.scanned = true;
+                    modal.step = 2;
                     modal.error = None;
                     modal.status = "已扫码，请在手机上确认登录".into();
                 }
@@ -824,6 +855,7 @@ impl App {
             error: None,
             busy: true,
             scanned: false,
+            step: 0,
             pending_sync,
         });
         self.nav.reset_base();
@@ -1702,6 +1734,7 @@ impl App {
         let error = m.error.clone();
         let busy = m.busy;
         let scanned = m.scanned;
+        let step = m.step;
         let pending = m.pending_sync;
         let qr_tex = m.qr_tex.as_ref().map(|t| t.id());
         let t = if animations_enabled() && self.modal_kind == 12 {
@@ -1851,6 +1884,23 @@ impl App {
                     TEXT3,
                     card_w - 32.0,
                 );
+
+                // 登录进度条：扫码 -> 手机确认 -> 登录
+                if error.is_none() && step > 0 {
+                    let bar = Rect::from_center_size(
+                        Pos2::new(qr_center_x, hint_y + 18.0),
+                        egui::vec2(124.0, 4.0),
+                    );
+                    p.rect_filled(bar, Rounding::same(2.0), alpha(BORDER_LIGHT, 130));
+                    let frac = (step as f32 / 3.0).clamp(0.0, 1.0);
+                    let fill_col = if scanned { GREEN } else { BLUE };
+                    let fw = (bar.width() * frac).max(4.0);
+                    p.rect_filled(
+                        Rect::from_min_size(bar.min, egui::vec2(fw, bar.height())),
+                        Rounding::same(2.0),
+                        fill_col,
+                    );
+                }
 
                 // 底部按钮
                 if button(

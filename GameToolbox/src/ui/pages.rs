@@ -1086,8 +1086,9 @@ impl App {
             + (disp_rows as f32 - 1.0).max(0.0) * DISP_CARD_GAP;
         let disp_h = DISP_HEADER + disp_grid_h + DISP_PAD;
         let pause_top = DISP_TOP + disp_h + CARD_GAP;
+        const UPDATE_H: f32 = 112.0;
         let update_top = pause_top + 96.0 + CARD_GAP;
-        let ai_top = update_top + 96.0 + CARD_GAP;
+        let ai_top = update_top + UPDATE_H + CARD_GAP;
         const AI_H: f32 = 248.0;
         let cloud_top = ai_top + AI_H + CARD_GAP;
         const CLOUD_H: f32 = 168.0;
@@ -1428,7 +1429,7 @@ impl App {
         // ---------- 自动更新 / 软件更新 ----------
         let update_card = Rect::from_min_size(
             Pos2::new(body.left(), pause_card.bottom() + CARD_GAP),
-            egui::vec2(cw, 96.0),
+            egui::vec2(cw, UPDATE_H),
         );
         panel_card(&p, update_card, CARD2, BORDER);
         let urow = |i: usize| {
@@ -1491,6 +1492,34 @@ impl App {
             up_label,
         ) {
             self.pending_actions.push(ids::SET_UPDATE_ACTION);
+        }
+
+        // 下载 / 校验进度条
+        if let Some(frac) = self.updater.progress() {
+            let bar = Rect::from_min_size(
+                Pos2::new(update_card.left() + 10.0, update_card.bottom() - 12.0),
+                egui::vec2(cw - 20.0, 5.0),
+            );
+            p.rect_filled(bar, Rounding::same(2.5), alpha(BORDER_LIGHT, 120));
+            let frac = frac.clamp(0.0, 1.0);
+            if frac > 0.0 {
+                let fw = (bar.width() * frac).max(2.5);
+                p.rect_filled(
+                    Rect::from_min_size(bar.min, egui::vec2(fw, bar.height())),
+                    Rounding::same(2.5),
+                    BLUE,
+                );
+            }
+            let ptxt = self.updater.progress_text();
+            if !ptxt.is_empty() {
+                p.text(
+                    Pos2::new(bar.right(), bar.top() - 7.0),
+                    Align2::RIGHT_CENTER,
+                    ptxt,
+                    prop(8.2),
+                    TEXT3,
+                );
+            }
         }
 
         // ---------- AI 模型：OpenAI 兼容接口（用于「存档 → 添加游戏」自动识别存档位置） ----------

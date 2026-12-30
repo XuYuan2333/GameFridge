@@ -89,6 +89,11 @@ pub enum ClickOutcome {
 
 enum Msg {
     Checked(Result<Manifest, String>),
+    Progress {
+        downloaded: u64,
+        total: u64,
+        verifying: bool,
+    },
     Downloaded(Result<Manifest, String>),
 }
 
@@ -99,6 +104,10 @@ pub struct Updater {
     /// 当前操作是否由用户手动触发（手动失败时弹提示；自动检查失败保持安静）
     manual: bool,
     next_auto_check: Instant,
+    /// 下载进度：(已下载字节, 总字节)
+    progress: Option<(u64, u64)>,
+    /// 下载完成后的 SHA-256 校验阶段
+    verifying: bool,
 }
 
 impl Updater {
@@ -110,6 +119,8 @@ impl Updater {
             manual: false,
             // 启动后稍等片刻再静默检查，不抢启动资源
             next_auto_check: Instant::now() + Duration::from_secs(4),
+            progress: None,
+            verifying: false,
         }
     }
 
@@ -146,74 +157,144 @@ impl Updater {
             UpdateState::Checking => "正在检查…".into(),
             UpdateState::UpToDate => format!("已是最新 v{}", APP_VERSION),
             UpdateState::Available(v) => format!("发现新版本 v{}", v),
-            UpdateState::Downloading(v) => format!("正在下载 v{}…", v),
+            UpdateState::Downloading(v) => {
+                if self.verifying {
+                    format!("正在校验 v{}…", v)
+                } else if let Some((done, total)) = self.progress {
+                    if total > 0 {
+                        format!("正在下载 v{}… {}", v, pct_text(done, total))
+                    } else if done > 0 {
+                        format!("正在下载 v{}… {}", v, mb_text(done))
+                    } else {
+                        format!("正在下载 v{}…", v)
+                    }
+                } else {
+                    format!("正在下载 v{}…", v)
+                }
+            }
             UpdateState::Ready(v) => format!("v{} 已就绪", v),
             UpdateState::Failed => "更新失败，点击重试".into(),
+        }
+    }
+
+    /// 下载进度比例（0..=1）；仅在下载中 / 校验中返回 Some。
+    pub fn progress(&self) -> Option<f32> {
+        if !matches!(self.state, UpdateState::Downloading(_)) {
+            return None;
+        }
+        if self.verifying {
+            return Some(1.0);
+        }
+        let (done, total) = self.progress.unwrap_or((0, 0));
+        if total > 0 {
+            Some((done as f32 / total as f32).clamp(0.0, 1.0))
+        } else {
+            Some(0.0)
+        }
+    }
+
+    /// 进度条旁的小字，例如「62% · 2.8/4.6 MB」或「校验中…」。
+    pub fn progress_text(&self) -> String {
+        if self.verifying {
+            return "校验中…".to_string();
+        }
+        let (done, total) = self.progress.unwrap_or((0, 0));
+        if total > 0 {
+            format!("{} · {}/{}", pct_text(done, total), mb_text(done), mb_text(total))
+        } else if done > 0 {
+            mb_text(done)
+        } else {
+            String::new()
         }
     }
 
     /// 每帧轮询后台结果并安排自动检查；返回需要弹出的 toast（文案, 是否错误）。
     pub fn tick(&mut self, ctx: &egui::Context, auto_update: bool) -> Vec<(String, bool)> {
         let mut toasts = Vec::new();
-        let msg = match self.rx.as_ref() {
-            Some(rx) => match rx.try_recv() {
-                Ok(m) => Some(m),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Msg::Checked(Err("更新线程意外退出".into())))
-                }
-            },
-            None => None,
-        };
-        if let Some(msg) = msg {
-            self.rx = None;
+        loop {
+            let msg = match self.rx.as_ref() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        Some(Msg::Checked(Err("更新线程意外退出".into())))
+                    }
+                },
+                None => None,
+            };
+            let Some(msg) = msg else { break };
             let manual = self.manual;
             match msg {
-                Msg::Checked(Ok(m)) => {
-                    if version_newer(&m.version, APP_VERSION) {
-                        if auto_update {
-                            if manual {
-                                let v = m.version.clone();
-                                toasts.push((format!("发现新版本 v{}，开始下载", v), false));
+                Msg::Progress {
+                    downloaded,
+                    total,
+                    verifying,
+                } => {
+                    self.progress = Some((downloaded, total));
+                    self.verifying = verifying;
+                    ctx.request_repaint();
+                }
+                Msg::Checked(res) => {
+                    self.rx = None;
+                    self.progress = None;
+                    self.verifying = false;
+                    match res {
+                        Ok(m) => {
+                            if version_newer(&m.version, APP_VERSION) {
+                                if auto_update {
+                                    if manual {
+                                        let v = m.version.clone();
+                                        toasts.push((format!("发现新版本 v{}，开始下载", v), false));
+                                    }
+                                    self.begin_download(ctx, m, manual);
+                                } else {
+                                    let v = m.version.clone();
+                                    self.state = UpdateState::Available(v.clone());
+                                    self.pending = Some(m);
+                                    if manual {
+                                        toasts.push((format!("发现新版本 v{}", v), false));
+                                    }
+                                }
+                            } else {
+                                self.pending = None;
+                                self.state = UpdateState::UpToDate;
+                                if manual {
+                                    toasts.push(("已是最新版本".into(), false));
+                                }
                             }
-                            self.begin_download(ctx, m, manual);
-                        } else {
+                        }
+                        Err(e) => {
+                            self.state = UpdateState::Failed;
+                            if manual {
+                                toasts.push((format!("检查更新失败：{}", short_err(&e)), true));
+                            }
+                        }
+                    }
+                    break;
+                }
+                Msg::Downloaded(res) => {
+                    self.rx = None;
+                    self.progress = None;
+                    self.verifying = false;
+                    match res {
+                        Ok(m) => {
                             let v = m.version.clone();
-                            self.state = UpdateState::Available(v.clone());
                             self.pending = Some(m);
+                            self.state = UpdateState::Ready(v.clone());
+                            toasts.push((
+                                format!("新版本 v{} 已下载，可在设置页「重启更新」", v),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.pending = None;
+                            self.state = UpdateState::Failed;
                             if manual {
-                                toasts.push((format!("发现新版本 v{}", v), false));
+                                toasts.push((format!("下载更新失败：{}", short_err(&e)), true));
                             }
                         }
-                    } else {
-                        self.pending = None;
-                        self.state = UpdateState::UpToDate;
-                        if manual {
-                            toasts.push(("已是最新版本".into(), false));
-                        }
                     }
-                }
-                Msg::Checked(Err(e)) => {
-                    self.state = UpdateState::Failed;
-                    if manual {
-                        toasts.push((format!("检查更新失败：{}", short_err(&e)), true));
-                    }
-                }
-                Msg::Downloaded(Ok(m)) => {
-                    let v = m.version.clone();
-                    self.pending = Some(m);
-                    self.state = UpdateState::Ready(v.clone());
-                    toasts.push((
-                        format!("新版本 v{} 已下载，可在设置页「重启更新」", v),
-                        false,
-                    ));
-                }
-                Msg::Downloaded(Err(e)) => {
-                    self.pending = None;
-                    self.state = UpdateState::Failed;
-                    if manual {
-                        toasts.push((format!("下载更新失败：{}", short_err(&e)), true));
-                    }
+                    break;
                 }
             }
         }
@@ -267,6 +348,8 @@ impl Updater {
     fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
         self.manual = manual;
         self.state = UpdateState::Checking;
+        self.progress = None;
+        self.verifying = false;
         self.next_auto_check = Instant::now() + AUTO_CHECK_INTERVAL;
         let (tx, rx) = mpsc::channel::<Msg>();
         let ctx = ctx.clone();
@@ -291,13 +374,41 @@ impl Updater {
         self.manual = manual;
         self.pending = Some(manifest.clone());
         self.state = UpdateState::Downloading(manifest.version.clone());
+        self.progress = Some((0, manifest.size));
+        self.verifying = false;
         let (tx, rx) = mpsc::channel::<Msg>();
         let ctx = ctx.clone();
         let spawned = thread::Builder::new()
             .name("gt-update-download".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let res = download_and_verify(&manifest).map(|_| manifest);
+                let tx_progress = tx.clone();
+                let ctx_progress = ctx.clone();
+                let total_hint = manifest.size;
+                let res = download_and_verify(
+                    &manifest,
+                    move |done, total| {
+                        let _ = tx_progress.send(Msg::Progress {
+                            downloaded: done,
+                            total: if total > 0 { total } else { total_hint },
+                            verifying: false,
+                        });
+                        ctx_progress.request_repaint();
+                    },
+                    {
+                        let tx_verify = tx.clone();
+                        let ctx_verify = ctx.clone();
+                        move || {
+                            let _ = tx_verify.send(Msg::Progress {
+                                downloaded: total_hint,
+                                total: total_hint,
+                                verifying: true,
+                            });
+                            ctx_verify.request_repaint();
+                        }
+                    },
+                )
+                .map(|_| manifest);
                 let _ = tx.send(Msg::Downloaded(res));
                 ctx.request_repaint();
             });
@@ -309,6 +420,18 @@ impl Updater {
             }
         }
     }
+}
+
+fn pct_text(done: u64, total: u64) -> String {
+    if total == 0 {
+        return "0%".into();
+    }
+    let p = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0).round() as u32;
+    format!("{}%", p)
+}
+
+fn mb_text(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn short_err(e: &str) -> String {
@@ -379,7 +502,11 @@ fn update_exe_path() -> PathBuf {
     update_dir().join(UPDATE_EXE_NAME)
 }
 
-fn download_and_verify(m: &Manifest) -> Result<(), String> {
+fn download_and_verify(
+    m: &Manifest,
+    mut on_progress: impl FnMut(u64, u64),
+    mut on_verify: impl FnMut(),
+) -> Result<(), String> {
     let dir = update_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{}", e))?;
     let tmp = dir.join(format!("{}.part", UPDATE_EXE_NAME));
@@ -395,12 +522,25 @@ fn download_and_verify(m: &Manifest) -> Result<(), String> {
         } else {
             MAX_EXE_BYTES
         };
-        match native::http_download_file(&url, path_str, cap, 15000) {
+        on_progress(0, m.size);
+        let mut last_emit: Option<Instant> = None;
+        match native::http_download_file_progress(&url, path_str, cap, 15000, |done| {
+            let now = Instant::now();
+            if last_emit
+                .map(|t| now.duration_since(t) >= Duration::from_millis(80))
+                .unwrap_or(true)
+            {
+                last_emit = Some(now);
+                on_progress(done, m.size);
+            }
+        }) {
             Ok(size) => {
+                on_progress(size, m.size);
                 if size < 64 * 1024 {
                     last_err = "下载文件不完整".into();
                     continue;
                 }
+                on_verify();
                 let actual = match sha256_file_hex(&tmp) {
                     Ok(h) => h,
                     Err(e) => {

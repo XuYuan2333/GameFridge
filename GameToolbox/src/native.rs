@@ -2253,10 +2253,25 @@ pub fn http_download_file(
     max_bytes: u64,
     timeout_ms: u32,
 ) -> Result<u64, String> {
+    http_download_file_progress(url, path, max_bytes, timeout_ms, |_| {})
+}
+
+/// 带下载进度回调的文件下载：每写入一块调用 on_progress(已下载字节数)。
+pub fn http_download_file_progress(
+    url: &str,
+    path: &str,
+    max_bytes: u64,
+    timeout_ms: u32,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64, String> {
     let mut file = std::fs::File::create(path).map_err(|e| format!("写入失败：{}", e))?;
+    let mut downloaded = 0u64;
     let res = http_get_stream(url, max_bytes, timeout_ms, |chunk| {
         use std::io::Write;
-        file.write_all(chunk).map_err(|e| format!("写入失败：{}", e))
+        file.write_all(chunk).map_err(|e| format!("写入失败：{}", e))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        on_progress(downloaded);
+        Ok(())
     });
     if res.is_err() {
         drop(file);
@@ -2932,7 +2947,18 @@ fn http_request(
             return Err(format!("创建请求失败（Win32={}）", e));
         }
         set_inet_timeouts(req, timeout_ms);
-        let hdr_w = if headers.trim().is_empty() {
+        // WinINet 不会为手工拼头的 POST / PUT 自动补全 Content-Length，缺失时部分服务器会挂起或 411。
+        let body_len = body.map(|b| b.len()).unwrap_or(0);
+        let mut headers_final = headers.to_string();
+        if body.is_some()
+            && !headers_final
+                .to_ascii_lowercase()
+                .contains("content-length:")
+        {
+            headers_final.push_str(&format!("Content-Length: {}\r\n", body_len));
+        }
+        let headers = headers_final.trim();
+        let hdr_w = if headers.is_empty() {
             None
         } else {
             Some(wide(headers))

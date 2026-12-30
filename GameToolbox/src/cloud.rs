@@ -24,10 +24,11 @@ const API_PRIMARY: &str = "https://openapi.alipan.com";
 const API_FALLBACK: &str = "https://openapi.aliyundrive.com";
 const OPLIST_BASE: &str = "https://api.oplist.org";
 const OPLIST_FINGERPRINT: &str = "gtboxcli01";
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 GameToolbox/0.19.2";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 GameToolbox/0.19.3";
 const ROOT_DIR: &str = "GameToolbox";
 const SAVES_DIR: &str = "Saves";
 const TIMEOUT_MS: u32 = 30_000;
+const LOGIN_TIMEOUT_MS: u32 = 12_000;
 const TRANSFER_TIMEOUT_MS: u32 = 180_000;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
@@ -96,11 +97,8 @@ pub struct QrCodeInfo {
 pub enum QrPoll {
     Waiting,
     Scanned,
-    Confirmed {
-        access_token: String,
-        refresh_token: String,
-        user_name: String,
-    },
+    /// 手机上已确认授权（此时用 session_id 交给 OpenList 回调换取令牌）
+    Confirmed,
     Expired,
 }
 
@@ -144,7 +142,7 @@ fn oplist_get(path: &str, fingerprint: bool, max_bytes: usize) -> Result<(u32, V
     if fingerprint {
         headers.push(("X-Client-Fingerprint", OPLIST_FINGERPRINT));
     }
-    native::http_get_text_with_headers(&url, &headers, max_bytes, TIMEOUT_MS)
+    native::http_get_text_with_headers(&url, &headers, max_bytes, LOGIN_TIMEOUT_MS)
 }
 
 pub fn login_qr_start() -> Result<QrCodeInfo, String> {
@@ -194,7 +192,7 @@ fn poll_alicloud_qr(session_id: &str) -> Result<(String, String), String> {
     let mut last_err = String::new();
     for base in [API_PRIMARY, API_FALLBACK] {
         let url = format!("{}{}", base, path);
-        match native::http_get_text_with_headers(&url, &headers, 64 * 1024, TIMEOUT_MS) {
+        match native::http_get_text_with_headers(&url, &headers, 64 * 1024, LOGIN_TIMEOUT_MS) {
             Ok((st, body)) => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if (200..300).contains(&st) {
@@ -217,11 +215,12 @@ fn poll_alicloud_qr(session_id: &str) -> Result<(String, String), String> {
     Err(last_err)
 }
 
-/// 用阿里云开放平台授权码换取令牌：OpenList 回调持有开放平台应用凭证并完成换取。
-fn exchange_auth_code(auth_code: &str) -> Result<(String, String, String), String> {
+/// 用扫码会话换取令牌：OpenList 的 alicloud_qr 回调本身会拿会话号（sid）去查阿里云状态并换 token。
+/// 注意这里必须传 session_id，不能传状态接口返回的 authCode（OpenList 会再次按 sid 查询）。
+pub fn exchange_login(session_id: &str) -> Result<(String, String, String), String> {
     let path = format!(
         "/alicloud/callback?grant_type=authorization_code&code={}&server_use=true&driver_txt=alicloud_qr&client_uid=&client_key=",
-        query_encode(auth_code)
+        query_encode(session_id)
     );
     let url = format!("{}{}", OPLIST_BASE, path);
     let (st, body) = native::http_get_text_with_headers(
@@ -232,7 +231,7 @@ fn exchange_auth_code(auth_code: &str) -> Result<(String, String, String), Strin
             ("Cookie", "driver_txt=alicloud_qr; server_use=true"),
         ],
         64 * 1024,
-        TIMEOUT_MS,
+        LOGIN_TIMEOUT_MS,
     )
     .map_err(|e| format!("换取登录令牌失败：{}", e))?;
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -263,17 +262,7 @@ fn parse_qr_poll(v: &Value) -> Result<QrPoll, String> {
             Ok(QrPoll::Waiting)
         }
         "scansuccess" | "scaned" | "scanned" => Ok(QrPoll::Scanned),
-        "loginsuccess" | "confirmed" | "success" => {
-            let auth_code = str_field(v, "authCode");
-            if auth_code.is_empty() {
-                return Err("登录服务未返回授权码，请刷新二维码重试".into());
-            }
-            Ok(QrPoll::Confirmed {
-                access_token: auth_code,
-                refresh_token: String::new(),
-                user_name: String::new(),
-            })
-        }
+        "loginsuccess" | "confirmed" | "success" => Ok(QrPoll::Confirmed),
         "expired" => Ok(QrPoll::Expired),
         other => {
             let msg = json_err_msg(v, other);
@@ -283,20 +272,9 @@ fn parse_qr_poll(v: &Value) -> Result<QrPoll, String> {
 }
 
 pub fn login_qr_poll(session_id: &str) -> Result<QrPoll, String> {
-    let (status, auth_code) = poll_alicloud_qr(session_id)?;
-    let raw = json!({"status": status, "authCode": auth_code});
-    match parse_qr_poll(&raw)? {
-        QrPoll::Confirmed { .. } => {
-            let code = str_field(&raw, "authCode");
-            let (access_token, refresh_token, user_name) = exchange_auth_code(&code)?;
-            Ok(QrPoll::Confirmed {
-                access_token,
-                refresh_token,
-                user_name,
-            })
-        }
-        other => Ok(other),
-    }
+    let (status, _auth_code) = poll_alicloud_qr(session_id)?;
+    let raw = json!({"status": status});
+    parse_qr_poll(&raw)
 }
 
 /// 用扫码拿到的令牌换取云盘信息（drive_id / 昵称），得到可直接用于同步的完整凭据。
@@ -1412,9 +1390,9 @@ mod tests {
             parse_qr_poll(&json!({"status": "Expired"})).unwrap(),
             QrPoll::Expired
         );
-        match parse_qr_poll(&json!({"status": "LoginSuccess", "authCode": "code123"})).unwrap() {
-            QrPoll::Confirmed { access_token, .. } => assert_eq!(access_token, "code123"),
-            other => panic!("unexpected {:?}", other),
-        }
+        assert_eq!(
+            parse_qr_poll(&json!({"status": "LoginSuccess", "authCode": "code123"})).unwrap(),
+            QrPoll::Confirmed
+        );
     }
 }
