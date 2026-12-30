@@ -1,9 +1,9 @@
 {
-  "version": "0.20.2",
+  "version": "0.20.3",
   "asset": "GameToolbox.exe",
-  "sha256": "ea6bec6d1c155f9ef41625939e535ae753e9d1951fc236b9368eccb314534e2a",
-  "size": 4592640,
-  "tag": "v0.20.2",
-  "notes": "关闭 / 失焦收起后保留当前操作：不再清空弹窗、编辑内容、滚动位置和焦点，重新呼出仍停留在原页面与添加 / 编辑游戏弹窗；收起前同步原生输入框最新文字，避免丢字；仅停止拖动惯性、瞬时动画和按键录制，后台任务继续保留。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.2"
+  "sha256": "6b4673cf38224d24f2fe4f201a326845815231d694915955023acac13400bb27",
+  "size": 4601344,
+  "tag": "v0.20.3",
+  "notes": "修复推理模型「模型输出被截断」：测试连接只要接口返回合法响应即判成功；AI 识别并配置遇到截断自动把输出上限 4096→8192→16384 重试，并尝试关闭常见思考模式参数，思考过程中可解析的 JSON 也可作为兜底。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.3"
 }

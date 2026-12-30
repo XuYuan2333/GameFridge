@@ -164,20 +164,21 @@ fn response_error_message(v: &Value) -> Option<String> {
     None
 }
 
-fn empty_reply_error(v: &Value) -> String {
-    let finish = v
-        .pointer("/choices/0/finish_reason")
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    let has_reasoning = extract_reasoning(v).is_some();
-    if finish == "length" {
-        "AI 模型输出被截断（finish_reason=length），没有返回最终内容；请换用非推理模型或调大输出上限".into()
-    } else if has_reasoning {
+struct CompletionReply {
+    content: Option<String>,
+    reasoning: Option<String>,
+    finish_reason: String,
+}
+
+fn empty_reply_error(reply: &CompletionReply) -> String {
+    if reply.finish_reason == "length" {
+        "AI 模型输出被截断（finish_reason=length），没有返回最终内容；推理 / 思考模型会先消耗大量 token，请换用非推理模型（如 gpt-4o-mini / deepseek-chat / qwen-plus）或调大输出上限".into()
+    } else if reply.reasoning.is_some() {
         "AI 模型只返回了思考过程，没有最终回答；请换用非推理模型或关闭思考模式".into()
-    } else if finish.is_empty() {
+    } else if reply.finish_reason.is_empty() {
         "AI 接口没有返回内容（响应缺少 choices/message）".into()
     } else {
-        format!("AI 接口没有返回内容（finish_reason={}）", finish)
+        format!("AI 接口没有返回内容（finish_reason={}）", reply.finish_reason)
     }
 }
 
@@ -188,6 +189,7 @@ fn chat_completion_inner(
     max_tokens: Option<u32>,
     token_field: &str,
     timeout_ms: u32,
+    extra: Option<(&str, Value)>,
 ) -> Result<(u32, Vec<u8>), String> {
     let mut body = json!({
         "model": cfg.model.trim(),
@@ -199,6 +201,11 @@ fn chat_completion_inner(
     });
     if let Some(n) = max_tokens {
         body[token_field] = json!(n);
+    }
+    if let Some((key, value)) = extra {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(key.to_string(), value);
+        }
     }
     let bytes = serde_json::to_vec(&body).map_err(|e| format!("构造请求失败：{}", e))?;
     let key = cfg.api_key.trim();
@@ -220,14 +227,14 @@ fn chat_completion_inner(
     )
 }
 
-fn chat_completion_impl(
+fn request_completion(
     cfg: &AiConfig,
     system: &str,
     user: &str,
     max_tokens: Option<u32>,
     timeout_ms: u32,
-    allow_reasoning_fallback: bool,
-) -> Result<String, String> {
+    extra: Option<(&str, Value)>,
+) -> Result<CompletionReply, String> {
     if !cfg.is_configured() {
         return Err(cfg.missing_hint());
     }
@@ -238,6 +245,7 @@ fn chat_completion_impl(
         max_tokens,
         "max_tokens",
         timeout_ms,
+        extra.clone(),
     )?;
     // 新一代推理模型 / OpenAI 新模型不再接受 max_tokens，改用 max_completion_tokens 重试一次
     if matches!(res.0, 400 | 422) && max_tokens.is_some() {
@@ -248,8 +256,25 @@ fn chat_completion_impl(
             max_tokens,
             "max_completion_tokens",
             timeout_ms,
+            extra.clone(),
         ) {
             res = r2;
+        }
+    } else if matches!(res.0, 400 | 422) && max_tokens.is_none() {
+        // 少数服务商要求显式提供输出上限，未传时报 max_tokens 相关错误：补一个保守值重试
+        let body = String::from_utf8_lossy(&res.1).to_lowercase();
+        if body.contains("max_tokens") || body.contains("max_completion_tokens") {
+            if let Ok(r2) = chat_completion_inner(
+                cfg,
+                system,
+                user,
+                Some(512),
+                "max_tokens",
+                timeout_ms,
+                extra.clone(),
+            ) {
+                res = r2;
+            }
         }
     }
     let (status, bytes) = res;
@@ -264,52 +289,123 @@ fn chat_completion_impl(
     if let Some(err) = response_error_message(&v) {
         return Err(format!("AI 接口返回错误：{}", err));
     }
-    if let Some(s) = extract_content(&v) {
-        let s = s.trim().to_string();
-        if !s.is_empty() {
-            return Ok(s);
-        }
-    }
-    if allow_reasoning_fallback {
-        if let Some(r) = extract_reasoning(&v) {
-            let r = r.trim().to_string();
-            if !r.is_empty() {
-                return Ok(r);
-            }
-        }
-    }
-    Err(empty_reply_error(&v))
+    let choice = v
+        .pointer("/choices/0")
+        .ok_or_else(|| "AI 接口没有返回内容（响应缺少 choices/message）".to_string())?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let content = extract_content(&v)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reasoning = extract_reasoning(&v)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(CompletionReply {
+        content,
+        reasoning,
+        finish_reason,
+    })
 }
 
-/// 调用 OpenAI 兼容 Chat Completions 接口，返回助手文本。
-pub fn chat_completion(
+/// 「AI 识别并配置」专用：推理 / 思考模型可能先把 4096 token 花在思考过程上导致最终 JSON 为空，
+/// 此时自动把输出上限提升到 8192、16384 重试；若思考过程里已有可解析 JSON 则直接采用；
+/// 若输出上限被服务商拒绝或模型只输出思考过程，再尝试关闭常见思考模式（enable_thinking=false /
+/// thinking={type:disabled}）。
+fn chat_completion_for_recognition(
     cfg: &AiConfig,
     system: &str,
     user: &str,
-    max_tokens: u32,
-    timeout_ms: u32,
 ) -> Result<String, String> {
-    chat_completion_impl(cfg, system, user, Some(max_tokens), timeout_ms, false)
+    if !cfg.is_configured() {
+        return Err(cfg.missing_hint());
+    }
+    let budgets = [4096u32, 8192u32, 16384u32];
+    let mut last_empty_err: Option<String> = None;
+    for (i, &budget) in budgets.iter().enumerate() {
+        match request_completion(cfg, system, user, Some(budget), 60_000, None) {
+            Ok(reply) => {
+                if let Some(content) = reply.content {
+                    return Ok(content);
+                }
+                // 少数中转会把完整 JSON 放在 reasoning / reasoning_content 中
+                if let Some(reasoning) = &reply.reasoning {
+                    if parse_ai_json(reasoning).is_ok() {
+                        return Ok(reasoning.clone());
+                    }
+                }
+                last_empty_err = Some(empty_reply_error(&reply));
+                if reply.finish_reason == "length" && i + 1 < budgets.len() {
+                    continue;
+                }
+                break;
+            }
+            Err(e) => {
+                // 提升后的输出上限被服务商拒绝：保留「截断 / 只返回思考」诊断，继续尝试关闭思考模式
+                if last_empty_err.is_some() {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+    }
+    // 常见思考模式关闭参数：阿里云百炼 / vLLM / SiliconFlow 的 enable_thinking，
+    // 火山方舟 / 智谱等常见的 thinking.type = disabled
+    for extra in [
+        ("enable_thinking", json!(false)),
+        ("thinking", json!({"type": "disabled"})),
+    ] {
+        if let Ok(reply) = request_completion(
+            cfg,
+            system,
+            user,
+            Some(4096),
+            60_000,
+            Some(extra),
+        ) {
+            if let Some(content) = reply.content {
+                return Ok(content);
+            }
+            if let Some(reasoning) = &reply.reasoning {
+                if parse_ai_json(reasoning).is_ok() {
+                    return Ok(reasoning.clone());
+                }
+            }
+        }
+    }
+    Err(last_empty_err.unwrap_or_else(|| "AI 接口没有返回内容".into()))
 }
 
 /// 设置页「测试」按钮：发一条极短的请求验证地址 / 模型 / Key。
 /// 不设 max_tokens：推理模型（deepseek-reasoner / qwen3 / 豆包思考模式等）会先输出思考过程，
 /// 之前固定 16 token 时思考没结束就把额度耗尽，导致最终 content 为空而误报「没有返回内容」。
+/// 测试连接只关心接口 / 模型 / Key 是否有效：只要 HTTP 2xx 且返回了合法 choices，
+/// 即使模型把输出额度用在思考上导致 content 为空 / finish_reason=length，也判连接成功。
 pub fn test_connection(cfg: &AiConfig) -> Result<String, String> {
-    let reply = chat_completion_impl(
+    let reply = request_completion(
         cfg,
         "You are a connectivity test. Reply with OK only.",
         "Reply OK",
         None,
         30_000,
-        true,
+        None,
     )?;
-    let t: String = reply.trim().chars().take(40).collect();
-    Ok(if t.is_empty() {
-        "连接成功".into()
+    let text = reply.content.clone().or_else(|| reply.reasoning.clone());
+    if let Some(reply_text) = text {
+        let t: String = reply_text.trim().chars().take(40).collect();
+        return Ok(if t.is_empty() {
+            "连接成功".into()
+        } else {
+            format!("连接成功：{}", t)
+        });
+    }
+    if reply.finish_reason == "length" {
+        Ok("连接成功（模型已响应，但测试输出被截断）".into())
     } else {
-        format!("连接成功：{}", t)
-    })
+        Ok("连接成功（模型已响应，未返回文本）".into())
+    }
 }
 
 // ============================================================ 游戏文件夹检查 ============================================================
@@ -1442,7 +1538,7 @@ pub fn recognize_and_configure(
     let (search_ctx, sources, search_used) = build_search_context(&info);
     let user_prompt = build_prompt(&info, &search_ctx);
     let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
-    let reply = chat_completion(cfg, system, &user_prompt, 4096, 45_000)?;
+    let reply = chat_completion_for_recognition(cfg, system, &user_prompt)?;
     let v = parse_ai_json(&reply)?;
 
     let mut name = v
@@ -1549,8 +1645,12 @@ mod tests {
         let reasoning_only = json!({"choices":[{"message":{"content":null,"reasoning_content":"thinking..."},"finish_reason":"length"}]});
         assert!(extract_content(&reasoning_only).is_none());
         assert_eq!(extract_reasoning(&reasoning_only).as_deref(), Some("thinking..."));
-        let err = empty_reply_error(&reasoning_only);
-        assert!(err.contains("输出被截断") || err.contains("思考过程"));
+        let err = empty_reply_error(&CompletionReply {
+            content: None,
+            reasoning: extract_reasoning(&reasoning_only),
+            finish_reason: "length".into(),
+        });
+        assert!(err.contains("输出被截断"));
     }
 
     #[test]
