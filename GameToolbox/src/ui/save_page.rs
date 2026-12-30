@@ -1,4 +1,4 @@
-//! 「存档」独立标签页：游戏存档列表（封面 / 名称 / 路径 / 勾选记忆）+ 阿里云盘手动一键云同步。
+//! 「存档」独立标签页：游戏存档列表（封面 / 名称 / 路径）+ 阿里云盘单个游戏手动同步（云端无存档自动上传，有存档时询问覆盖方向）。
 //! 添加 / 编辑游戏弹窗：可选游戏安装文件夹交给 AI（OpenAI 兼容接口 + 联网搜索）自动识别存档位置、
 //! 下载封面；同时保留手动填写名称、手动选择存档文件夹、搜索/上传封面。
 //! 云同步只走阿里云盘：扫码登录后自动获取并保存令牌，存档文件直连阿里云盘开放平台接口上传/下载。
@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const TOP_BAR_H: f32 = 46.0;
-const SYNC_BTN_H: f32 = 50.0;
 const CARD_H: f32 = 152.0;
 const CARD_GAP: f32 = 8.0;
 const COVER_H: f32 = 96.0;
@@ -42,7 +41,9 @@ pub(crate) enum SaveAutoMsg {
         result: Result<String, String>,
     },
     Cloud {
-        result: Result<crate::cloud::CloudSyncSummary, String>,
+        idx: usize,
+        name: String,
+        result: Result<crate::cloud::SingleSyncResult, String>,
         auth: crate::cloud::CloudAuth,
     },
 }
@@ -220,6 +221,20 @@ pub(crate) struct CloudLoginModal {
     pub pending_sync: bool,
 }
 
+/// 云存档覆盖确认弹窗：云端有存档且内容与本机不同，让用户选择拉取或上传覆盖。
+pub(crate) struct SaveCloudChoiceModal {
+    pub idx: usize,
+    pub name: String,
+    pub compare: crate::cloud::CloudCompare,
+}
+
+pub(crate) fn is_cloud_choice_item(id: u64) -> bool {
+    matches!(
+        id,
+        ids::SAVE_CLOUD_CANCEL | ids::SAVE_CLOUD_PULL | ids::SAVE_CLOUD_PUSH
+    )
+}
+
 enum CoverJobMode {
     Scrape,
     AppId(String),
@@ -314,14 +329,6 @@ fn icon_button(
     draw_icon(p, icon, rect.center(), 6.0, if enabled { color } else { alpha(color, 90) }, 1.8);
     focus_ring(ui, p, id, rect, 8.0, focused);
     clicked
-}
-
-fn sync_mark(e: &SaveEntry) -> (&'static str, Color32) {
-    if e.sync {
-        ("已勾选 · 参与云同步", BLUE)
-    } else {
-        ("未勾选", TEXT3)
-    }
 }
 
 fn save_card_index_for_focus(id: u64) -> Option<usize> {
@@ -724,8 +731,9 @@ impl App {
                         }
                     }
                 }
-                SaveAutoMsg::Cloud { result, auth } => {
+                SaveAutoMsg::Cloud { idx, name, result, auth } => {
                     self.save_cloud_busy = false;
+                    self.save_cloud_active = None;
                     // 云同步过程中可能自动刷新过令牌：结果无论成败都写回最新凭据
                     let before = crate::cloud::CloudAuth::from_settings(&self.settings);
                     if auth != before {
@@ -733,8 +741,29 @@ impl App {
                         self.settings.save();
                         self.settings_dirty = false;
                     }
-                    let (msg, err) = crate::cloud::format_summary(result);
-                    self.toast(msg, err);
+                    match result {
+                        Ok(crate::cloud::SingleSyncResult::Uploaded) => {
+                            self.toast(format!("已上传云端存档：{}", name), false);
+                        }
+                        Ok(crate::cloud::SingleSyncResult::Downloaded) => {
+                            self.toast(format!("已拉取云端存档：{}", name), false);
+                        }
+                        Ok(crate::cloud::SingleSyncResult::Same) => {
+                            self.toast(format!("云存档已是最新：{}", name), false);
+                        }
+                        Ok(crate::cloud::SingleSyncResult::NeedConfirm(compare)) => {
+                            self.save_cloud_choice = Some(SaveCloudChoiceModal {
+                                idx,
+                                name,
+                                compare,
+                            });
+                            self.nav.reset_base();
+                            self.nav.focus(ids::SAVE_CLOUD_PULL);
+                        }
+                        Err(e) => {
+                            self.toast(format!("{}：{}", name, e), true);
+                        }
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -817,16 +846,20 @@ impl App {
                     auth.user_name.clone()
                 };
                 self.cloud_login = None;
-                self.cloud_pending_sync = false;
+                self.cloud_pending_sync = None;
                 self.nav.reset_base();
-                if self.page == Page::SaveSync {
-                    self.nav.focus(ids::SAVE_SYNC_NOW);
+                if let Some(idx) = pending {
+                    self.nav.focus(ids::save_toggle_id(idx));
+                } else if self.page == Page::SaveSync {
+                    self.nav.focus(ids::SAVE_CLOUD_ACCOUNT);
                 } else {
                     self.nav.focus(ids::SET_CLOUD_LOGIN);
                 }
                 self.toast(format!("已登录阿里云盘：{}", name), false);
-                if pending && self.page == Page::SaveSync {
-                    self.start_cloud_sync(ctx);
+                if let Some(idx) = pending {
+                    if self.page == Page::SaveSync {
+                        self.start_single_sync(ctx, idx);
+                    }
                 }
             }
             Err(e) => {
@@ -844,7 +877,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    pub(super) fn open_cloud_login(&mut self, ctx: &Context, pending_sync: bool) {
+    pub(super) fn open_cloud_login(&mut self, ctx: &Context, pending_sync: Option<usize>) {
         self.native_input.blur();
         let gen = self.cloud_login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.cloud_pending_sync = pending_sync;
@@ -856,7 +889,7 @@ impl App {
             busy: true,
             scanned: false,
             step: 0,
-            pending_sync,
+            pending_sync: pending_sync.is_some(),
         });
         self.nav.reset_base();
         self.nav.focus(ids::CLOUD_LOGIN_RETRY);
@@ -870,18 +903,14 @@ impl App {
     }
 
     pub(super) fn restart_cloud_login(&mut self, ctx: &Context) {
-        let pending = self
-            .cloud_login
-            .as_ref()
-            .map(|m| m.pending_sync)
-            .unwrap_or(false);
+        let pending = self.cloud_pending_sync;
         self.open_cloud_login(ctx, pending);
     }
 
     pub(super) fn close_cloud_login(&mut self, ctx: &Context) {
         self.cloud_login_gen.fetch_add(1, Ordering::SeqCst);
         self.cloud_login = None;
-        self.cloud_pending_sync = false;
+        self.cloud_pending_sync = None;
         self.nav.reset_base();
         if self.page == Page::SaveSync {
             if self
@@ -892,7 +921,7 @@ impl App {
             {
                 self.nav.focus(ids::SAVE_ADD);
             } else {
-                self.nav.focus(ids::SAVE_SYNC_NOW);
+                self.nav.focus(ids::SAVE_CLOUD_ACCOUNT);
             }
         } else {
             self.nav.focus(ids::SET_CLOUD_LOGIN);
@@ -1107,16 +1136,6 @@ impl App {
 
     // ============================================================ 列表操作
 
-    fn toggle_save_sync(&mut self, idx: usize, ctx: &Context) {
-        if let Ok(mut st) = self.save_store.lock() {
-            if let Some(e) = st.entries.get_mut(idx) {
-                e.sync = !e.sync;
-                st.save();
-            }
-        }
-        ctx.request_repaint();
-    }
-
     fn delete_save_entry(&mut self, idx: usize, ctx: &Context) {
         let mut removed: Option<(String, String, Vec<SaveEntry>)> = None;
         if let Ok(mut st) = self.save_store.lock() {
@@ -1275,7 +1294,7 @@ impl App {
         self.ensure_save_covers(&ctx, &entries);
 
         let busy = self.save_cloud_busy;
-        let selected_count = entries.iter().filter(|e| e.sync).count();
+        let active_idx = self.save_cloud_active;
         let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
         let logged_in = auth.is_logged_in();
         let cloud_user = auth.user_name.trim().to_string();
@@ -1285,8 +1304,11 @@ impl App {
             .collect();
         let total_cards = entries.len();
 
-        let modal_open = self.save_game_modal.is_some() || self.cloud_login.is_some();
-        let blocked = modal_open || self.list_scroll.click_blocked(SCROLL_SAVES);
+        let modal_open = self.save_game_modal.is_some()
+            || self.cloud_login.is_some()
+            || self.save_cloud_choice.is_some();
+        let blocked =
+            modal_open || busy || self.list_scroll.click_blocked(SCROLL_SAVES);
         let mut clicks: Vec<u64> = Vec::new();
 
         // ---------- 顶部：阿里云盘账号卡片 + 刷新封面 + 添加 ----------
@@ -1408,12 +1430,12 @@ impl App {
         p.text(
             Pos2::new(body.left() + 2.0, info_y),
             Align2::LEFT_CENTER,
-            format!("本机 {} · 已选 {}", entries.len(), selected_count),
+            format!("本机 {} 个游戏", entries.len()),
             prop(10.2),
             TEXT3,
         );
         let (right, col) = if busy {
-            ("云同步中…".to_string(), BLUE)
+            ("正在同步…".to_string(), BLUE)
         } else if !logged_in {
             ("未登录阿里云盘".to_string(), TEXT3)
         } else {
@@ -1427,46 +1449,9 @@ impl App {
             col,
         );
 
-        // ---------- 底部：阿里云盘一键云同步 ----------
-        let sync_btn = Rect::from_min_size(
-            Pos2::new(body.left(), body.bottom() - SYNC_BTN_H),
-            egui::vec2(cw, SYNC_BTN_H),
-        );
-        let can_sync = selected_count > 0 && !entries.is_empty() && !busy && !modal_open;
-        let sync_label = if busy {
-            "云同步中…".to_string()
-        } else if entries.is_empty() {
-            "选择要同步的游戏".to_string()
-        } else if selected_count == 0 {
-            "勾选要同步的游戏".to_string()
-        } else if !logged_in {
-            format!("扫码登录并同步 {} 个游戏", selected_count)
-        } else {
-            format!("云同步 {} 个游戏", selected_count)
-        };
-        let sync_kind = if can_sync {
-            BtnKind::Primary
-        } else {
-            BtnKind::Soft
-        };
-        let sync_icon = if busy { "clock" } else { "cloud" };
-        if button(
-            ui,
-            &p,
-            &mut self.nav,
-            ids::SAVE_SYNC_NOW,
-            sync_btn,
-            !busy && !modal_open,
-            sync_kind,
-            Some(sync_icon),
-            &sync_label,
-        ) {
-            self.pending_actions.push(ids::SAVE_SYNC_NOW);
-        }
-
         // ---------- 2 列游戏卡片网格 ----------
         let grid_top = top_rect.bottom() + 24.0;
-        let grid_bottom = (sync_btn.top() - 8.0).max(grid_top + 80.0);
+        let grid_bottom = (body.bottom() - 4.0).max(grid_top + 80.0);
         let view = Rect::from_min_max(
             Pos2::new(body.left(), grid_top),
             Pos2::new(body.right() - 10.0, grid_bottom),
@@ -1565,12 +1550,14 @@ impl App {
                     hovered,
                     0.10,
                 );
-                let sel_t = anim_bool(ui.ctx(), Id::new(("save_card_sel", toggle_id)), e.sync, 0.14);
+                let is_active = busy && active_idx == Some(di);
+                let card_enabled = !blocked && !busy;
+                let sel_t = anim_bool(ui.ctx(), Id::new(("save_card_sel", toggle_id)), is_active, 0.14);
                 let fill = mix(mix(CARD2, CARD_HOVER, hover_t), BLUE_BG, 0.60 * sel_t);
                 let stroke = mix(
                     mix(BORDER, BORDER_LIGHT, hover_t),
                     BLUE,
-                    0.60 * sel_t,
+                    0.85 * sel_t,
                 );
                 clipped.rect(cr, Rounding::same(12.0), fill, Stroke::new(1.0_f32, stroke));
 
@@ -1597,14 +1584,15 @@ impl App {
                         1.6,
                     );
                 }
-                // 大号勾选徽标
+                // 云同步徽标：空闲时为云朵，同步中高亮显示
                 let badge = Pos2::new(cover_rect.right() - 16.0, cover_rect.top() + 16.0);
-                if e.sync {
+                if is_active {
                     clipped.circle_filled(badge, 13.0, BLUE);
-                    draw_icon(&clipped, "check", badge, 5.6, Color32::WHITE, 2.0);
+                    draw_icon(&clipped, "cloud", badge, 5.8, Color32::WHITE, 1.8);
                 } else {
                     clipped.circle_filled(badge, 13.0, alpha(CARD, 225));
-                    clipped.circle_stroke(badge, 12.0, Stroke::new(1.5_f32, Color32::from_rgb(0xD5, 0xDB, 0xE5)));
+                    clipped.circle_stroke(badge, 12.0, Stroke::new(1.2_f32, alpha(BORDER_LIGHT, 220)));
+                    draw_icon(&clipped, "cloud", badge, 5.2, alpha(TEXT2, 220), 1.5);
                 }
 
                 // 名称 + 同步状态
@@ -1617,7 +1605,13 @@ impl App {
                     mix(TEXT2, TEXT, sel_t),
                     card_w - 46.0,
                 );
-                let (status, st_col) = sync_mark(e);
+                let (status, st_col) = if is_active {
+                    ("正在同步…", BLUE)
+                } else if !logged_in {
+                    ("点按同步 · 自动上传", TEXT3)
+                } else {
+                    ("点按同步存档", TEXT3)
+                };
                 text_elided(
                     &clipped,
                     Pos2::new(cr.left() + 10.0, cr.top() + 6.0 + COVER_H + 35.0),
@@ -1637,11 +1631,11 @@ impl App {
                     edit_rect,
                     "edit",
                     TEXT2,
-                    !modal_open,
+                    card_enabled,
                 );
                 if edit_clicked {
                     clicks.push(edit_id);
-                } else if resp.clicked() && !blocked {
+                } else if resp.clicked() && card_enabled {
                     nav.focus(toggle_id);
                     clicks.push(toggle_id);
                 }
@@ -1664,37 +1658,42 @@ impl App {
         }
     }
 
-    pub(super) fn start_cloud_sync(&mut self, ctx: &Context) {
+    /// 单个游戏手动同步入口：云端无存档 → 自动上传；云端有存档且不同 → 弹确认框让用户选择覆盖方向。
+    pub(super) fn start_single_sync(&mut self, ctx: &Context, idx: usize) {
         if self.save_cloud_busy {
-            self.toast("正在云同步中，请稍候", false);
+            self.toast("正在同步中，请稍候", false);
             return;
         }
-        let selected = self
+        let entry = self
             .save_store
             .lock()
-            .map(|s| s.entries.iter().filter(|e| e.sync).count())
-            .unwrap_or(0);
-        if selected == 0 {
-            self.toast("请先勾选要同步的游戏", true);
+            .ok()
+            .and_then(|s| s.entries.get(idx).cloned());
+        let Some(entry) = entry else {
+            self.toast("游戏不存在", true);
             ctx.request_repaint();
             return;
-        }
+        };
         let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
         if !auth.is_logged_in() {
-            // 未登录：先扫码，登录成功后自动开始云同步
-            self.open_cloud_login(ctx, true);
+            // 未登录：先扫码，登录成功后自动继续同步这个游戏
+            self.open_cloud_login(ctx, Some(idx));
             return;
         }
         self.save_cloud_busy = true;
-        self.toast(format!("开始云同步（{} 个游戏）…", selected), false);
-        let store = self.save_store.clone();
+        self.save_cloud_active = Some(idx);
+        self.toast(format!("正在同步：{}…", entry.name), false);
+        let (device_id, device_name) = self.device_info();
         self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
             let fallback = auth.clone();
+            let name = entry.name.clone();
             let (result, new_auth) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::cloud::run_cloud_sync(&store, &auth)
+                crate::cloud::sync_single_entry(&entry, &device_id, &device_name, &auth)
             }))
             .unwrap_or_else(|_| (Err("云同步过程异常中断".to_string()), fallback));
             SaveAutoMsg::Cloud {
+                idx,
+                name,
                 result,
                 auth: new_auth,
             }
@@ -1702,15 +1701,278 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn device_info(&self) -> (String, String) {
+        let ok = self.save_store.lock().ok();
+        let id = ok
+            .as_ref()
+            .map(|s| s.device_id.clone())
+            .unwrap_or_default();
+        (id, sync::device_name())
+    }
+
+    pub(super) fn handle_save_cloud_choice_action(&mut self, id: u64, ctx: &Context) {
+        let Some(m) = self.save_cloud_choice.as_ref() else {
+            return;
+        };
+        let idx = m.idx;
+        let name = m.name.clone();
+        let local_empty = m.compare.local_empty;
+        match id {
+            ids::SAVE_CLOUD_CANCEL => self.close_save_cloud_choice(),
+            ids::SAVE_CLOUD_PULL => {
+                self.close_save_cloud_choice();
+                self.start_direction_sync(ctx, idx, name, crate::cloud::SyncDirection::Pull);
+            }
+            ids::SAVE_CLOUD_PUSH if !local_empty => {
+                self.close_save_cloud_choice();
+                self.start_direction_sync(ctx, idx, name, crate::cloud::SyncDirection::Push);
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn close_save_cloud_choice(&mut self) {
+        let idx = self.save_cloud_choice.take().map(|m| m.idx);
+        self.nav.reset_base();
+        if let Some(i) = idx {
+            self.nav.focus(ids::save_toggle_id(i));
+        }
+    }
+
+    fn start_direction_sync(
+        &mut self,
+        ctx: &Context,
+        idx: usize,
+        name: String,
+        dir: crate::cloud::SyncDirection,
+    ) {
+        let entry = self
+            .save_store
+            .lock()
+            .ok()
+            .and_then(|s| s.entries.get(idx).cloned());
+        let Some(entry) = entry else {
+            self.toast("游戏不存在", true);
+            return;
+        };
+        let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
+        self.save_cloud_busy = true;
+        self.save_cloud_active = Some(idx);
+        let verb = match dir {
+            crate::cloud::SyncDirection::Pull => "正在拉取云端存档",
+            crate::cloud::SyncDirection::Push => "正在上传本机存档",
+        };
+        self.toast(format!("{}：{}…", verb, name), false);
+        let (device_id, device_name) = self.device_info();
+        self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
+            let fallback = auth.clone();
+            let (result, new_auth) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::cloud::sync_entry_direction(&entry, &device_id, &device_name, &auth, dir)
+            }))
+            .unwrap_or_else(|_| (Err("云同步过程异常中断".to_string()), fallback));
+            SaveAutoMsg::Cloud {
+                idx,
+                name,
+                result,
+                auth: new_auth,
+            }
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn draw_save_cloud_choice_modal(
+        &mut self,
+        _ui: &mut Ui,
+        ctx: &Context,
+        area: Rect,
+    ) {
+        let Some(m) = self.save_cloud_choice.as_ref() else {
+            return;
+        };
+        let name = m.name.clone();
+        let cmp = m.compare.clone();
+        let t = if animations_enabled() && self.modal_kind == 13 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card_w = (area.width() - 24.0).clamp(276.0, 332.0);
+        let card_h = (area.height() - 20.0).clamp(300.0, 340.0);
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(card_w, card_h),
+        );
+        let btn_w = card_w - 32.0;
+        let btn_h = 42.0f32;
+        let cancel_rect = Rect::from_min_size(
+            Pos2::new(card.left() + 16.0, card.bottom() - 52.0),
+            egui::vec2(btn_w, btn_h),
+        );
+        let push_rect = Rect::from_min_size(
+            Pos2::new(card.left() + 16.0, card.bottom() - 102.0),
+            egui::vec2(btn_w, btn_h),
+        );
+        let pull_rect = Rect::from_min_size(
+            Pos2::new(card.left() + 16.0, card.bottom() - 152.0),
+            egui::vec2(btn_w, btn_h),
+        );
+        let mut clicks: Vec<u64> = Vec::new();
+        let nav = &mut self.nav;
+
+        egui::Area::new(Id::new("save_cloud_choice_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(area.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(area.size());
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    area,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
+                );
+                let _ = ui.interact(area, Id::new(0x3AFF_FFF8u64), Sense::click());
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
+
+                p.text(
+                    Pos2::new(card.left() + 18.0, card.top() + 24.0),
+                    Align2::LEFT_CENTER,
+                    "覆盖存档？",
+                    bold(15.5),
+                    TEXT,
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(card.left() + 18.0, card.top() + 46.0),
+                    Align2::LEFT_CENTER,
+                    &name,
+                    prop(10.4),
+                    TEXT3,
+                    card_w - 36.0,
+                );
+
+                let box_w = card_w - 32.0;
+                let local_box = Rect::from_min_size(
+                    Pos2::new(card.left() + 16.0, card.top() + 62.0),
+                    egui::vec2(box_w, 46.0),
+                );
+                let cloud_box = Rect::from_min_size(
+                    Pos2::new(card.left() + 16.0, card.top() + 114.0),
+                    egui::vec2(box_w, 46.0),
+                );
+                let rows = [
+                    (
+                        local_box,
+                        "本机存档时间",
+                        if cmp.local_empty {
+                            "本机没有存档".to_string()
+                        } else {
+                            crate::cloud::format_local_time_ms(cmp.local_mtime_ms)
+                        },
+                        if cmp.local_empty { AMBER } else { TEXT },
+                    ),
+                    (
+                        cloud_box,
+                        "云端存档时间",
+                        crate::cloud::format_local_time_ms(if cmp.cloud_mtime_ms > 0 {
+                            cmp.cloud_mtime_ms
+                        } else {
+                            cmp.cloud_updated_at_ms
+                        }),
+                        BLUE,
+                    ),
+                ];
+                for (r, label, value, col) in rows {
+                    p.rect(r, Rounding::same(8.0), CARD2, Stroke::new(1.0_f32, BORDER));
+                    p.text(
+                        Pos2::new(r.left() + 12.0, r.top() + 13.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        prop(9.2),
+                        TEXT3,
+                    );
+                    text_elided(
+                        &p,
+                        Pos2::new(r.left() + 12.0, r.top() + 31.0),
+                        Align2::LEFT_CENTER,
+                        &value,
+                        bold(12.2),
+                        col,
+                        box_w - 24.0,
+                    );
+                }
+                let cloud_note = if cmp.cloud_device.is_empty() {
+                    "请选择覆盖方向（覆盖后不可撤销）".to_string()
+                } else {
+                    format!("云端来自 {} · 覆盖后不可撤销", cmp.cloud_device)
+                };
+                text_elided(
+                    &p,
+                    Pos2::new(card.left() + 16.0, card.top() + 177.0),
+                    Align2::LEFT_CENTER,
+                    &cloud_note,
+                    prop(9.2),
+                    TEXT3,
+                    box_w,
+                );
+
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_CLOUD_PULL,
+                    pull_rect,
+                    true,
+                    BtnKind::Primary,
+                    Some("download"),
+                    "拉取云端覆盖本机",
+                ) {
+                    clicks.push(ids::SAVE_CLOUD_PULL);
+                }
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_CLOUD_PUSH,
+                    push_rect,
+                    !cmp.local_empty,
+                    BtnKind::Soft,
+                    Some("cloud"),
+                    "上传本机覆盖云端",
+                ) {
+                    clicks.push(ids::SAVE_CLOUD_PUSH);
+                }
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_CLOUD_CANCEL,
+                    cancel_rect,
+                    true,
+                    BtnKind::Ghost,
+                    None,
+                    "取消",
+                ) {
+                    clicks.push(ids::SAVE_CLOUD_CANCEL);
+                }
+            });
+
+        for cid in clicks {
+            self.pending_actions.push(cid);
+        }
+    }
+
     pub(super) fn handle_save_page_action(&mut self, id: u64, ctx: &Context) {
         match id {
             ids::SAVE_ADD => self.open_add_game_modal(ctx),
-            ids::SAVE_SYNC_NOW => self.start_cloud_sync(ctx),
-            ids::SAVE_CLOUD_ACCOUNT => self.open_cloud_login(ctx, false),
+            ids::SAVE_CLOUD_ACCOUNT => self.open_cloud_login(ctx, None),
             ids::SAVE_REFRESH => self.refresh_save_page(ctx),
             _ => {
                 if let Some(idx) = ids::save_toggle_idx(id) {
-                    self.toggle_save_sync(idx, ctx);
+                    self.start_single_sync(ctx, idx);
                 } else if let Some(idx) = ids::save_row_edit_idx(id) {
                     self.open_edit_game_modal(idx, ctx);
                 } else if let Some(idx) = ids::save_row_del_idx(id) {

@@ -1,9 +1,9 @@
 {
-  "version": "0.19.3",
+  "version": "0.20.0",
   "asset": "GameToolbox.exe",
-  "sha256": "19addf74782ab15673a3eb366bc1420d1a4e192890af2f7e865784801dea1979",
-  "size": 4570624,
-  "tag": "v0.19.3",
-  "notes": "修复扫码确认后卡住：换令牌回调改用会话号 sid，失败立即提示并缩短登录超时，WinINet POST/PUT 自动补 Content-Length；扫码弹窗新增三段进度条与已扫码/确认/换取令牌/读取云盘信息状态提示；设置页软件更新新增下载进度条、百分比与大小显示。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.3"
+  "sha256": "6bdb43199017c644e1bffea47272368bad077e9e8b8627897c480057a217761f",
+  "size": 4584960,
+  "tag": "v0.20.0",
+  "notes": "云存档改为单个游戏手动同步：移除批量勾选与底部同步按钮，点按游戏卡片即同步；云端没有存档自动上传，已有存档且内容不同时弹出确认框显示本地 / 云端存档时间与来源设备，由用户选择拉取云端覆盖本机或上传本机覆盖云端；内容一致提示已是最新；未登录时点卡片扫码成功后自动继续同步该游戏。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.0"
 }

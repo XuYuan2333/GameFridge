@@ -137,7 +137,6 @@ pub mod ids {
     pub const MACRO_FPS_PRESET_BASE: u64 = 0x3C00_0000;
     pub const SET_DISPLAY_BASE: u64 = 0x5400_0000;
     pub const SAVE_ADD: u64 = 110;
-    pub const SAVE_SYNC_NOW: u64 = 102;
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
@@ -159,6 +158,9 @@ pub mod ids {
     pub const CLOUD_LOGIN_RETRY: u64 = 148;
     pub const SET_CLOUD_LOGIN: u64 = 149;
     pub const SET_CLOUD_LOGOUT: u64 = 150;
+    pub const SAVE_CLOUD_CANCEL: u64 = 151;
+    pub const SAVE_CLOUD_PULL: u64 = 152;
+    pub const SAVE_CLOUD_PUSH: u64 = 153;
 
     pub fn save_toggle_id(idx: usize) -> u64 {
         SAVE_TOGGLE_BASE + idx as u64
@@ -521,13 +523,17 @@ pub struct App {
     pub save_auto_tx: mpsc::Sender<save_page::SaveAutoMsg>,
     pub save_auto_rx: mpsc::Receiver<save_page::SaveAutoMsg>,
     pub save_cloud_busy: bool,
+    /// 正在同步的游戏索引（卡片高亮用）
+    pub save_cloud_active: Option<usize>,
+    /// 云端有存档且内容不同时的覆盖确认弹窗
+    pub save_cloud_choice: Option<save_page::SaveCloudChoiceModal>,
     /// 阿里云盘扫码登录弹窗 + 后台二维码轮询通道
     pub cloud_login: Option<save_page::CloudLoginModal>,
     pub cloud_login_tx: mpsc::Sender<save_page::CloudLoginMsg>,
     pub cloud_login_rx: mpsc::Receiver<save_page::CloudLoginMsg>,
     /// 登录会话代号：关闭 / 重新生成时递增，旧后台线程看到后自动退出
     pub cloud_login_gen: Arc<AtomicU64>,
-    pub cloud_pending_sync: bool,
+    pub cloud_pending_sync: Option<usize>,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
@@ -710,11 +716,13 @@ impl App {
             save_auto_tx,
             save_auto_rx,
             save_cloud_busy: false,
+            save_cloud_active: None,
+            save_cloud_choice: None,
             cloud_login: None,
             cloud_login_tx,
             cloud_login_rx,
             cloud_login_gen: Arc::new(AtomicU64::new(0)),
-            cloud_pending_sync: false,
+            cloud_pending_sync: None,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
             native_input: native_input::NativeInput::new(hwnd),
@@ -983,7 +991,9 @@ impl App {
         self.save_sync_scroll = 0.0;
         self.cloud_login_gen.fetch_add(1, Ordering::SeqCst);
         self.cloud_login = None;
-        self.cloud_pending_sync = false;
+        self.save_cloud_choice = None;
+        self.save_cloud_active = None;
+        self.cloud_pending_sync = None;
         self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
@@ -1328,7 +1338,10 @@ impl App {
                 }
             }
             Page::SaveSync => {
-                if self.save_game_modal.is_none() && self.cloud_login.is_none() {
+                if self.save_game_modal.is_none()
+                    && self.cloud_login.is_none()
+                    && self.save_cloud_choice.is_none()
+                {
                     match self.nav.current() {
                         Some(id) if ids::save_row_edit_idx(id).is_some() => {
                             if let Some(i) = ids::save_row_edit_idx(id) {
@@ -1991,6 +2004,27 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 云存档覆盖确认弹窗：方向键在按钮间移动，A 触发，B 取消
+        if self.save_cloud_choice.is_some() {
+            match ia {
+                InputAction::Dir(d) => {
+                    if self.nav.navigate_filtered(d, save_page::is_cloud_choice_item) {
+                        ctx.request_repaint();
+                    }
+                }
+                InputAction::Accept => {
+                    if let Some(id) = self.nav.current() {
+                        self.handle_save_cloud_choice_action(id, ctx);
+                    }
+                }
+                InputAction::Back => {
+                    self.close_save_cloud_choice();
+                    ctx.request_repaint();
+                }
+                _ => {}
+            }
+            return;
+        }
         // 阿里云盘扫码登录弹窗：方向键在按钮间移动，A 刷新 / 关闭，B 取消
         if self.cloud_login.is_some() {
             match ia {
@@ -2191,6 +2225,12 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
+        // 云存档覆盖确认弹窗：B / Esc 取消
+        if self.save_cloud_choice.is_some() {
+            self.close_save_cloud_choice();
+            ctx.request_repaint();
+            return;
+        }
         // 阿里云盘扫码登录弹窗：B / Esc 取消
         if self.cloud_login.is_some() {
             self.close_cloud_login(ctx);
@@ -2303,6 +2343,14 @@ impl App {
 
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
+            return;
+        }
+        // ---- 云存档覆盖确认弹窗：只拦截 Esc 取消 ----
+        if self.save_cloud_choice.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.close_save_cloud_choice();
+                ctx.request_repaint();
+            }
             return;
         }
         // ---- 阿里云盘扫码登录弹窗：只拦截 Esc 关闭 ----
@@ -2613,6 +2661,12 @@ impl App {
         if self.sleep_active {
             return;
         }
+        // 云存档覆盖确认弹窗打开时：只响应弹窗内控件，屏蔽底层页面
+        if self.save_cloud_choice.is_some() {
+            self.handle_save_cloud_choice_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
         // 阿里云盘扫码登录弹窗打开时：只响应弹窗内控件，屏蔽底层页面
         if self.cloud_login.is_some() {
             self.handle_cloud_login_action(id, ctx);
@@ -2663,10 +2717,9 @@ impl App {
             ids::NAV_PROCESS => self.goto(Page::Process),
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SAVE => self.goto(Page::SaveSync),
-            ids::SAVE_ADD
-            | ids::SAVE_SYNC_NOW
-            | ids::SAVE_CLOUD_ACCOUNT
-            | ids::SAVE_REFRESH => self.handle_save_page_action(id, ctx),
+            ids::SAVE_ADD | ids::SAVE_CLOUD_ACCOUNT | ids::SAVE_REFRESH => {
+                self.handle_save_page_action(id, ctx)
+            }
             _ if ids::save_toggle_idx(id).is_some()
                 || ids::save_row_edit_idx(id).is_some()
                 || ids::save_row_del_idx(id).is_some() =>
@@ -2845,7 +2898,7 @@ impl App {
             }
             ids::SET_CLOUD_LOGIN => {
                 self.native_input.blur();
-                self.open_cloud_login(ctx, false);
+                self.open_cloud_login(ctx, None);
             }
             ids::SET_CLOUD_LOGOUT => {
                 self.native_input.blur();
@@ -2997,6 +3050,9 @@ impl App {
         }
         if self.cloud_login.is_some() {
             self.draw_cloud_login_modal(ui, ctx, content);
+        }
+        if self.save_cloud_choice.is_some() {
+            self.draw_save_cloud_choice_modal(ui, ctx, content);
         }
     }
 
@@ -3481,6 +3537,7 @@ impl App {
                 || self.fridge.busy
                 || self.save_cloud_busy
                 || self.cloud_login.is_some()
+                || self.save_cloud_choice.is_some()
                 || self.sleep_after_freeze
                 || self.macro_running > 0;
             let hidden_delay = if self.sleep_after_freeze || self.macro_running > 0 {
@@ -3502,7 +3559,9 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.cloud_login.is_some() {
+        let mk = if self.save_cloud_choice.is_some() {
+            13
+        } else if self.cloud_login.is_some() {
             12
         } else if self.save_game_modal.is_some() {
             11
@@ -3596,6 +3655,7 @@ impl App {
             || self.process_search_modal
             || self.save_game_modal.is_some()
             || self.cloud_login.is_some()
+            || self.save_cloud_choice.is_some()
             || self.native_input.is_active()
             || self.save_cloud_busy
             || self
@@ -3616,6 +3676,7 @@ impl App {
             || self.process_search_modal
             || self.save_game_modal.is_some()
             || self.cloud_login.is_some()
+            || self.save_cloud_choice.is_some()
         {
             60
         } else if self.sleep_after_freeze || self.native_input.is_active() {

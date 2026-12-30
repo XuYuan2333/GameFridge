@@ -10,14 +10,13 @@
 //! - 内容一致直接判定已是最新；不同则最后修改时间较新的一方覆盖较旧一方（时间相同按摘要决定，保证收敛）。
 use crate::native;
 use crate::store::Settings;
-use crate::sync::{self, FileMeta, LocalFile, SaveEntry, SaveKind, SaveStore};
+use crate::sync::{self, FileMeta, LocalFile, SaveEntry, SaveKind};
 use crate::updater::{sha256_bytes_hex, sha256_file_hex, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const API_PRIMARY: &str = "https://openapi.alipan.com";
@@ -774,44 +773,61 @@ pub struct CloudManifest {
     pub files: Vec<CloudFile>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CloudSyncSummary {
-    pub uploaded: usize,
-    pub downloaded: usize,
-    pub same: usize,
-    pub failed: usize,
-    pub first_error: Option<String>,
+/// 云端与本机存档均存在但内容不同：返回双方时间，交给界面让用户决定覆盖方向。
+#[derive(Clone, Debug)]
+pub struct CloudCompare {
+    pub local_empty: bool,
+    pub local_mtime_ms: u64,
+    pub cloud_mtime_ms: u64,
+    pub cloud_updated_at_ms: u64,
+    pub cloud_device: String,
 }
 
-pub fn format_summary(res: Result<CloudSyncSummary, String>) -> (String, bool) {
-    match res {
-        Err(e) => (format!("云同步失败：{}", e), true),
-        Ok(s) => {
-            if s.failed > 0 {
-                if s.uploaded + s.downloaded > 0 {
-                    (
-                        format!(
-                            "云同步部分完成：上传 {}，下载 {}，{} 项失败",
-                            s.uploaded, s.downloaded, s.failed
-                        ),
-                        true,
-                    )
-                } else {
-                    (
-                        format!("云同步失败：{}", s.first_error.unwrap_or_else(|| "未知错误".into())),
-                        true,
-                    )
-                }
-            } else if s.uploaded + s.downloaded == 0 {
-                ("云存档已是最新".to_string(), false)
-            } else {
-                let mut t = format!("云同步完成：上传 {}，下载 {}", s.uploaded, s.downloaded);
-                if s.same > 0 {
-                    t.push_str(&format!("，{} 个已是最新", s.same));
-                }
-                (t, false)
-            }
+#[derive(Clone, Debug)]
+pub enum SingleSyncResult {
+    Uploaded,
+    Downloaded,
+    Same,
+    NeedConfirm(CloudCompare),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncDirection {
+    Pull,
+    Push,
+}
+
+/// 把毫秒时间戳格式化为本地时间 `YYYY-MM-DD HH:MM`。
+pub fn format_local_time_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "未知".into();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let ticks = ms
+            .saturating_add(11_644_473_600_000)
+            .saturating_mul(10_000);
+        let ft = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        unsafe {
+            let _ = FileTimeToSystemTime(&ft, &mut utc);
+            let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
         }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = ms / 1000;
+        format!("ts:{}", secs)
     }
 }
 
@@ -1216,118 +1232,148 @@ fn download_snapshot(
     res
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Uploaded,
-    Downloaded,
-    Same,
+fn compare_info(scan: &LocalScan, m: &CloudManifest) -> CloudCompare {
+    CloudCompare {
+        local_empty: scan.cloud_files.is_empty(),
+        local_mtime_ms: scan.latest_mtime_ms,
+        cloud_mtime_ms: m.latest_mtime_ms,
+        cloud_updated_at_ms: m.updated_at_ms,
+        cloud_device: m.device.clone(),
+    }
 }
 
-fn sync_entry(
+fn push_snapshot(
     client: &mut CloudClient,
+    entry: &SaveEntry,
+    scan: &LocalScan,
+    key: &str,
+    remote_manifest: Option<&CloudManifest>,
+    device_id: &str,
+    device_name: &str,
+) -> Result<(), String> {
+    let local_appid = sync::sanitize_appid(&entry.appid);
+    let appid = if local_appid.is_empty() {
+        remote_manifest
+            .map(|m| sync::sanitize_appid(&m.appid))
+            .unwrap_or_default()
+    } else {
+        local_appid
+    };
+    upload_snapshot(client, entry, scan, key, device_id, device_name, &appid)
+}
+
+/// 单个游戏同步：云端没有该游戏的存档 → 自动上传本机存档；云端有存档 → 不自动覆盖，
+/// 内容相同判「已是最新」，不同则返回双方时间让界面询问用户是否覆盖。
+/// 同时返回可能刷新过的登录凭据（调用方需要写回 settings.json）。
+pub fn sync_single_entry(
     entry: &SaveEntry,
     device_id: &str,
     device_name: &str,
-) -> Result<Outcome, String> {
-    let scan = scan_local(entry)?;
-    let remote = find_remote(client, entry)?;
-    if let Some((_, _, m)) = &remote {
-        if m.kind != entry.kind {
-            return Err("云端与本机存档类型不一致".into());
-        }
-    }
-    if scan.cloud_files.is_empty() {
-        if let Some((key, snap, m)) = remote {
-            download_snapshot(client, entry, &key, &snap, &m)?;
-            return Ok(Outcome::Downloaded);
-        }
-        return Err("本机存档为空".into());
-    }
-    match remote {
-        None => {
-            let key = game_keys(entry)
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "game_empty".to_string());
-            let appid = sync::sanitize_appid(&entry.appid);
-            upload_snapshot(client, entry, &scan, &key, device_id, device_name, &appid)?;
-            Ok(Outcome::Uploaded)
-        }
-        Some((key, snap, m)) => {
-            if scan.digest == m.digest {
-                return Ok(Outcome::Same);
-            }
-            let upload = if scan.latest_mtime_ms != m.latest_mtime_ms {
-                scan.latest_mtime_ms > m.latest_mtime_ms
-            } else {
-                scan.digest > m.digest
-            };
-            if upload {
-                // 本机手动条目可能缺少 AppID：沿用远端清单里的 AppID，避免覆盖后丢失
-                let local_appid = sync::sanitize_appid(&entry.appid);
-                let appid = if local_appid.is_empty() {
-                    sync::sanitize_appid(&m.appid)
-                } else {
-                    local_appid
-                };
-                upload_snapshot(client, entry, &scan, &key, device_id, device_name, &appid)?;
-                Ok(Outcome::Uploaded)
-            } else {
-                download_snapshot(client, entry, &key, &snap, &m)?;
-                Ok(Outcome::Downloaded)
-            }
-        }
-    }
-}
-
-/// 手动一键云同步：只处理 `save = true` 且本地路径非空的条目。
-/// 同时返回可能刷新过的登录凭据（调用方需要写回 settings.json）。
-pub fn run_cloud_sync(
-    store: &Arc<Mutex<SaveStore>>,
     auth: &CloudAuth,
-) -> (Result<CloudSyncSummary, String>, CloudAuth) {
+) -> (Result<SingleSyncResult, String>, CloudAuth) {
     let mut client = CloudClient::new(auth.clone());
-    let res = (|| -> Result<CloudSyncSummary, String> {
+    let res = (|| -> Result<SingleSyncResult, String> {
         if !auth.is_logged_in() {
             return Err("请先扫码登录阿里云盘".into());
         }
-        let (selected, device_id, device_name) = {
-            let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-            let sel: Vec<SaveEntry> = st
-                .entries
-                .iter()
-                .filter(|e| e.sync && !e.name.trim().is_empty() && !e.path.trim().is_empty())
-                .cloned()
-                .collect();
-            (sel, st.device_id.clone(), sync::device_name())
-        };
-        if selected.is_empty() {
-            return Err("请先勾选要同步的游戏".into());
-        }
-        client.ensure_ready()?;
-        client.ensure_dir(&[ROOT_DIR, SAVES_DIR])?;
-        let mut summary = CloudSyncSummary::default();
-        for entry in &selected {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sync_entry(&mut client, entry, &device_id, &device_name)
-            }))
-            .unwrap_or_else(|_| Err("云同步过程异常中断".to_string()));
-            match res {
-                Ok(Outcome::Uploaded) => summary.uploaded += 1,
-                Ok(Outcome::Downloaded) => summary.downloaded += 1,
-                Ok(Outcome::Same) => summary.same += 1,
-                Err(e) => {
-                    summary.failed += 1;
-                    if summary.first_error.is_none() {
-                        summary.first_error = Some(format!("{}：{}", entry.name, e));
-                    }
-                }
+        let scan = scan_local(entry)?;
+        let remote = find_remote(&mut client, entry)?;
+        if let Some((_, _, m)) = &remote {
+            if m.kind != entry.kind {
+                return Err("云端与本机存档类型不一致".into());
             }
         }
-        Ok(summary)
+        match remote {
+            None => {
+                if scan.cloud_files.is_empty() {
+                    return Err("本机存档为空，无法上传".into());
+                }
+                let key = game_keys(entry)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "game_empty".to_string());
+                push_snapshot(&mut client, entry, &scan, &key, None, device_id, device_name)?;
+                Ok(SingleSyncResult::Uploaded)
+            }
+            Some((_, _, m)) => {
+                if scan.cloud_files.is_empty() {
+                    return Ok(SingleSyncResult::NeedConfirm(compare_info(&scan, &m)));
+                }
+                if scan.digest == m.digest {
+                    return Ok(SingleSyncResult::Same);
+                }
+                Ok(SingleSyncResult::NeedConfirm(compare_info(&scan, &m)))
+            }
+        }
     })();
-    let new_auth = client.auth.clone();
-    (res, new_auth)
+    (res, client.auth.clone())
+}
+
+/// 用户在覆盖确认弹窗中选择方向后强制执行：Pull 拉取云端覆盖本机，Push 上传本机覆盖云端。
+pub fn sync_entry_direction(
+    entry: &SaveEntry,
+    device_id: &str,
+    device_name: &str,
+    auth: &CloudAuth,
+    direction: SyncDirection,
+) -> (Result<SingleSyncResult, String>, CloudAuth) {
+    let mut client = CloudClient::new(auth.clone());
+    let res = (|| -> Result<SingleSyncResult, String> {
+        if !auth.is_logged_in() {
+            return Err("请先扫码登录阿里云盘".into());
+        }
+        let scan = scan_local(entry)?;
+        let remote = find_remote(&mut client, entry)?;
+        if let Some((_, _, m)) = &remote {
+            if m.kind != entry.kind {
+                return Err("云端与本机存档类型不一致".into());
+            }
+        }
+        match direction {
+            SyncDirection::Pull => {
+                let Some((key, snap, m)) = remote else {
+                    return Err("云端没有该游戏的存档，无法拉取".into());
+                };
+                download_snapshot(&mut client, entry, &key, &snap, &m)?;
+                Ok(SingleSyncResult::Downloaded)
+            }
+            SyncDirection::Push => {
+                if scan.cloud_files.is_empty() {
+                    return Err("本机存档为空，无法上传".into());
+                }
+                match remote {
+                    Some((key, _, m)) => {
+                        push_snapshot(
+                            &mut client,
+                            entry,
+                            &scan,
+                            &key,
+                            Some(&m),
+                            device_id,
+                            device_name,
+                        )?;
+                    }
+                    None => {
+                        let key = game_keys(entry)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "game_empty".to_string());
+                        push_snapshot(
+                            &mut client,
+                            entry,
+                            &scan,
+                            &key,
+                            None,
+                            device_id,
+                            device_name,
+                        )?;
+                    }
+                }
+                Ok(SingleSyncResult::Uploaded)
+            }
+        }
+    })();
+    (res, client.auth.clone())
 }
 
 // ============================================================ 编码工具 ============================================================
