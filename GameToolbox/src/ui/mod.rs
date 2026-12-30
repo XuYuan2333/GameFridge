@@ -22,7 +22,7 @@ use egui::{
     Align2, Color32, Context, Event, Id, Key, Modifiers, Order, Pos2, Rect, Rounding, Sense,
     Stroke, Ui, ViewportCommand,
 };
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::*;
@@ -138,7 +138,6 @@ pub mod ids {
     pub const SET_DISPLAY_BASE: u64 = 0x5400_0000;
     pub const SAVE_ADD: u64 = 110;
     pub const SAVE_SYNC_NOW: u64 = 102;
-    pub const SAVE_PEER_SELECT: u64 = 117;
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
@@ -155,16 +154,11 @@ pub mod ids {
     pub const SET_AI_TEST: u64 = 131;
     pub const SAVE_EDIT_AI: u64 = 135;
     pub const SAVE_EDIT_PICK_GAME_DIR: u64 = 136;
-    pub const SAVE_CLOUD_SYNC: u64 = 137;
-    pub const SET_CLOUD_TEST: u64 = 140;
-    pub const SAVE_REMOTE_JOIN_BASE: u64 = 0x5E00_0000;
-
-    pub fn save_remote_join_id(idx: usize) -> u64 {
-        SAVE_REMOTE_JOIN_BASE + idx as u64
-    }
-    pub fn save_remote_join_idx(id: u64) -> Option<usize> {
-        dyn_off(id, SAVE_REMOTE_JOIN_BASE)
-    }
+    pub const SAVE_CLOUD_ACCOUNT: u64 = 146;
+    pub const CLOUD_LOGIN_CLOSE: u64 = 147;
+    pub const CLOUD_LOGIN_RETRY: u64 = 148;
+    pub const SET_CLOUD_LOGIN: u64 = 149;
+    pub const SET_CLOUD_LOGOUT: u64 = 150;
 
     pub fn save_toggle_id(idx: usize) -> u64 {
         SAVE_TOGGLE_BASE + idx as u64
@@ -511,13 +505,10 @@ pub struct App {
     // 自动更新（读取 GitHub latest.json / 下载 Release / 重启替换）
     pub updater: crate::updater::Updater,
 
-    // 局域网存档同步（共享 saves.json 数据 + 发现/手动一键同步服务）
+    // 通用存档（共享 saves.json 数据）+ 阿里云盘手动一键云同步
     pub save_store: Arc<Mutex<crate::sync::SaveStore>>,
-    pub sync: crate::sync::SyncService,
     /// 「存档」页列表滚动偏移
     pub save_sync_scroll: f32,
-    /// 当前在线设备 id 顺序（与设置里的选择同步）
-    pub save_peer_ids: Vec<String>,
     /// 添加 / 编辑游戏弹窗
     pub save_game_modal: Option<save_page::SaveGameModal>,
     /// 封面纹理缓存（key = 本地 .rgba 缓存路径；None = 解码失败占位）
@@ -529,13 +520,14 @@ pub struct App {
     /// 存档页后台任务：自动识别本机游戏 / 拉取对端清单 / 列表封面队列 / 加入对方游戏
     pub save_auto_tx: mpsc::Sender<save_page::SaveAutoMsg>,
     pub save_auto_rx: mpsc::Receiver<save_page::SaveAutoMsg>,
-    pub save_join_busy: Option<String>,
-    pub save_remote: Vec<crate::sync::RemoteSaveInfo>,
-    pub save_remote_peer: String,
-    pub save_remote_busy: bool,
-    pub save_remote_err: String,
-    pub save_remote_seq: u64,
     pub save_cloud_busy: bool,
+    /// 阿里云盘扫码登录弹窗 + 后台二维码轮询通道
+    pub cloud_login: Option<save_page::CloudLoginModal>,
+    pub cloud_login_tx: mpsc::Sender<save_page::CloudLoginMsg>,
+    pub cloud_login_rx: mpsc::Receiver<save_page::CloudLoginMsg>,
+    /// 登录会话代号：关闭 / 重新生成时递增，旧后台线程看到后自动退出
+    pub cloud_login_gen: Arc<AtomicU64>,
+    pub cloud_pending_sync: bool,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
@@ -545,11 +537,6 @@ pub struct App {
     pub ai_test_msg: Option<(String, bool)>,
     ai_test_tx: mpsc::Sender<Result<String, String>>,
     ai_test_rx: mpsc::Receiver<Result<String, String>>,
-    /// WebDAV 云存档测试连接后台状态
-    pub cloud_test_busy: bool,
-    pub cloud_test_msg: Option<(String, bool)>,
-    cloud_test_tx: mpsc::Sender<Result<String, String>>,
-    cloud_test_rx: mpsc::Receiver<Result<String, String>>,
     /// 延迟保存设置（AI 输入框打字时避免每次按键都写文件）
     pub settings_dirty: bool,
     last_settings_save: Instant,
@@ -629,11 +616,10 @@ impl App {
             drop(st);
             crate::cover::gc_unreferenced(&keep);
         }
-        let sync = crate::sync::SyncService::new(save_store.clone());
         let (save_bg_tx, save_bg_rx) = mpsc::channel::<save_page::SaveBgMsg>();
         let (save_auto_tx, save_auto_rx) = mpsc::channel::<save_page::SaveAutoMsg>();
+        let (cloud_login_tx, cloud_login_rx) = mpsc::channel::<save_page::CloudLoginMsg>();
         let (ai_test_tx, ai_test_rx) = mpsc::channel::<Result<String, String>>();
-        let (cloud_test_tx, cloud_test_rx) = mpsc::channel::<Result<String, String>>();
 
         Self {
             settings,
@@ -715,9 +701,7 @@ impl App {
             pending_dpi_reapply: false,
             updater: crate::updater::Updater::new(),
             save_store,
-            sync,
             save_sync_scroll: 0.0,
-            save_peer_ids: Vec::new(),
             save_game_modal: None,
             save_cover_tex: std::collections::HashMap::new(),
             save_bg_tx,
@@ -725,13 +709,12 @@ impl App {
             save_bg_seq: 0,
             save_auto_tx,
             save_auto_rx,
-            save_join_busy: None,
-            save_remote: Vec::new(),
-            save_remote_peer: String::new(),
-            save_remote_busy: false,
-            save_remote_err: String::new(),
-            save_remote_seq: 0,
             save_cloud_busy: false,
+            cloud_login: None,
+            cloud_login_tx,
+            cloud_login_rx,
+            cloud_login_gen: Arc::new(AtomicU64::new(0)),
+            cloud_pending_sync: false,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
             native_input: native_input::NativeInput::new(hwnd),
@@ -739,10 +722,6 @@ impl App {
             ai_test_msg: None,
             ai_test_tx,
             ai_test_rx,
-            cloud_test_busy: false,
-            cloud_test_msg: None,
-            cloud_test_tx,
-            cloud_test_rx,
             settings_dirty: false,
             last_settings_save: Instant::now(),
             freeze_rect: None,
@@ -1002,7 +981,9 @@ impl App {
         self.process_focus_pending = false;
         self.save_game_modal = None;
         self.save_sync_scroll = 0.0;
-        self.save_remote_peer.clear();
+        self.cloud_login_gen.fetch_add(1, Ordering::SeqCst);
+        self.cloud_login = None;
+        self.cloud_pending_sync = false;
         self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
         // 收起时取消正在进行的录制，避免热键一直处于暂停状态
         if self.recording.is_some() {
@@ -1347,7 +1328,7 @@ impl App {
                 }
             }
             Page::SaveSync => {
-                if self.save_game_modal.is_none() {
+                if self.save_game_modal.is_none() && self.cloud_login.is_none() {
                     match self.nav.current() {
                         Some(id) if ids::save_row_edit_idx(id).is_some() => {
                             if let Some(i) = ids::save_row_edit_idx(id) {
@@ -1357,11 +1338,6 @@ impl App {
                         Some(id) if ids::save_toggle_idx(id).is_some() => {
                             if let Some(i) = ids::save_toggle_idx(id) {
                                 self.open_edit_game_modal(i, ctx);
-                            }
-                        }
-                        Some(id) if ids::save_remote_join_idx(id).is_some() => {
-                            if let Some(j) = ids::save_remote_join_idx(id) {
-                                self.start_join_remote(j, ctx);
                             }
                         }
                         _ => {}
@@ -1835,35 +1811,12 @@ impl App {
             }
             ctx.request_repaint();
         }
-        // ---- WebDAV 云存档测试连接结果 ----
-        while let Ok(res) = self.cloud_test_rx.try_recv() {
-            self.cloud_test_busy = false;
-            match res {
-                Ok(msg) => {
-                    self.cloud_test_msg = Some((msg.clone(), false));
-                    self.toast(format!("云存档：{}", msg), false);
-                }
-                Err(e) => {
-                    self.cloud_test_msg = Some((e.clone(), true));
-                    self.toast(format!("云存档连接失败：{}", e), true);
-                }
-            }
-            ctx.request_repaint();
-        }
         // ---- 存档弹窗后台任务：封面刮削 / 搜索 / AI 识别存档位置 ----
         self.poll_save_bg(ctx);
-        // ---- 存档页后台任务：自动识别本机游戏 / 对端清单 / 封面队列 ----
+        // ---- 存档页后台任务：列表封面队列 / 阿里云盘云同步 ----
         self.poll_save_auto(ctx);
-
-        // ---- 局域网存档同步：手动一键同步结果 ----
-        let sync_notices = self.sync.tick();
-        if !sync_notices.is_empty() {
-            for (t, e) in sync_notices {
-                self.toast(t, e);
-            }
-            self.invalidate_save_remote();
-            ctx.request_repaint();
-        }
+        // ---- 阿里云盘扫码登录后台任务 ----
+        self.poll_cloud_login(ctx);
 
         // ---- 磁贴后台线程：工具箱动作 / 完成通知 ----
         self.poll_macro_runtime(ctx);
@@ -2038,6 +1991,24 @@ impl App {
     // ------------------------------------------------------------ 输入
 
     fn handle_input(&mut self, ia: InputAction, ctx: &Context) {
+        // 阿里云盘扫码登录弹窗：方向键在按钮间移动，A 刷新 / 关闭，B 取消
+        if self.cloud_login.is_some() {
+            match ia {
+                InputAction::Dir(d) => {
+                    if self.nav.navigate_filtered(d, save_page::is_cloud_login_item) {
+                        ctx.request_repaint();
+                    }
+                }
+                InputAction::Accept => {
+                    if let Some(id) = self.nav.current() {
+                        self.handle_cloud_login_action(id, ctx);
+                    }
+                }
+                InputAction::Back => self.close_cloud_login(ctx),
+                _ => {}
+            }
+            return;
+        }
         // 添加 / 编辑游戏弹窗（最上层）：方向键在弹窗按钮间移动，A 触发当前按钮（默认保存），B 取消
         if self.save_game_modal.is_some() {
             match ia {
@@ -2220,6 +2191,11 @@ impl App {
             self.cancel_recording(ctx);
             return;
         }
+        // 阿里云盘扫码登录弹窗：B / Esc 取消
+        if self.cloud_login.is_some() {
+            self.close_cloud_login(ctx);
+            return;
+        }
         // 添加 / 编辑游戏弹窗：B / Esc 取消
         if self.save_game_modal.is_some() {
             self.close_save_game_modal(ctx);
@@ -2327,6 +2303,13 @@ impl App {
 
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
+            return;
+        }
+        // ---- 阿里云盘扫码登录弹窗：只拦截 Esc 关闭 ----
+        if self.cloud_login.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.close_cloud_login(ctx);
+            }
             return;
         }
         // ---- 添加 / 编辑游戏弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
@@ -2630,6 +2613,12 @@ impl App {
         if self.sleep_active {
             return;
         }
+        // 阿里云盘扫码登录弹窗打开时：只响应弹窗内控件，屏蔽底层页面
+        if self.cloud_login.is_some() {
+            self.handle_cloud_login_action(id, ctx);
+            ctx.request_repaint();
+            return;
+        }
         // 添加 / 编辑游戏弹窗打开时：只响应弹窗内控件，屏蔽底层页面
         if self.save_game_modal.is_some() {
             self.handle_save_modal_action(id, ctx);
@@ -2676,13 +2665,11 @@ impl App {
             ids::NAV_SAVE => self.goto(Page::SaveSync),
             ids::SAVE_ADD
             | ids::SAVE_SYNC_NOW
-            | ids::SAVE_CLOUD_SYNC
-            | ids::SAVE_PEER_SELECT
+            | ids::SAVE_CLOUD_ACCOUNT
             | ids::SAVE_REFRESH => self.handle_save_page_action(id, ctx),
             _ if ids::save_toggle_idx(id).is_some()
                 || ids::save_row_edit_idx(id).is_some()
-                || ids::save_row_del_idx(id).is_some()
-                || ids::save_remote_join_idx(id).is_some() =>
+                || ids::save_row_del_idx(id).is_some() =>
             {
                 self.handle_save_page_action(id, ctx)
             }
@@ -2856,36 +2843,23 @@ impl App {
                 }
                 ctx.request_repaint();
             }
-            ids::SET_CLOUD_TEST => {
+            ids::SET_CLOUD_LOGIN => {
                 self.native_input.blur();
-                self.settings.cloud_webdav_url = self.settings.cloud_webdav_url.trim().to_string();
-                self.settings.cloud_webdav_user = self.settings.cloud_webdav_user.trim().to_string();
-                self.settings.cloud_webdav_dir = self.settings.cloud_webdav_dir.trim().to_string();
-                if self.settings.cloud_webdav_dir.is_empty() {
-                    self.settings.cloud_webdav_dir = "GameToolbox/Saves".to_string();
-                }
-                self.settings.save();
-                self.settings_dirty = false;
-                let cfg = crate::cloud::WebDavConfig::from_settings(&self.settings);
-                if let Err(e) = cfg.validate() {
-                    self.cloud_test_msg = Some((e.clone(), true));
-                    self.toast(e, true);
-                } else if !self.cloud_test_busy {
-                    self.cloud_test_busy = true;
-                    self.cloud_test_msg = None;
-                    let tx = self.cloud_test_tx.clone();
-                    let ctx2 = ctx.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("gt-cloud-test".into())
-                        .spawn(move || {
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                crate::cloud::test_connection(&cfg)
-                            }))
-                            .unwrap_or_else(|_| Err("测试过程异常中断，请重试".to_string()));
-                            let _ = tx.send(res);
-                            ctx2.request_repaint();
-                        });
-                    self.toast("正在测试 WebDAV 连接…", false);
+                self.open_cloud_login(ctx, false);
+            }
+            ids::SET_CLOUD_LOGOUT => {
+                self.native_input.blur();
+                let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
+                if auth.is_logged_in() {
+                    self.settings.cloud_refresh_token.clear();
+                    self.settings.cloud_access_token.clear();
+                    self.settings.cloud_token_expires_ms = 0;
+                    self.settings.cloud_drive_id.clear();
+                    self.settings.cloud_user_name.clear();
+                    self.settings.save();
+                    self.settings_dirty = false;
+                    self.toast("已退出阿里云盘", false);
+                    self.nav.focus(ids::SET_CLOUD_LOGIN);
                 }
                 ctx.request_repaint();
             }
@@ -3020,6 +2994,9 @@ impl App {
         }
         if self.save_game_modal.is_some() {
             self.draw_save_game_modal(ui, ctx, content);
+        }
+        if self.cloud_login.is_some() {
+            self.draw_cloud_login_modal(ui, ctx, content);
         }
     }
 
@@ -3502,7 +3479,8 @@ impl App {
             let fast = self.limiter.active
                 || self.limiter.busy
                 || self.fridge.busy
-                || self.sync.is_busy()
+                || self.save_cloud_busy
+                || self.cloud_login.is_some()
                 || self.sleep_after_freeze
                 || self.macro_running > 0;
             let hidden_delay = if self.sleep_after_freeze || self.macro_running > 0 {
@@ -3524,7 +3502,9 @@ impl App {
         self.poll_freeze_hold(ctx);
 
         // 记录弹窗出现时刻，用于弹窗入场动画
-        let mk = if self.save_game_modal.is_some() {
+        let mk = if self.cloud_login.is_some() {
+            12
+        } else if self.save_game_modal.is_some() {
             11
         } else if self.name_modal.is_some() {
             5
@@ -3615,8 +3595,9 @@ impl App {
             || self.process_detail.is_some()
             || self.process_search_modal
             || self.save_game_modal.is_some()
+            || self.cloud_login.is_some()
             || self.native_input.is_active()
-            || self.sync.is_busy()
+            || self.save_cloud_busy
             || self
                 .status
                 .as_ref()
@@ -3634,6 +3615,7 @@ impl App {
             || self.args_modal.is_some()
             || self.process_search_modal
             || self.save_game_modal.is_some()
+            || self.cloud_login.is_some()
         {
             60
         } else if self.sleep_after_freeze || self.native_input.is_active() {

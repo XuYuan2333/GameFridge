@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "GameToolbox"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "ab_glyph",
  "egui",
  "egui-winit",
+ "qrcode",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -917,6 +918,10 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
 
 [[package]]
 name = "quote"

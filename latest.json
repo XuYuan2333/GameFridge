@@ -1,9 +1,9 @@
 {
-  "version": "0.18.0",
+  "version": "0.19.0",
   "asset": "GameToolbox.exe",
-  "sha256": "4ed8c2bb1578c3c86852a6bbf60f2ad5b33eab6c4a64747f342ae6bfc541c92e",
-  "size": 4761600,
-  "tag": "v0.18.0",
-  "notes": "新增第三方云盘 WebDAV 云存档（兼容 Alist / OpenList / CloudDrive2 / 坚果云）：设置页填地址、用户名、密码、远端目录并测试连接，存档页底部新增手动「云同步」按钮（保留局域网一键同步），只同步已勾选游戏；云端不可变快照保留 5 份，内容 SHA-256 一致跳过，不同则较新修改时间覆盖并逐文件校验，下载前备份本机旧存档保留 5 份；Alist / OpenList 地址请填到可写网盘目录，如 http://IP:5244/dav/网盘名。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.18.0"
+  "sha256": "8e3629c6d6c7db8448f1133653bf16746e62125526f4b613b77b5b46291e3793",
+  "size": 4598784,
+  "tag": "v0.19.0",
+  "notes": "云存档重构：彻底移除局域网同步与 WebDAV，仅保留阿里云盘。设置页 / 存档页扫码登录阿里云盘（开放平台官方 OAuth 二维码，状态直查官方接口，扫码后自动保存令牌、drive_id 与昵称，过期自动刷新，无需填写参数），存档页勾选游戏后底部单一按钮手动一键云同步；文件全部直连阿里云盘开放平台 API 直传云盘，云端不可变快照保留 5 份，较新修改时间覆盖并逐文件 SHA-256 校验，本机旧存档备份 5 份；因开放平台暂不对个人开放注册，扫码申请与令牌换取 / 刷新通过 OpenList 公共登录服务托管的应用凭证完成。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.0"
 }

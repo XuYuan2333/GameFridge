@@ -1090,7 +1090,7 @@ impl App {
         let ai_top = update_top + 96.0 + CARD_GAP;
         const AI_H: f32 = 248.0;
         let cloud_top = ai_top + AI_H + CARD_GAP;
-        const CLOUD_H: f32 = 294.0;
+        const CLOUD_H: f32 = 168.0;
         let total_h = cloud_top + CLOUD_H;
         let track = Rect::from_min_max(
             Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
@@ -1098,7 +1098,8 @@ impl App {
         );
         let scroll_enabled = self.vk_modal.is_none()
             && self.recording.is_none()
-            && self.save_game_modal.is_none();
+            && self.save_game_modal.is_none()
+            && self.cloud_login.is_none();
         if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
             if let Some(cur) = self.nav.current() {
                 let focus_target = match cur {
@@ -1118,7 +1119,9 @@ impl App {
                     ids::SET_AUTO_UPDATE => Some((update_top + 4.0, 46.0)),
                     ids::SET_UPDATE_ACTION => Some((update_top + 49.0, 46.0)),
                     ids::SET_AI_TEST => Some((ai_top + 190.0, 48.0)),
-                    ids::SET_CLOUD_TEST => Some((cloud_top + 242.0, 48.0)),
+                    ids::SET_CLOUD_LOGIN | ids::SET_CLOUD_LOGOUT => {
+                        Some((cloud_top + 112.0, 46.0))
+                    }
                     _ => None,
                 };
                 if let Some((top, h)) = focus_target {
@@ -1644,7 +1647,7 @@ impl App {
             self.pending_actions.push(ids::SET_AI_TEST);
         }
 
-        // ---------- 云存档：第三方网盘 WebDAV（Alist / OpenList / CloudDrive2 / 坚果云） ----------
+        // ---------- 云存档：阿里云盘（扫码登录，存档直传云盘） ----------
         let cloud_card = Rect::from_min_size(
             Pos2::new(body.left(), cloud_top),
             egui::vec2(cw, CLOUD_H),
@@ -1659,7 +1662,7 @@ impl App {
         p.text(
             Pos2::new(cloud_card.left() + 46.0, cloud_card.top() + 16.0),
             Align2::LEFT_CENTER,
-            "云存档（WebDAV）",
+            "云存档（阿里云盘）",
             bold(12.5),
             TEXT,
         );
@@ -1667,132 +1670,113 @@ impl App {
             &p,
             Pos2::new(cloud_card.left() + 46.0, cloud_card.top() + 30.0),
             Align2::LEFT_CENTER,
-            "Alist / OpenList / CloudDrive2 / 坚果云 · 手动一键云同步",
+            "扫码登录 · 存档直传你的阿里云盘 · 手动一键同步",
             prop(9.2),
             TEXT3,
             cw - 58.0,
         );
-        let old_cl_url = self.settings.cloud_webdav_url.clone();
-        let old_cl_user = self.settings.cloud_webdav_user.clone();
-        let old_cl_pass = self.settings.cloud_webdav_pass.clone();
-        let old_cl_dir = self.settings.cloud_webdav_dir.clone();
-        // (原生输入框 id, 标签, 占位提示, 最大字符数, 是否密码框)
-        let cloud_fields: [(u64, &str, &str, usize, bool); 4] = [
-            (141, "地址", "http://192.168.1.10:5244/dav/网盘名", 260, false),
-            (142, "用户名", "Alist / WebDAV 账号", 120, false),
-            (143, "密码", "密码 / 应用密码", 200, true),
-            (144, "远端目录", "GameToolbox/Saves", 120, false),
-        ];
-        for (i, (fid, label, hint, max_chars, password)) in cloud_fields.iter().enumerate() {
-            let row_top = cloud_card.top() + 38.0 + i as f32 * 50.0;
-            let row = Rect::from_min_size(
-                Pos2::new(cloud_card.left() + 8.0, row_top),
-                egui::vec2(cw - 16.0, 46.0),
-            );
-            p.rect(row, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-            p.text(
-                Pos2::new(row.left() + 10.0, row.center().y),
-                Align2::LEFT_CENTER,
-                *label,
-                prop(10.6),
-                TEXT2,
-            );
-            let input_rect = Rect::from_min_size(
-                Pos2::new(row.left() + 86.0, row.top() + 4.0),
-                egui::vec2((row.width() - 94.0).max(80.0), 38.0),
-            );
-            let active_before = self.native_input.active_id() == Some(*fid);
-            p.rect(
-                input_rect,
-                Rounding::same(8.0),
-                mix(CARD3, BLUE_BG, if active_before { 0.30 } else { 0.0 }),
-                Stroke::new(1.0_f32, BORDER_LIGHT),
-            );
-            let value: &mut String = match *fid {
-                141 => &mut self.settings.cloud_webdav_url,
-                142 => &mut self.settings.cloud_webdav_user,
-                143 => &mut self.settings.cloud_webdav_pass,
-                _ => &mut self.settings.cloud_webdav_dir,
-            };
-            let opts = if *password {
-                crate::ui::native_input::FieldOpts::password(*max_chars, 11.0)
-            } else {
-                crate::ui::native_input::FieldOpts::normal(*max_chars, 11.0)
-            };
-            let inner = input_rect.shrink2(egui::vec2(10.0, 5.0));
-            let fully_visible = input_rect.top() >= viewport.top()
-                && input_rect.bottom() <= viewport.bottom();
-            let editing = fully_visible
-                && self
-                    .native_input
-                    .field(ui, *fid, input_rect, value, hint, opts);
-            if editing {
-                p.rect(
-                    input_rect,
-                    Rounding::same(8.0),
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.4_f32, BLUE),
-                );
-            } else {
-                crate::ui::native_input::paint_field_text(
-                    &p,
-                    inner,
-                    value,
-                    hint,
-                    *password,
-                    prop(11.0),
-                    if *password && !value.is_empty() { TEXT2 } else { TEXT },
-                    TEXT3,
-                );
-            }
-        }
-        if self.settings.cloud_webdav_url != old_cl_url
-            || self.settings.cloud_webdav_user != old_cl_user
-            || self.settings.cloud_webdav_pass != old_cl_pass
-            || self.settings.cloud_webdav_dir != old_cl_dir
-        {
-            self.settings_dirty = true;
-        }
-        let cl_srow = Rect::from_min_size(
-            Pos2::new(cloud_card.left() + 8.0, cloud_card.top() + 38.0 + 200.0 + 4.0),
-            egui::vec2(cw - 16.0, 44.0),
+        let cloud_auth = crate::cloud::CloudAuth::from_settings(&self.settings);
+        let cloud_logged = cloud_auth.is_logged_in();
+        let s_box = Rect::from_min_size(
+            Pos2::new(cloud_card.left() + 8.0, cloud_card.top() + 42.0),
+            egui::vec2(cw - 16.0, 62.0),
         );
-        p.rect(cl_srow, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
-        let cl_ready = !self.settings.cloud_webdav_url.trim().is_empty();
-        let (cl_status, cl_col) = if self.cloud_test_busy {
-            ("正在测试 WebDAV 连接…".to_string(), TEXT2)
-        } else if let Some((msg, err)) = &self.cloud_test_msg {
-            (msg.clone(), if *err { RED } else { GREEN })
-        } else if cl_ready {
-            ("已配置，可点击右侧测试连接".to_string(), GREEN)
+        p.rect(s_box, Rounding::same(9.0), CARD3, Stroke::new(1.0_f32, BORDER));
+        p.circle_filled(
+            Pos2::new(s_box.left() + 14.0, s_box.top() + 20.0),
+            4.5,
+            if cloud_logged { GREEN } else { alpha(TEXT3, 170) },
+        );
+        let (ct, ct_col) = if cloud_logged {
+            let name = if cloud_auth.user_name.is_empty() {
+                "已登录".to_string()
+            } else {
+                format!("已登录：{}", cloud_auth.user_name)
+            };
+            (name, TEXT)
         } else {
-            ("填地址后可在存档页点击「云同步」".to_string(), TEXT3)
+            ("未登录阿里云盘".to_string(), TEXT2)
         };
-        let cl_btn = Rect::from_min_size(
-            Pos2::new(cl_srow.right() - 8.0 - 78.0, cl_srow.top() + 5.0),
-            egui::vec2(78.0, 34.0),
-        );
         text_elided(
             &p,
-            Pos2::new(cl_srow.left() + 10.0, cl_srow.center().y),
+            Pos2::new(s_box.left() + 26.0, s_box.top() + 20.0),
             Align2::LEFT_CENTER,
-            &cl_status,
-            prop(9.8),
-            cl_col,
-            (cl_btn.left() - 10.0 - (cl_srow.left() + 10.0)).max(30.0),
+            &ct,
+            bold(11.2),
+            ct_col,
+            s_box.width() - 36.0,
         );
-        if button(
-            ui,
+        let (cs, cs_col) = if cloud_logged {
+            ("云端目录：GameToolbox/Saves".to_string(), TEXT3)
+        } else {
+            ("扫码后自动获取并保存登录令牌，无需填写参数".to_string(), TEXT3)
+        };
+        text_elided(
             &p,
-            &mut self.nav,
-            ids::SET_CLOUD_TEST,
-            cl_btn,
-            !self.cloud_test_busy,
-            BtnKind::Soft,
-            Some("refresh"),
-            if self.cloud_test_busy { "测试中" } else { "测试" },
-        ) {
-            self.pending_actions.push(ids::SET_CLOUD_TEST);
+            Pos2::new(s_box.left() + 26.0, s_box.top() + 42.0),
+            Align2::LEFT_CENTER,
+            &cs,
+            prop(9.2),
+            cs_col,
+            s_box.width() - 36.0,
+        );
+        let cb_y = cloud_card.top() + 112.0;
+        let cb_h = 40.0f32;
+        let cb_gap = 8.0f32;
+        if cloud_logged {
+            let bw = (cw - 16.0 - cb_gap) * 0.5;
+            let logout_b = Rect::from_min_size(
+                Pos2::new(cloud_card.left() + 8.0, cb_y),
+                egui::vec2(bw, cb_h),
+            );
+            let login_b = Rect::from_min_size(
+                Pos2::new(logout_b.right() + cb_gap, cb_y),
+                egui::vec2(bw, cb_h),
+            );
+            if button(
+                ui,
+                &p,
+                &mut self.nav,
+                ids::SET_CLOUD_LOGOUT,
+                logout_b,
+                true,
+                BtnKind::Ghost,
+                None,
+                "退出登录",
+            ) {
+                self.pending_actions.push(ids::SET_CLOUD_LOGOUT);
+            }
+            if button(
+                ui,
+                &p,
+                &mut self.nav,
+                ids::SET_CLOUD_LOGIN,
+                login_b,
+                true,
+                BtnKind::Soft,
+                Some("refresh"),
+                "重新登录",
+            ) {
+                self.pending_actions.push(ids::SET_CLOUD_LOGIN);
+            }
+        } else {
+            let login_b = Rect::from_min_size(
+                Pos2::new(cloud_card.left() + 8.0, cb_y),
+                egui::vec2(cw - 16.0, cb_h),
+            );
+            if button(
+                ui,
+                &p,
+                &mut self.nav,
+                ids::SET_CLOUD_LOGIN,
+                login_b,
+                true,
+                BtnKind::Primary,
+                Some("cloud"),
+                "扫码登录阿里云盘",
+            ) {
+                self.pending_actions.push(ids::SET_CLOUD_LOGIN);
+            }
         }
 
         // ---------- 恢复裁切，绘制滚动条与固定底部按钮 ----------

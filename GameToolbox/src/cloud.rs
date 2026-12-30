@@ -1,7 +1,11 @@
-//! 第三方云盘 WebDAV 云存档（兼容 Alist / OpenList / CloudDrive2 / 坚果云 / Nextcloud 等）：
-//! - 手动勾选游戏后一键「云同步」，只同步已勾选条目；
-//! - 每个游戏在远端按 AppID（优先）或游戏名哈希分目录，每次上传写入不可变快照
-//!   `games/<key>/snapshots/<时间戳_设备>/files/... + manifest.json`，保留最近 5 个快照；
+//! 阿里云盘云存档（扫码登录 + 开放平台 API 直传）：
+//! - 设置页 / 存档页扫码登录阿里云盘，登录令牌保存到 settings.json，无需手动填写任何参数；
+//! - 扫码走阿里云盘开放平台官方 OAuth 二维码（状态直查阿里云官方接口），仅「换取/刷新令牌」
+//!   复用 OpenList 公共登录服务托管的应用凭证（阿里云盘开放平台暂不对个人开发者开放应用注册）；
+//!   存档文件读写全部直连阿里云盘官方接口 `openapi.alipan.com`，不经过第三方中转；
+//! - 手动勾选游戏后一键「云同步」，只同步已勾选条目；每个游戏按 AppID / 名称哈希分目录，
+//!   每次上传写入不可变快照 `GameToolbox/Saves/games/<key>/snapshots/<时间戳_设备>/files/... + manifest.json`，
+//!   保留最近 5 个快照；
 //! - 下载端先写同盘临时目录、逐文件校验大小与 SHA-256，再备份本机旧存档（保留 5 份）后整份替换；
 //! - 内容一致直接判定已是最新；不同则最后修改时间较新的一方覆盖较旧一方（时间相同按摘要决定，保证收敛）。
 use crate::native;
@@ -9,101 +13,738 @@ use crate::store::Settings;
 use crate::sync::{self, FileMeta, LocalFile, SaveEntry, SaveKind, SaveStore};
 use crate::updater::{sha256_bytes_hex, sha256_file_hex, Sha256};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const API_PRIMARY: &str = "https://openapi.alipan.com";
+const API_FALLBACK: &str = "https://openapi.aliyundrive.com";
+const OPLIST_BASE: &str = "https://api.oplist.org";
+const OPLIST_FINGERPRINT: &str = "gtboxcli01";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 GameToolbox/0.19.0";
+const ROOT_DIR: &str = "GameToolbox";
+const SAVES_DIR: &str = "Saves";
 const TIMEOUT_MS: u32 = 30_000;
 const TRANSFER_TIMEOUT_MS: u32 = 180_000;
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_XML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLOUD_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CLOUD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const SNAPSHOT_KEEP: usize = 5;
-const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
+const PART_SIZE: usize = 20 * 1024 * 1024;
+const ACCESS_TOKEN_TTL_MS: u64 = 2 * 3600 * 1000;
+const TOKEN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 
-// ============================================================ 配置 ============================================================
-
-#[derive(Clone, Debug)]
-pub struct WebDavConfig {
-    pub base_url: String,
-    pub username: String,
-    pub password: String,
-    pub remote_dir: String,
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
-impl WebDavConfig {
+// ============================================================ 登录凭据 ============================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudAuth {
+    pub refresh_token: String,
+    pub access_token: String,
+    pub expires_at_ms: u64,
+    pub drive_id: String,
+    pub user_name: String,
+}
+
+impl CloudAuth {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
-            base_url: s.cloud_webdav_url.clone(),
-            username: s.cloud_webdav_user.clone(),
-            password: s.cloud_webdav_pass.clone(),
-            remote_dir: s.cloud_webdav_dir.clone(),
+            refresh_token: s.cloud_refresh_token.trim().to_string(),
+            access_token: s.cloud_access_token.trim().to_string(),
+            expires_at_ms: s.cloud_token_expires_ms,
+            drive_id: s.cloud_drive_id.trim().to_string(),
+            user_name: s.cloud_user_name.trim().to_string(),
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        let _ = self.normalized()?;
+    pub fn apply_to_settings(&self, s: &mut Settings) {
+        s.cloud_refresh_token = self.refresh_token.clone();
+        s.cloud_access_token = self.access_token.clone();
+        s.cloud_token_expires_ms = self.expires_at_ms;
+        s.cloud_drive_id = self.drive_id.clone();
+        s.cloud_user_name = self.user_name.clone();
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        !self.refresh_token.is_empty()
+    }
+}
+
+// ============================================================ 扫码登录（阿里云盘开放平台 OAuth + OpenList 托管凭证） ============================================================
+
+#[derive(Clone, Debug)]
+pub struct QrCodeInfo {
+    pub qr_url: String,
+    pub session_id: String,
+    pub expires_in: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrPoll {
+    Waiting,
+    Scanned,
+    Confirmed {
+        access_token: String,
+        refresh_token: String,
+        user_name: String,
+    },
+    Expired,
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn json_err_msg(v: &Value, fallback: &str) -> String {
+    for k in ["message", "error", "text"] {
+        let s = v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    let code = str_field(v, "code");
+    if !code.is_empty() {
+        return code;
+    }
+    fallback.to_string()
+}
+
+fn body_snippet(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect()
+}
+
+fn oplist_get(path: &str, fingerprint: bool, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
+    let url = format!("{}{}", OPLIST_BASE, path);
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Accept", "application/json"),
+        ("User-Agent", UA),
+    ];
+    if fingerprint {
+        headers.push(("X-Client-Fingerprint", OPLIST_FINGERPRINT));
+    }
+    native::http_get_text_with_headers(&url, &headers, max_bytes, TIMEOUT_MS)
+}
+
+pub fn login_qr_start() -> Result<QrCodeInfo, String> {
+    // 阿里云盘开放平台 OAuth 扫码：由 OpenList 公共服务使用其开放平台应用凭证向阿里云申请二维码。
+    // 扫码状态直接向阿里云官方接口查询，授权码再交给 OpenList 回调换取 access/refresh token。
+    let (st, body) = oplist_get(
+        "/alicloud/requests?client_uid=&client_key=&driver_txt=alicloud_qr&server_use=true",
+        false,
+        64 * 1024,
+    )
+    .map_err(|e| format!("生成登录二维码失败：{}", e))?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if st < 200 || st >= 300 {
+        return Err(format!(
+            "生成登录二维码失败（HTTP {}）：{}",
+            st,
+            json_err_msg(&v, &body_snippet(&body))
+        ));
+    }
+    let qr_url = str_field(&v, "text");
+    let session_id = str_field(&v, "sid");
+    if qr_url.is_empty() || session_id.is_empty() {
+        return Err(format!(
+            "生成登录二维码失败：{}",
+            json_err_msg(&v, "登录服务返回内容异常")
+        ));
+    }
+    Ok(QrCodeInfo {
+        qr_url,
+        session_id,
+        expires_in: 900,
+    })
+}
+
+/// 查询阿里云盘开放平台扫码状态。返回 (状态字符串, 授权码)。
+fn poll_alicloud_qr(session_id: &str) -> Result<(String, String), String> {
+    let path = format!("/oauth/qrcode/{}/status", pct_encode(session_id));
+    let headers = [("Accept", "application/json"), ("User-Agent", UA)];
+    let mut last_err = String::new();
+    for base in [API_PRIMARY, API_FALLBACK] {
+        let url = format!("{}{}", base, path);
+        match native::http_get_text_with_headers(&url, &headers, 64 * 1024, TIMEOUT_MS) {
+            Ok((st, body)) => {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if (200..300).contains(&st) {
+                    let status = str_field(&v, "status");
+                    if status.is_empty() {
+                        let msg = json_err_msg(&v, &body_snippet(&body));
+                        return Err(format!("查询扫码状态失败：{}", msg));
+                    }
+                    return Ok((status, str_field(&v, "authCode")));
+                }
+                last_err = format!(
+                    "查询扫码状态失败（HTTP {}）：{}",
+                    st,
+                    json_err_msg(&v, &body_snippet(&body))
+                );
+            }
+            Err(e) => last_err = format!("查询扫码状态失败：{}", e),
+        }
+    }
+    Err(last_err)
+}
+
+/// 用阿里云开放平台授权码换取令牌：OpenList 回调持有开放平台应用凭证并完成换取。
+fn exchange_auth_code(auth_code: &str) -> Result<(String, String, String), String> {
+    let path = format!(
+        "/alicloud/callback?grant_type=authorization_code&code={}&server_use=true&driver_txt=alicloud_qr&client_uid=&client_key=",
+        query_encode(auth_code)
+    );
+    let url = format!("{}{}", OPLIST_BASE, path);
+    let (st, body) = native::http_get_text_with_headers(
+        &url,
+        &[
+            ("Accept", "application/json"),
+            ("User-Agent", UA),
+            ("Cookie", "driver_txt=alicloud_qr; server_use=true"),
+        ],
+        64 * 1024,
+        TIMEOUT_MS,
+    )
+    .map_err(|e| format!("换取登录令牌失败：{}", e))?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if st < 200 || st >= 300 {
+        return Err(format!(
+            "换取登录令牌失败（HTTP {}）：{}",
+            st,
+            json_err_msg(&v, &body_snippet(&body))
+        ));
+    }
+    let access_token = str_field(&v, "access_token");
+    let refresh_token = str_field(&v, "refresh_token");
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return Err("登录服务未返回完整令牌，请刷新二维码重试".into());
+    }
+    let mut user_name = str_field(&v, "user_name");
+    if user_name.is_empty() {
+        user_name = str_field(&v, "nick_name");
+    }
+    Ok((access_token, refresh_token, user_name))
+}
+
+/// 解析阿里云盘官方扫码状态（单独暴露便于单元测试）。
+fn parse_qr_poll(v: &Value) -> Result<QrPoll, String> {
+    let status = str_field(v, "status").to_ascii_lowercase();
+    match status.as_str() {
+        "waitlogin" | "waiting" | "" if v.get("status").and_then(|x| x.as_str()).is_some() => {
+            Ok(QrPoll::Waiting)
+        }
+        "scansuccess" | "scaned" | "scanned" => Ok(QrPoll::Scanned),
+        "loginsuccess" | "confirmed" | "success" => {
+            let auth_code = str_field(v, "authCode");
+            if auth_code.is_empty() {
+                return Err("登录服务未返回授权码，请刷新二维码重试".into());
+            }
+            Ok(QrPoll::Confirmed {
+                access_token: auth_code,
+                refresh_token: String::new(),
+                user_name: String::new(),
+            })
+        }
+        "expired" => Ok(QrPoll::Expired),
+        other => {
+            let msg = json_err_msg(v, other);
+            Err(format!("扫码状态异常：{}", msg))
+        }
+    }
+}
+
+pub fn login_qr_poll(session_id: &str) -> Result<QrPoll, String> {
+    let (status, auth_code) = poll_alicloud_qr(session_id)?;
+    let raw = json!({"status": status, "authCode": auth_code});
+    match parse_qr_poll(&raw)? {
+        QrPoll::Confirmed { .. } => {
+            let code = str_field(&raw, "authCode");
+            let (access_token, refresh_token, user_name) = exchange_auth_code(&code)?;
+            Ok(QrPoll::Confirmed {
+                access_token,
+                refresh_token,
+                user_name,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// 用扫码拿到的令牌换取云盘信息（drive_id / 昵称），得到可直接用于同步的完整凭据。
+pub fn finish_qr_login(
+    access_token: &str,
+    refresh_token: &str,
+    fallback_user: &str,
+) -> Result<CloudAuth, String> {
+    if access_token.trim().is_empty() || refresh_token.trim().is_empty() {
+        return Err("登录服务未返回完整令牌".into());
+    }
+    let auth = CloudAuth {
+        refresh_token: refresh_token.trim().to_string(),
+        access_token: access_token.trim().to_string(),
+        expires_at_ms: now_ms() + ACCESS_TOKEN_TTL_MS.saturating_sub(TOKEN_REFRESH_MARGIN_MS),
+        drive_id: String::new(),
+        user_name: fallback_user.trim().to_string(),
+    };
+    let mut client = CloudClient::new(auth);
+    client.get_drive_info()?;
+    Ok(client.auth)
+}
+
+// ============================================================ 令牌刷新（OpenList 公共刷新接口） ============================================================
+
+fn refresh_remote(refresh_token: &str) -> Result<(String, String, u64), String> {
+    let path = format!(
+        "/alicloud/renewapi?client_uid=&client_key=&driver_txt=alicloud_qr&server_use=true&refresh_ui={}",
+        query_encode(refresh_token)
+    );
+    let url = format!("{}{}", OPLIST_BASE, path);
+    let (st, body) = native::http_get_text_with_headers(
+        &url,
+        &[("Accept", "application/json"), ("User-Agent", UA)],
+        64 * 1024,
+        TIMEOUT_MS,
+    )
+    .map_err(|e| format!("刷新阿里云盘登录失败：{}", e))?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if st < 200 || st >= 300 {
+        let msg = json_err_msg(&v, &body_snippet(&body));
+        if st == 429 {
+            return Err(format!("刷新登录令牌过于频繁，请稍后重试（{}）", msg));
+        }
+        return Err(format!("阿里云盘登录已过期，请重新扫码登录（{}）", msg));
+    }
+    let access = str_field(&v, "access_token");
+    let refresh = str_field(&v, "refresh_token");
+    if access.is_empty() {
+        let msg = json_err_msg(&v, "未返回访问令牌");
+        return Err(format!("阿里云盘登录已过期，请重新扫码登录（{}）", msg));
+    }
+    let refresh = if refresh.is_empty() {
+        refresh_token.to_string()
+    } else {
+        refresh
+    };
+    let ttl = v
+        .get("expires_in")
+        .and_then(|x| x.as_u64())
+        .filter(|x| *x >= 300)
+        .unwrap_or(7200);
+    Ok((access, refresh, ttl))
+}
+
+// ============================================================ 开放平台 API 客户端 ============================================================
+
+struct CloudItem {
+    file_id: String,
+    name: String,
+    is_folder: bool,
+    size: u64,
+}
+
+struct CloudClient {
+    auth: CloudAuth,
+    base_idx: usize,
+    folder_cache: HashMap<String, String>,
+}
+
+impl CloudClient {
+    fn new(auth: CloudAuth) -> Self {
+        Self {
+            auth,
+            base_idx: 0,
+            folder_cache: HashMap::new(),
+        }
+    }
+
+    fn ensure_token(&mut self, force: bool) -> Result<(), String> {
+        if !force
+            && !self.auth.access_token.is_empty()
+            && now_ms() + TOKEN_REFRESH_MARGIN_MS < self.auth.expires_at_ms
+        {
+            return Ok(());
+        }
+        if self.auth.refresh_token.trim().is_empty() {
+            return Err("请先扫码登录阿里云盘".into());
+        }
+        let (access, refresh, ttl) = refresh_remote(&self.auth.refresh_token)?;
+        self.auth.access_token = access;
+        self.auth.refresh_token = refresh;
+        self.auth.expires_at_ms = now_ms() + ttl.saturating_sub(300) * 1000;
         Ok(())
     }
 
-    fn normalized(&self) -> Result<(String, Vec<String>), String> {
-        let raw_url = self.base_url.trim().trim_end_matches('/').to_string();
-        if raw_url.is_empty() {
-            return Err("请先填写 WebDAV 地址".into());
-        }
-        let lower = raw_url.to_ascii_lowercase();
-        if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            return Err("WebDAV 地址需要以 http:// 或 https:// 开头".into());
-        }
-        if raw_url.contains('?') || raw_url.contains('#') || raw_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("WebDAV 地址包含无效字符".into());
-        }
-        // 地址路径里可能包含中文网盘目录（如 Alist 的 /dav/阿里云盘）：只把路径中的非 ASCII 字节转成 %XX，
-        // 交给 WinINet 的标准 ASCII URL；已经编码的 %E6... 保持原样。
-        let mut url = raw_url;
-        if let Some(sep) = url.find("://") {
-            let host_start = sep + 3;
-            if let Some(slash_rel) = url[host_start..].find('/') {
-                let path_start = host_start + slash_rel;
-                let mut encoded = String::with_capacity(url.len() + 16);
-                encoded.push_str(&url[..path_start]);
-                for &b in url.as_bytes()[path_start..].iter() {
-                    if b >= 0x80 {
-                        encoded.push_str(&format!("%{:02X}", b));
-                    } else {
-                        encoded.push(b as char);
+    /// 调用官方开放平台 JSON 接口：自动刷新过期令牌、自动在 alipan / aliyundrive 两个域名间回退。
+    fn api(&mut self, path: &str, body: &Value) -> Result<Value, String> {
+        self.ensure_token(false)?;
+        let body_bytes = serde_json::to_vec(body).map_err(|e| format!("生成请求失败：{}", e))?;
+        let mut auth_retried = false;
+        let mut base_switched = false;
+        loop {
+            let base = if self.base_idx == 0 { API_PRIMARY } else { API_FALLBACK };
+            let url = format!("{}{}", base, path);
+            let headers = format!(
+                "Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\nUser-Agent: {}\r\nAuthorization: Bearer {}\r\n",
+                UA, self.auth.access_token
+            );
+            let resp = match native::http_request_raw(
+                "POST",
+                &url,
+                &headers,
+                Some(&body_bytes),
+                MAX_JSON_BYTES,
+                TIMEOUT_MS,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !base_switched {
+                        base_switched = true;
+                        self.base_idx = 1 - self.base_idx;
+                        continue;
                     }
+                    return Err(format!("连接阿里云盘失败：{}", e));
                 }
-                url = encoded;
+            };
+            let (st, bytes) = resp;
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let code = str_field(&v, "code");
+            if (200..300).contains(&st) && code.is_empty() {
+                return Ok(v);
             }
-        }
-        let raw_dir = self.remote_dir.trim().replace('\\', "/");
-        let raw_dir = if raw_dir.is_empty() {
-            "GameToolbox/Saves".to_string()
-        } else {
-            raw_dir
-        };
-        let mut segs: Vec<String> = Vec::new();
-        for part in raw_dir.split('/') {
-            if part.is_empty() {
+            let msg = json_err_msg(&v, &body_snippet(&bytes));
+            let auth_bad = st == 401
+                || matches!(
+                    code.as_str(),
+                    "AccessTokenInvalid" | "AccessTokenExpired" | "I400JD" | "InvalidParameter.AccessToken"
+                );
+            if auth_bad && !auth_retried {
+                auth_retried = true;
+                self.ensure_token(true)?;
                 continue;
             }
-            if part == "." || part == ".." || part.chars().count() > 80 || part.chars().any(|c| c.is_control()) {
-                return Err("远端目录名称无效".into());
+            if code.is_empty() {
+                return Err(format!("阿里云盘接口失败（HTTP {}）：{}", st, msg));
             }
-            segs.push(part.to_string());
+            return Err(format!("{}（{}）", msg, code));
         }
-        if segs.is_empty() {
-            return Err("远端目录不能为空".into());
-        }
-        if segs.len() > 8 {
-            return Err("远端目录层级过深（最多 8 层）".into());
-        }
-        Ok((url, segs))
     }
+
+    fn get_drive_info(&mut self) -> Result<(), String> {
+        let v = self.api("/adrive/v1.0/user/getDriveInfo", &json!({}))?;
+        let mut drive_id = str_field(&v, "default_drive_id");
+        if drive_id.is_empty() {
+            drive_id = str_field(&v, "resource_drive_id");
+        }
+        if drive_id.is_empty() {
+            return Err("未能获取阿里云盘 drive_id，请确认账号已开通阿里云盘".into());
+        }
+        let mut name = str_field(&v, "nick_name");
+        if name.is_empty() {
+            name = str_field(&v, "user_name");
+        }
+        if name.is_empty() {
+            name = str_field(&v, "user_id");
+        }
+        if name.is_empty() {
+            name = "阿里云盘用户".to_string();
+        }
+        self.auth.drive_id = drive_id;
+        self.auth.user_name = name;
+        Ok(())
+    }
+
+    fn ensure_drive(&mut self) -> Result<(), String> {
+        if self.auth.drive_id.trim().is_empty() || self.auth.user_name.trim().is_empty() {
+            self.get_drive_info()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_ready(&mut self) -> Result<(), String> {
+        if !self.auth.is_logged_in() {
+            return Err("请先扫码登录阿里云盘".into());
+        }
+        self.ensure_drive()
+    }
+
+    fn list_children(&mut self, parent_id: &str) -> Result<Vec<CloudItem>, String> {
+        self.ensure_ready()?;
+        let mut out = Vec::new();
+        let mut marker = String::new();
+        for _ in 0..60 {
+            let body = json!({
+                "drive_id": self.auth.drive_id,
+                "parent_file_id": parent_id,
+                "limit": 200,
+                "marker": marker,
+                "order_by": "name",
+                "order_direction": "ASC",
+            });
+            let v = self.api("/adrive/v1.0/openFile/list", &body)?;
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                for it in items {
+                    let file_id = str_field(it, "file_id");
+                    let name = str_field(it, "name");
+                    if file_id.is_empty() || name.is_empty() {
+                        continue;
+                    }
+                    let typ = str_field(it, "type");
+                    out.push(CloudItem {
+                        file_id,
+                        name,
+                        is_folder: typ == "folder",
+                        size: it.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+                    });
+                }
+            }
+            marker = str_field(&v, "next_marker");
+            if marker.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_child(
+        &mut self,
+        parent_id: &str,
+        name: &str,
+        want_folder: bool,
+    ) -> Result<Option<CloudItem>, String> {
+        let items = self.list_children(parent_id)?;
+        Ok(items
+            .into_iter()
+            .find(|it| it.name == name && it.is_folder == want_folder))
+    }
+
+    /// 只读解析目录：任一层不存在都返回 None（不会在云端创建空目录）。
+    fn resolve_dir(&mut self, segs: &[&str]) -> Result<Option<String>, String> {
+        let mut cur = "root".to_string();
+        let mut key = String::new();
+        for seg in segs {
+            if !key.is_empty() {
+                key.push('/');
+            }
+            key.push_str(seg);
+            if let Some(id) = self.folder_cache.get(&key) {
+                cur = id.clone();
+                continue;
+            }
+            match self.resolve_child(&cur, seg, true)? {
+                Some(item) => {
+                    self.folder_cache.insert(key.clone(), item.file_id.clone());
+                    cur = item.file_id;
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    /// 逐级确保目录存在（不存在则创建），返回最后一级目录 ID。
+    fn ensure_dir(&mut self, segs: &[&str]) -> Result<String, String> {
+        self.ensure_ready()?;
+        let mut cur = "root".to_string();
+        let mut key = String::new();
+        for seg in segs {
+            if !key.is_empty() {
+                key.push('/');
+            }
+            key.push_str(seg);
+            if let Some(id) = self.folder_cache.get(&key) {
+                cur = id.clone();
+                continue;
+            }
+            if let Some(item) = self.resolve_child(&cur, seg, true)? {
+                self.folder_cache.insert(key.clone(), item.file_id.clone());
+                cur = item.file_id;
+                continue;
+            }
+            let body = json!({
+                "drive_id": self.auth.drive_id,
+                "parent_file_id": cur,
+                "name": seg,
+                "type": "folder",
+                "check_name_mode": "refuse",
+            });
+            match self.api("/adrive/v1.0/openFile/create", &body) {
+                Ok(v) => {
+                    let id = str_field(&v, "file_id");
+                    if id.is_empty() {
+                        return Err("创建云端目录失败：接口未返回目录 ID".into());
+                    }
+                    self.folder_cache.insert(key.clone(), id.clone());
+                    cur = id;
+                }
+                Err(e) if is_already_exists(&e) => {
+                    // 同名目录被其它设备同时创建：重新列举拿到已存在目录的 ID
+                    match self.resolve_child(&cur, seg, true)? {
+                        Some(item) => {
+                            self.folder_cache.insert(key.clone(), item.file_id.clone());
+                            cur = item.file_id;
+                        }
+                        None => return Err(format!("创建云端目录失败：{}", e)),
+                    }
+                }
+                Err(e) => return Err(format!("创建云端目录失败：{}", e)),
+            }
+        }
+        Ok(cur)
+    }
+
+    fn download_manifest(&mut self, file_id: &str) -> Result<Vec<u8>, String> {
+        let v = self.api(
+            "/adrive/v1.0/openFile/getDownloadUrl",
+            &json!({
+                "drive_id": self.auth.drive_id,
+                "file_id": file_id,
+                "expire_sec": 300,
+            }),
+        )?;
+        let url = str_field(&v, "url");
+        if url.is_empty() {
+            return Err("获取云端清单下载地址失败".into());
+        }
+        native::http_get_bytes(&url, MAX_MANIFEST_BYTES, TIMEOUT_MS)
+            .map_err(|e| format!("下载云端清单失败：{}", e))
+    }
+
+    /// 上传单个文件（自动按 20 MB 分片），返回阿里云盘 file_id。
+    fn upload_file(&mut self, parent_id: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+        self.ensure_ready()?;
+        let count = bytes.len().div_ceil(PART_SIZE);
+        let parts: Vec<Value> = (1..=count).map(|i| json!({ "part_number": i })).collect();
+        let create_body = json!({
+            "drive_id": self.auth.drive_id,
+            "parent_file_id": parent_id,
+            "name": name,
+            "type": "file",
+            "check_name_mode": "refuse",
+            "part_info_list": parts,
+        });
+        let created = self
+            .api("/adrive/v1.0/openFile/create", &create_body)
+            .map_err(|e| format!("创建云端文件 {} 失败：{}", name, e))?;
+        let file_id = str_field(&created, "file_id");
+        let upload_id = str_field(&created, "upload_id");
+        if file_id.is_empty() {
+            return Err(format!("创建云端文件 {} 失败：接口未返回 file_id", name));
+        }
+        let rapid = created
+            .get("rapid_upload")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if !rapid && count > 0 {
+            let upload_parts = created
+                .get("part_info_list")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for i in 0..count {
+                let url = upload_parts
+                    .get(i)
+                    .map(|p| str_field(p, "upload_url"))
+                    .unwrap_or_default();
+                if url.is_empty() {
+                    return Err(format!("上传 {} 失败：未获取到分片上传地址", name));
+                }
+                let start = i * PART_SIZE;
+                let end = (start + PART_SIZE).min(bytes.len());
+                let chunk = &bytes[start..end];
+                let (st, resp) = native::http_request_raw(
+                    "PUT",
+                    &url,
+                    "",
+                    Some(chunk),
+                    64 * 1024,
+                    TRANSFER_TIMEOUT_MS,
+                )
+                .map_err(|e| format!("上传 {} 失败：{}", name, e))?;
+                if !(200..300).contains(&st) && st != 409 {
+                    return Err(format!(
+                        "上传 {} 失败（HTTP {}）：{}",
+                        name,
+                        st,
+                        body_snippet(&resp)
+                    ));
+                }
+            }
+        }
+        let _ = self.api(
+            "/adrive/v1.0/openFile/complete",
+            &json!({
+                "drive_id": self.auth.drive_id,
+                "file_id": file_id,
+                "upload_id": upload_id,
+            }),
+        )
+        .map_err(|e| format!("完成上传 {} 失败：{}", name, e))?;
+        Ok(file_id)
+    }
+
+    fn trash_file(&mut self, file_id: &str) {
+        let _ = self.api(
+            "/adrive/v1.0/openFile/recyclebin/trash",
+            &json!({
+                "drive_id": self.auth.drive_id,
+                "file_id": file_id,
+            }),
+        );
+    }
+
+    fn download_file(&mut self, file_id: &str, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+        let v = self.api(
+            "/adrive/v1.0/openFile/getDownloadUrl",
+            &json!({
+                "drive_id": self.auth.drive_id,
+                "file_id": file_id,
+                "expire_sec": 300,
+            }),
+        )?;
+        let url = str_field(&v, "url");
+        if url.is_empty() {
+            return Err("获取云端文件下载地址失败".into());
+        }
+        let dest_str = dest.to_string_lossy().to_string();
+        let (st, written, err_body) =
+            native::http_download_with_headers(&url, "Accept: */*\r\n", &dest_str, max_bytes, TRANSFER_TIMEOUT_MS)?;
+        if (200..300).contains(&st) {
+            Ok(written)
+        } else {
+            Err(format!(
+                "下载云端文件失败（HTTP {}）：{}",
+                st,
+                body_snippet(&err_body)
+            ))
+        }
+    }
+}
+
+fn is_already_exists(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("AlreadyExists")
+        || lower.contains("already exists")
+        || lower.contains("alreadyexist")
+        || err.contains("文件已存在")
+        || err.contains("同名")
 }
 
 // ============================================================ 清单模型 ============================================================
@@ -185,295 +826,7 @@ pub fn format_summary(res: Result<CloudSyncSummary, String>) -> (String, bool) {
     }
 }
 
-// ============================================================ WebDAV 客户端 ============================================================
-
-struct DavCtx {
-    base: String,
-    dir_segs: Vec<String>,
-    auth_header: Option<String>,
-    created: HashSet<String>,
-}
-
-impl DavCtx {
-    fn new(cfg: &WebDavConfig) -> Result<Self, String> {
-        let (base, dir_segs) = cfg.normalized()?;
-        let auth_header = if cfg.username.is_empty() && cfg.password.is_empty() {
-            None
-        } else {
-            let raw = format!("{}:{}", cfg.username, cfg.password);
-            Some(format!("Authorization: Basic {}\r\n", base64(raw.as_bytes())))
-        };
-        Ok(Self {
-            base,
-            dir_segs,
-            auth_header,
-            created: HashSet::new(),
-        })
-    }
-
-    fn headers(&self, extra: &str) -> String {
-        let mut h = String::new();
-        if let Some(a) = &self.auth_header {
-            h.push_str(a);
-        }
-        h.push_str(extra);
-        h
-    }
-
-    fn url_for(&self, extra: &[String], is_dir: bool) -> String {
-        let chain: Vec<String> = self
-            .dir_segs
-            .iter()
-            .cloned()
-            .chain(extra.iter().cloned())
-            .collect();
-        self.url_for_chain(&chain, is_dir)
-    }
-
-    /// `chain` 是相对于 WebDAV 根地址的完整目录段（包含 `dir_segs`）。
-    fn url_for_chain(&self, chain: &[String], is_dir: bool) -> String {
-        let mut url = self.base.clone();
-        for seg in chain {
-            url.push('/');
-            url.push_str(&pct_encode_seg(seg));
-        }
-        if is_dir {
-            url.push('/');
-        }
-        url
-    }
-
-    fn send(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &str,
-        body: Option<&[u8]>,
-        max_bytes: usize,
-        timeout_ms: u32,
-    ) -> Result<(u32, Vec<u8>), String> {
-        native::http_request_raw(method, url, headers, body, max_bytes, timeout_ms)
-    }
-
-    /// 创建远端目录（递归创建本级与所有父级；已存在的目录返回 405 也视为成功）。
-    fn ensure_subdir(&mut self, extra: &[String]) -> Result<(), String> {
-        let chain: Vec<String> = self
-            .dir_segs
-            .iter()
-            .cloned()
-            .chain(extra.iter().cloned())
-            .collect();
-        let mut prefix: Vec<String> = Vec::new();
-        for seg in chain {
-            prefix.push(seg);
-            let key = prefix.join("/");
-            if self.created.contains(&key) {
-                continue;
-            }
-            let url = self.url_for_chain(&prefix, true);
-            let headers = self.headers("Depth: 0\r\n");
-            let (st, body) = self.send("MKCOL", &url, &headers, None, 64 * 1024, TIMEOUT_MS)?;
-            match st {
-                200 | 201 | 204 | 405 => {
-                    self.created.insert(key);
-                }
-                401 | 403 => return Err(http_error("创建云端目录", st, &body)),
-                409 => {
-                    return Err(
-                        "创建云端目录失败（HTTP 409）：请确认 WebDAV 地址指向可写的网盘目录（如 Alist 的 http://IP:5244/dav/网盘名）以及远端目录名"
-                            .into(),
-                    )
-                }
-                _ => return Err(http_error("创建云端目录", st, &body)),
-            }
-        }
-        Ok(())
-    }
-
-    fn propfind(&self, extra: &[String], depth: u32) -> Result<(u32, Vec<u8>), String> {
-        let url = self.url_for(extra, true);
-        let headers = self.headers(&format!(
-            "Depth: {}\r\nContent-Type: application/xml; charset=utf-8\r\nAccept: */*\r\n",
-            depth
-        ));
-        self.send(
-            "PROPFIND",
-            &url,
-            &headers,
-            Some(PROPFIND_BODY.as_bytes()),
-            MAX_XML_BYTES,
-            TIMEOUT_MS,
-        )
-    }
-
-    fn list_subdirs(&mut self, extra: &[String]) -> Result<Vec<String>, String> {
-        let url = self.url_for(extra, true);
-        let (st, body) = self.propfind(extra, 1)?;
-        match st {
-            200 | 207 => {
-                let xml = String::from_utf8_lossy(&body);
-                let mut out: Vec<String> = Vec::new();
-                for item in parse_propfind(&xml, &url) {
-                    if item.is_dir && !out.contains(&item.name) {
-                        out.push(item.name);
-                    }
-                }
-                Ok(out)
-            }
-            404 | 409 => Ok(Vec::new()),
-            401 | 403 => Err(http_error("读取云端目录", st, &body)),
-            _ => Err(http_error("读取云端目录", st, &body)),
-        }
-    }
-
-    fn get_file(&self, extra: &[String], max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-        let url = self.url_for(extra, false);
-        let headers = self.headers("Accept: */*\r\n");
-        let (st, body) = self.send("GET", &url, &headers, None, max_bytes, TIMEOUT_MS)?;
-        match st {
-            200..=299 => Ok(Some(body)),
-            404 | 409 => Ok(None),
-            401 | 403 => Err(http_error("读取云端文件", st, &body)),
-            _ => Err(http_error("读取云端文件", st, &body)),
-        }
-    }
-
-    fn put_file(&self, extra: &[String], bytes: &[u8], content_type: &str) -> Result<(), String> {
-        let url = self.url_for(extra, false);
-        let headers = self.headers(&format!("Content-Type: {}\r\n", content_type));
-        let (st, body) = self.send(
-            "PUT",
-            &url,
-            &headers,
-            Some(bytes),
-            256 * 1024,
-            TRANSFER_TIMEOUT_MS,
-        )?;
-        match st {
-            200..=299 => Ok(()),
-            401 | 403 => Err(http_error("上传云端文件", st, &body)),
-            409 => Err("上传云端文件失败（HTTP 409）：云端目录不存在".into()),
-            _ => Err(http_error("上传云端文件", st, &body)),
-        }
-    }
-
-    fn delete_file(&self, extra: &[String]) -> Result<(), String> {
-        let url = self.url_for(extra, false);
-        let headers = self.headers("");
-        let (st, body) = self.send("DELETE", &url, &headers, None, 64 * 1024, TIMEOUT_MS)?;
-        match st {
-            200..=299 | 404 => Ok(()),
-            _ => Err(http_error("删除云端测试文件", st, &body)),
-        }
-    }
-
-    fn download_file(&self, extra: &[String], dest: &Path, max_bytes: u64) -> Result<u64, String> {
-        let url = self.url_for(extra, false);
-        let headers = self.headers("Accept: */*\r\n");
-        let dest_str = dest.to_string_lossy().to_string();
-        let (st, written, err_body) = native::http_download_with_headers(
-            &url,
-            &headers,
-            &dest_str,
-            max_bytes,
-            TRANSFER_TIMEOUT_MS,
-        )?;
-        match st {
-            200..=299 => Ok(written),
-            401 | 403 => Err(http_error("下载云端文件", st, &err_body)),
-            404 => Err("云端存档文件不存在（404）".into()),
-            _ => Err(http_error("下载云端文件", st, &err_body)),
-        }
-    }
-
-    fn delete_dir(&self, extra: &[String]) -> Result<(), String> {
-        let url = self.url_for(extra, true);
-        let headers = self.headers("");
-        let (st, body) = self.send("DELETE", &url, &headers, None, 64 * 1024, TIMEOUT_MS)?;
-        match st {
-            200 | 202 | 204 | 404 => Ok(()),
-            401 | 403 => Err(http_error("清理旧云端快照", st, &body)),
-            _ => Err(http_error("清理旧云端快照", st, &body)),
-        }
-    }
-}
-
-fn http_error(action: &str, status: u32, body: &[u8]) -> String {
-    match status {
-        401 => "WebDAV 认证失败（401）：请检查用户名和密码（坚果云 / 第三方服务请使用应用密码）".into(),
-        403 => "WebDAV 拒绝访问（403）：请检查账号权限或目录是否可写".into(),
-        404 => "WebDAV 地址或云端路径不存在（404）".into(),
-        405 => "WebDAV 请求被拒绝（405）：请检查地址是否指向 WebDAV 入口".into(),
-        _ => {
-            let snippet: String = String::from_utf8_lossy(body)
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(120)
-                .collect();
-            if snippet.is_empty() {
-                format!("{}失败（HTTP {}）", action, status)
-            } else {
-                format!("{}失败（HTTP {}）：{}", action, status, snippet)
-            }
-        }
-    }
-}
-
-// ============================================================ 测试连接 ============================================================
-
-pub fn test_connection(cfg: &WebDavConfig) -> Result<String, String> {
-    let mut ctx = DavCtx::new(cfg)?;
-    // 1) 探测 WebDAV 根地址与认证
-    let base_root = format!("{}/", ctx.base);
-    let headers = ctx.headers("Depth: 0\r\nContent-Type: application/xml; charset=utf-8\r\n");
-    let (st, body) = ctx.send(
-        "PROPFIND",
-        &base_root,
-        &headers,
-        Some(PROPFIND_BODY.as_bytes()),
-        256 * 1024,
-        TIMEOUT_MS,
-    )?;
-    match st {
-        200 | 207 => {}
-        404 => {
-            return Err(
-                "WebDAV 地址不存在（404）：Alist / OpenList 请填到可写的网盘目录，如 http://IP:5244/dav/网盘名".into(),
-            )
-        }
-        401 | 403 => return Err(http_error("连接 WebDAV", st, &body)),
-        _ => return Err(http_error("连接 WebDAV", st, &body)),
-    }
-    // 2) 创建并确认远端目录
-    ctx.ensure_subdir(&[])?;
-    let _ = ctx.list_subdirs(&[])?;
-    // 3) 写一个探针文件并删除，确认账号确实有写入权限
-    let probe_name = format!("gt_probe_{}.txt", now_ms());
-    let probe_segs = vec![probe_name];
-    if let Err(e) = ctx.put_file(&probe_segs, b"GameToolbox WebDAV probe", "text/plain; charset=utf-8") {
-        return Err(format!(
-            "{}（请确认 WebDAV 地址指向可写目录，例如 Alist 的 /dav/网盘名；远端目录：{}）",
-            e,
-            ctx.dir_segs.join("/")
-        ));
-    }
-    let _ = ctx.delete_file(&probe_segs);
-    Ok("连接成功，远端目录可读写".to_string())
-}
-
 // ============================================================ 云同步主流程 ============================================================
-
-fn segs(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -624,26 +977,50 @@ fn scan_local(entry: &SaveEntry) -> Result<LocalScan, String> {
     })
 }
 
+fn snap_name_valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn read_latest_manifest(
-    ctx: &mut DavCtx,
+    client: &mut CloudClient,
     key: &str,
 ) -> Result<Option<(String, CloudManifest)>, String> {
-    let snaps_root = segs(&["games", key, "snapshots"]);
-    let mut snaps = ctx.list_subdirs(&snaps_root)?;
+    let Some(snaps_id) = client.resolve_dir(&[
+        ROOT_DIR, SAVES_DIR, "games", key, "snapshots",
+    ])?
+    else {
+        return Ok(None);
+    };
+    let mut snaps: Vec<String> = client
+        .list_children(&snaps_id)?
+        .into_iter()
+        .filter(|it| it.is_folder && snap_name_valid(&it.name))
+        .map(|it| it.name)
+        .collect();
     snaps.sort_by(|a, b| b.cmp(a));
     for snap in snaps.into_iter().take(8) {
-        if snap.is_empty()
-            || snap.len() > 80
-            || !snap
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            continue;
-        }
-        let msegs = segs(&["games", key, "snapshots", &snap, "manifest.json"]);
-        let Some(bytes) = ctx.get_file(&msegs, MAX_MANIFEST_BYTES)? else {
+        let Some(snap_id) =
+            client.resolve_dir(&[ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap])?
+        else {
             continue;
         };
+        let items = client.list_children(&snap_id)?;
+        let Some(man) = items
+            .into_iter()
+            .find(|it| !it.is_folder && it.name == "manifest.json")
+        else {
+            continue;
+        };
+        if man.size > MAX_MANIFEST_BYTES as u64 {
+            continue;
+        }
+        let bytes = client.download_manifest(&man.file_id)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            continue;
+        }
         let Ok(m) = serde_json::from_slice::<CloudManifest>(&bytes) else {
             continue;
         };
@@ -656,13 +1033,13 @@ fn read_latest_manifest(
 }
 
 fn find_remote(
-    ctx: &mut DavCtx,
+    client: &mut CloudClient,
     entry: &SaveEntry,
 ) -> Result<Option<(String, String, CloudManifest)>, String> {
     let mut best: Option<(String, String, CloudManifest)> = None;
     let keys = game_keys(entry);
     for key in &keys {
-        if let Some((snap, m)) = read_latest_manifest(ctx, key)? {
+        if let Some((snap, m)) = read_latest_manifest(client, key)? {
             if !sync::same_game(&entry.appid, &entry.name, &m.appid, &m.name) {
                 continue;
             }
@@ -679,13 +1056,16 @@ fn find_remote(
     // 候选键都未命中时扫一遍 games/ 下的 app_ 目录按名称兜底匹配。
     if best.is_none() && sync::sanitize_appid(&entry.appid).is_empty() {
         let mut extra: Vec<(String, String, CloudManifest)> = Vec::new();
-        for key in ctx.list_subdirs(&segs(&["games"]))? {
-            if keys.contains(&key) || !key.starts_with("app_") {
-                continue;
-            }
-            if let Some((snap, m)) = read_latest_manifest(ctx, &key)? {
-                if sync::same_game(&entry.appid, &entry.name, &m.appid, &m.name) {
-                    extra.push((key, snap, m));
+        if let Some(games_id) = client.resolve_dir(&[ROOT_DIR, SAVES_DIR, "games"])? {
+            let children = client.list_children(&games_id)?;
+            for item in children {
+                if !item.is_folder || keys.contains(&item.name) || !item.name.starts_with("app_") {
+                    continue;
+                }
+                if let Some((snap, m)) = read_latest_manifest(client, &item.name)? {
+                    if sync::same_game(&entry.appid, &entry.name, &m.appid, &m.name) {
+                        extra.push((item.name, snap, m));
+                    }
                 }
             }
         }
@@ -697,20 +1077,24 @@ fn find_remote(
     Ok(best)
 }
 
-fn cleanup_snapshots(ctx: &mut DavCtx, key: &str) -> Result<(), String> {
-    let base = segs(&["games", key, "snapshots"]);
-    let mut dirs = ctx.list_subdirs(&base)?;
-    dirs.sort_by(|a, b| b.cmp(a));
+fn cleanup_snapshots(client: &mut CloudClient, key: &str) {
+    let Ok(Some(snaps_id)) =
+        client.resolve_dir(&[ROOT_DIR, SAVES_DIR, "games", key, "snapshots"])
+    else {
+        return;
+    };
+    let Ok(mut dirs) = client.list_children(&snaps_id) else {
+        return;
+    };
+    dirs.retain(|it| it.is_folder && snap_name_valid(&it.name));
+    dirs.sort_by(|a, b| b.name.cmp(&a.name));
     for old in dirs.into_iter().skip(SNAPSHOT_KEEP) {
-        let mut s = base.clone();
-        s.push(old);
-        let _ = ctx.delete_dir(&s);
+        client.trash_file(&old.file_id);
     }
-    Ok(())
 }
 
 fn upload_snapshot(
-    ctx: &mut DavCtx,
+    client: &mut CloudClient,
     entry: &SaveEntry,
     scan: &LocalScan,
     key: &str,
@@ -720,29 +1104,29 @@ fn upload_snapshot(
 ) -> Result<(), String> {
     let ts = now_ms();
     let snap = format!("{:013}_{}", ts, short_device_id(device_id));
-    let snap_root = segs(&["games", key, "snapshots", &snap]);
-    let mut dir_extra = snap_root.clone();
-    dir_extra.push("files".into());
-    ctx.ensure_subdir(&dir_extra)?;
+    let files_id = client.ensure_dir(&[
+        ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap, "files",
+    ])?;
 
     for (f, lf) in scan.cloud_files.iter().zip(scan.entries.iter()) {
         let parts: Vec<&str> = f.path.split('/').collect();
-        if parts.len() > 1 {
-            let mut parent_extra = dir_extra.clone();
-            for seg in &parts[..parts.len() - 1] {
-                parent_extra.push((*seg).to_string());
-            }
-            ctx.ensure_subdir(&parent_extra)?;
+        if parts.is_empty() {
+            return Err("存档路径无效".into());
         }
-        let mut fsegs = dir_extra.clone();
-        for seg in &parts {
-            fsegs.push((*seg).to_string());
-        }
+        let parent_id = if parts.len() > 1 {
+            let mut segs: Vec<&str> = vec![
+                ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap, "files",
+            ];
+            segs.extend_from_slice(&parts[..parts.len() - 1]);
+            client.ensure_dir(&segs)?
+        } else {
+            files_id.clone()
+        };
         let bytes = fs::read(&lf.abs).map_err(|e| format!("读取 {} 失败：{}", f.path, e))?;
         if bytes.len() as u64 != f.size || sha256_bytes_hex(&bytes) != f.sha256 {
             return Err(format!("{} 在同步过程中发生变化，请重试", f.path));
         }
-        ctx.put_file(&fsegs, &bytes, "application/octet-stream")?;
+        client.upload_file(&parent_id, parts[parts.len() - 1], &bytes)?;
     }
 
     // 上传期间游戏可能仍在写存档：确认文件列表 / 大小 / 修改时间没变再提交清单
@@ -764,17 +1148,16 @@ fn upload_snapshot(
         files: scan.cloud_files.clone(),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("生成清单失败：{}", e))?;
-    let mut msegs = snap_root;
-    msegs.push("manifest.json".into());
-    ctx.put_file(&msegs, &json, "application/json; charset=utf-8")?;
+    let snap_id = client.ensure_dir(&[ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap])?;
+    client.upload_file(&snap_id, "manifest.json", &json)?;
 
     // 旧快照清理失败不影响本次同步结果
-    let _ = cleanup_snapshots(ctx, key);
+    cleanup_snapshots(client, key);
     Ok(())
 }
 
 fn download_snapshot(
-    ctx: &mut DavCtx,
+    client: &mut CloudClient,
     entry: &SaveEntry,
     key: &str,
     snap: &str,
@@ -795,6 +1178,23 @@ fn download_snapshot(
             fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败：{}", e))?;
         }
         for f in &m.files {
+            let parts: Vec<&str> = f.path.split('/').collect();
+            if parts.is_empty() {
+                return Err("云端文件路径无效".into());
+            }
+            let mut dir_segs: Vec<&str> = vec![
+                ROOT_DIR, SAVES_DIR, "games", key, "snapshots", snap, "files",
+            ];
+            dir_segs.extend_from_slice(&parts[..parts.len() - 1]);
+            let Some(parent_id) = client.resolve_dir(&dir_segs)? else {
+                return Err(format!("云端存档文件不存在：{}", f.path));
+            };
+            let Some(item) = client.resolve_child(&parent_id, parts[parts.len() - 1], false)? else {
+                return Err(format!("云端存档文件不存在：{}", f.path));
+            };
+            if item.size != f.size {
+                return Err(format!("{} 云端文件大小与清单不一致", f.path));
+            }
             let dest = if entry.kind == SaveKind::Folder {
                 sync::join_rel(&stage, &f.path)
             } else {
@@ -803,11 +1203,7 @@ fn download_snapshot(
             if let Some(p) = dest.parent() {
                 fs::create_dir_all(p).map_err(|e| format!("创建临时目录失败：{}", e))?;
             }
-            let mut fsegs = segs(&["games", key, "snapshots", snap, "files"]);
-            for seg in f.path.split('/') {
-                fsegs.push(seg.to_string());
-            }
-            let written = ctx.download_file(&fsegs, &dest, f.size.max(1))?;
+            let written = client.download_file(&item.file_id, &dest, f.size.max(1))?;
             if written != f.size {
                 return Err(format!("{} 下载大小不一致", f.path));
             }
@@ -839,13 +1235,13 @@ enum Outcome {
 }
 
 fn sync_entry(
-    ctx: &mut DavCtx,
+    client: &mut CloudClient,
     entry: &SaveEntry,
     device_id: &str,
     device_name: &str,
 ) -> Result<Outcome, String> {
     let scan = scan_local(entry)?;
-    let remote = find_remote(ctx, entry)?;
+    let remote = find_remote(client, entry)?;
     if let Some((_, _, m)) = &remote {
         if m.kind != entry.kind {
             return Err("云端与本机存档类型不一致".into());
@@ -853,7 +1249,7 @@ fn sync_entry(
     }
     if scan.cloud_files.is_empty() {
         if let Some((key, snap, m)) = remote {
-            download_snapshot(ctx, entry, &key, &snap, &m)?;
+            download_snapshot(client, entry, &key, &snap, &m)?;
             return Ok(Outcome::Downloaded);
         }
         return Err("本机存档为空".into());
@@ -865,7 +1261,7 @@ fn sync_entry(
                 .next()
                 .unwrap_or_else(|| "game_empty".to_string());
             let appid = sync::sanitize_appid(&entry.appid);
-            upload_snapshot(ctx, entry, &scan, &key, device_id, device_name, &appid)?;
+            upload_snapshot(client, entry, &scan, &key, device_id, device_name, &appid)?;
             Ok(Outcome::Uploaded)
         }
         Some((key, snap, m)) => {
@@ -885,10 +1281,10 @@ fn sync_entry(
                 } else {
                     local_appid
                 };
-                upload_snapshot(ctx, entry, &scan, &key, device_id, device_name, &appid)?;
+                upload_snapshot(client, entry, &scan, &key, device_id, device_name, &appid)?;
                 Ok(Outcome::Uploaded)
             } else {
-                download_snapshot(ctx, entry, &key, &snap, &m)?;
+                download_snapshot(client, entry, &key, &snap, &m)?;
                 Ok(Outcome::Downloaded)
             }
         }
@@ -896,78 +1292,58 @@ fn sync_entry(
 }
 
 /// 手动一键云同步：只处理 `save = true` 且本地路径非空的条目。
+/// 同时返回可能刷新过的登录凭据（调用方需要写回 settings.json）。
 pub fn run_cloud_sync(
     store: &Arc<Mutex<SaveStore>>,
-    cfg: &WebDavConfig,
-) -> Result<CloudSyncSummary, String> {
-    let (selected, device_id, device_name) = {
-        let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
-        let sel: Vec<SaveEntry> = st
-            .entries
-            .iter()
-            .filter(|e| e.sync && !e.name.trim().is_empty() && !e.path.trim().is_empty())
-            .cloned()
-            .collect();
-        (sel, st.device_id.clone(), sync::device_name())
-    };
-    if selected.is_empty() {
-        return Err("请先勾选要同步的游戏".into());
-    }
-    let mut ctx = DavCtx::new(cfg)?;
-    ctx.ensure_subdir(&[])?;
-    let mut summary = CloudSyncSummary::default();
-    for entry in &selected {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sync_entry(&mut ctx, entry, &device_id, &device_name)
-        }))
-        .unwrap_or_else(|_| Err("云同步过程异常中断".to_string()));
-        match res {
-            Ok(Outcome::Uploaded) => summary.uploaded += 1,
-            Ok(Outcome::Downloaded) => summary.downloaded += 1,
-            Ok(Outcome::Same) => summary.same += 1,
-            Err(e) => {
-                summary.failed += 1;
-                if summary.first_error.is_none() {
-                    summary.first_error = Some(format!("{}：{}", entry.name, e));
+    auth: &CloudAuth,
+) -> (Result<CloudSyncSummary, String>, CloudAuth) {
+    let mut client = CloudClient::new(auth.clone());
+    let res = (|| -> Result<CloudSyncSummary, String> {
+        if !auth.is_logged_in() {
+            return Err("请先扫码登录阿里云盘".into());
+        }
+        let (selected, device_id, device_name) = {
+            let st = store.lock().map_err(|_| "存档数据忙".to_string())?;
+            let sel: Vec<SaveEntry> = st
+                .entries
+                .iter()
+                .filter(|e| e.sync && !e.name.trim().is_empty() && !e.path.trim().is_empty())
+                .cloned()
+                .collect();
+            (sel, st.device_id.clone(), sync::device_name())
+        };
+        if selected.is_empty() {
+            return Err("请先勾选要同步的游戏".into());
+        }
+        client.ensure_ready()?;
+        client.ensure_dir(&[ROOT_DIR, SAVES_DIR])?;
+        let mut summary = CloudSyncSummary::default();
+        for entry in &selected {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sync_entry(&mut client, entry, &device_id, &device_name)
+            }))
+            .unwrap_or_else(|_| Err("云同步过程异常中断".to_string()));
+            match res {
+                Ok(Outcome::Uploaded) => summary.uploaded += 1,
+                Ok(Outcome::Downloaded) => summary.downloaded += 1,
+                Ok(Outcome::Same) => summary.same += 1,
+                Err(e) => {
+                    summary.failed += 1;
+                    if summary.first_error.is_none() {
+                        summary.first_error = Some(format!("{}：{}", entry.name, e));
+                    }
                 }
             }
         }
-    }
-    Ok(summary)
+        Ok(summary)
+    })();
+    let new_auth = client.auth.clone();
+    (res, new_auth)
 }
 
-// ============================================================ 编码 / XML 解析工具 ============================================================
+// ============================================================ 编码工具 ============================================================
 
-fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = (bytes[i] as u32) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
-
-fn pct_encode_seg(s: &str) -> String {
+fn pct_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
@@ -979,255 +1355,13 @@ fn pct_encode_seg(s: &str) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let h = (b[i + 1] as char).to_digit(16);
-            let l = (b[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (h, l) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i..];
-        let Some(semi) = after.find(';') else {
-            out.push_str(after);
-            return out;
-        };
-        let ent = &after[1..semi];
-        let mut handled = true;
-        match ent {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            _ => {
-                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
-                    if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
-                        out.push(c);
-                    } else {
-                        handled = false;
-                    }
-                } else if let Some(dec) = ent.strip_prefix('#') {
-                    if let Some(c) = dec.parse::<u32>().ok().and_then(char::from_u32) {
-                        out.push(c);
-                    } else {
-                        handled = false;
-                    }
-                } else {
-                    handled = false;
-                }
-            }
-        }
-        if handled {
-            rest = &after[semi + 1..];
-        } else {
-            out.push('&');
-            rest = &after[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn url_path(url: &str) -> String {
-    let rest = match url.find("://") {
-        Some(i) => &url[i + 3..],
-        None => url,
-    };
-    match rest.find('/') {
-        Some(i) => rest[i..].to_string(),
-        None => "/".to_string(),
-    }
-}
-
-fn href_to_path(href: &str) -> String {
-    let mut s = href.trim();
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let after = &s[s.find("://").map(|i| i + 3).unwrap_or(0)..];
-        s = match after.find('/') {
-            Some(i) => &after[i..],
-            None => "/",
-        };
-    }
-    if let Some(i) = s.find(['?', '#']) {
-        s = &s[..i];
-    }
-    s.to_string()
-}
-
-#[derive(Default)]
-struct DavItemRaw {
-    href: String,
-    is_dir: bool,
-}
-
-struct DavItem {
-    name: String,
-    is_dir: bool,
-}
-
-/// 极简 PROPFIND 多状态 XML 解析：兼容任意命名空间前缀（d: / D: / lp1: / 无前缀）。
-fn parse_propfind(xml: &str, req_url: &str) -> Vec<DavItem> {
-    let mut raws: Vec<DavItemRaw> = Vec::new();
-    let mut cur: Option<DavItemRaw> = None;
-    let mut in_href = false;
-    let mut href_buf = String::new();
-    let mut pos = 0usize;
-    while pos < xml.len() {
-        if in_href {
-            match xml[pos..].find('<') {
-                Some(rel) => {
-                    href_buf.push_str(&xml[pos..pos + rel]);
-                    pos += rel;
-                }
-                None => {
-                    href_buf.push_str(&xml[pos..]);
-                    break;
-                }
-            }
-        }
-        let Some(lt_rel) = xml[pos..].find('<') else {
-            break;
-        };
-        pos += lt_rel;
-        let Some(gt_rel) = xml[pos..].find('>') else {
-            break;
-        };
-        let inner = &xml[pos + 1..pos + gt_rel];
-        pos += gt_rel + 1;
-        let t = inner.trim();
-        if t.is_empty() || t.starts_with('!') || t.starts_with('?') {
-            continue;
-        }
-        let closing = t.starts_with('/');
-        let body = if closing { t[1..].trim_start() } else { t };
-        let self_close = body.ends_with('/');
-        let body_trim = body.trim_end_matches('/').trim_end();
-        let raw_name = body_trim
-            .split(|c: char| c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        let local = raw_name
-            .rsplit(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match local.as_str() {
-            "response" => {
-                if closing {
-                    if let Some(c) = cur.take() {
-                        raws.push(c);
-                    }
-                } else if !self_close {
-                    cur = Some(DavItemRaw::default());
-                }
-            }
-            "href" => {
-                if closing {
-                    in_href = false;
-                    if let Some(c) = cur.as_mut() {
-                        c.href = xml_unescape(href_buf.trim());
-                    }
-                    href_buf.clear();
-                } else if !self_close {
-                    in_href = true;
-                    href_buf.clear();
-                }
-            }
-            "collection" => {
-                if !closing {
-                    if let Some(c) = cur.as_mut() {
-                        c.is_dir = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let req_path = percent_decode(&url_path(req_url));
-    let req_trim = req_path.trim_end_matches('/').to_string();
-    let mut out = Vec::new();
-    for raw in raws {
-        if raw.href.is_empty() {
-            continue;
-        }
-        let path = percent_decode(&href_to_path(&raw.href));
-        if path.trim_end_matches('/') == req_trim {
-            continue;
-        }
-        let trimmed = path.trim_end_matches('/');
-        let name = trimmed.rsplit('/').next().unwrap_or("");
-        if name.is_empty() || name == "." || name == ".." {
-            continue;
-        }
-        out.push(DavItem {
-            name: name.to_string(),
-            is_dir: raw.is_dir,
-        });
-    }
-    out
+fn query_encode(s: &str) -> String {
+    pct_encode(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_basic() {
-        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
-        assert_eq!(base64(b"a"), "YQ==");
-        assert_eq!(base64(b"ab"), "YWI=");
-    }
-
-    #[test]
-    fn percent_encoding_roundtrip() {
-        let s = "测试 save 01";
-        assert_eq!(percent_decode(&pct_encode_seg(s)), s);
-    }
-
-    #[test]
-    fn parse_propfind_namespaces() {
-        let xml = r#"<?xml version="1.0"?>
-<D:multistatus xmlns:D="DAV:">
-  <D:response>
-    <D:href>/dav/GameToolbox/Saves/</D:href>
-    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
-  </D:response>
-  <D:response>
-    <D:href>/dav/GameToolbox/Saves/game%20one/</D:href>
-    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
-  </D:response>
-  <D:response>
-    <D:href>/dav/GameToolbox/Saves/file.txt</D:href>
-    <D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat>
-  </D:response>
-</D:multistatus>"#;
-        let items = parse_propfind(xml, "http://host/dav/GameToolbox/Saves/");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].name, "game one");
-        assert!(items[0].is_dir);
-        assert_eq!(items[1].name, "file.txt");
-        assert!(!items[1].is_dir);
-    }
 
     #[test]
     fn manifest_digest_roundtrip() {
@@ -1246,5 +1380,30 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_manifest(&m).is_ok());
+    }
+
+    #[test]
+    fn query_encoding_roundtrip() {
+        assert_eq!(query_encode("a b/c?d=e"), "a%20b%2Fc%3Fd%3De");
+    }
+
+    #[test]
+    fn parse_qr_poll_states() {
+        assert_eq!(
+            parse_qr_poll(&json!({"status": "WaitLogin"})).unwrap(),
+            QrPoll::Waiting
+        );
+        assert_eq!(
+            parse_qr_poll(&json!({"status": "ScanSuccess"})).unwrap(),
+            QrPoll::Scanned
+        );
+        assert_eq!(
+            parse_qr_poll(&json!({"status": "Expired"})).unwrap(),
+            QrPoll::Expired
+        );
+        match parse_qr_poll(&json!({"status": "LoginSuccess", "authCode": "code123"})).unwrap() {
+            QrPoll::Confirmed { access_token, .. } => assert_eq!(access_token, "code123"),
+            other => panic!("unexpected {:?}", other),
+        }
     }
 }

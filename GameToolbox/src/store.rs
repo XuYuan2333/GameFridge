@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.18.0";
+pub const APP_VERSION: &str = "0.19.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -133,18 +133,16 @@ pub struct Settings {
     pub auto_update: bool,
     /// 面板显示在哪块屏幕：显示器设备名（如 \.\DISPLAY1）；空 = 主屏
     pub panel_display: String,
-    /// 局域网存档同步开关（开启后广播发现同局域网的其它工具箱并开放存档清单/传输）
-    /// 上次选择的同步目标设备 id（空 = 自动选择第一台在线设备）
-    pub save_sync_peer: String,
     /// OpenAI 兼容 AI 接口配置（设置 → AI 模型）
     pub ai_base_url: String,
     pub ai_model: String,
     pub ai_api_key: String,
-    /// 第三方云盘 WebDAV 云存档（设置 → 云存档，兼容 Alist / OpenList / CloudDrive2 / 坚果云）
-    pub cloud_webdav_url: String,
-    pub cloud_webdav_user: String,
-    pub cloud_webdav_pass: String,
-    pub cloud_webdav_dir: String,
+    /// 阿里云盘云存档登录凭据（扫码登录后自动写入，无需用户手填）
+    pub cloud_refresh_token: String,
+    pub cloud_access_token: String,
+    pub cloud_token_expires_ms: u64,
+    pub cloud_drive_id: String,
+    pub cloud_user_name: String,
 }
 
 impl Default for Settings {
@@ -167,14 +165,14 @@ impl Default for Settings {
             sleep_wait_secs: 3,
             auto_update: true,
             panel_display: String::new(),
-            save_sync_peer: String::new(),
             ai_base_url: "https://api.openai.com/v1".to_string(),
             ai_model: "gpt-4o-mini".to_string(),
             ai_api_key: String::new(),
-            cloud_webdav_url: String::new(),
-            cloud_webdav_user: String::new(),
-            cloud_webdav_pass: String::new(),
-            cloud_webdav_dir: "GameToolbox/Saves".to_string(),
+            cloud_refresh_token: String::new(),
+            cloud_access_token: String::new(),
+            cloud_token_expires_ms: 0,
+            cloud_drive_id: String::new(),
+            cloud_user_name: String::new(),
         }
     }
 }
