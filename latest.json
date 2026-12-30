@@ -1,9 +1,9 @@
 {
-  "version": "0.17.0",
+  "version": "0.18.0",
   "asset": "GameToolbox.exe",
-  "sha256": "ae130255ce6b2db743ad620aee5db31c2645eefb8b1d37629795b6e2a4f4e735",
-  "size": 4617728,
-  "tag": "v0.17.0",
-  "notes": "原生 Win32 输入框修复掌机无法输入（支持实体键盘、输入法、系统触摸键盘）；删除游戏自动扫描；设置新增 OpenAI 兼容 AI 模型配置与测试连接；存档添加/编辑支持选择游戏安装文件夹由 AI 分析目录、联网搜索、识别并配置本机存档路径与封面，并通过局域网协调其它电脑自动配置；保留手动选择文件夹、搜索/上传封面等人工兜底；仍为手动勾选一键同步。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.17.0"
+  "sha256": "4ed8c2bb1578c3c86852a6bbf60f2ad5b33eab6c4a64747f342ae6bfc541c92e",
+  "size": 4761600,
+  "tag": "v0.18.0",
+  "notes": "新增第三方云盘 WebDAV 云存档（兼容 Alist / OpenList / CloudDrive2 / 坚果云）：设置页填地址、用户名、密码、远端目录并测试连接，存档页底部新增手动「云同步」按钮（保留局域网一键同步），只同步已勾选游戏；云端不可变快照保留 5 份，内容 SHA-256 一致跳过，不同则较新修改时间覆盖并逐文件校验，下载前备份本机旧存档保留 5 份；Alist / OpenList 地址请填到可写网盘目录，如 http://IP:5244/dav/网盘名。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.18.0"
 }
