@@ -93,35 +93,6 @@ impl CloudLoginMsg {
     }
 }
 
-/// 预光栅化的二维码：按行保存连续深色段（row, start_col, run_len），绘制时每段一个矩形。
-pub(crate) struct QrRaster {
-    pub size: usize,
-    pub runs: Vec<(usize, usize, usize)>,
-}
-
-fn rasterize_qr(url: &str) -> Result<QrRaster, String> {
-    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
-        .map_err(|e| format!("生成二维码失败：{}", e))?;
-    let size = code.width();
-    let colors = code.to_colors();
-    let mut runs = Vec::new();
-    for y in 0..size {
-        let mut x = 0;
-        while x < size {
-            if matches!(colors[y * size + x], qrcode::Color::Dark) {
-                let start = x;
-                while x < size && matches!(colors[y * size + x], qrcode::Color::Dark) {
-                    x += 1;
-                }
-                runs.push((y, start, x - start));
-            } else {
-                x += 1;
-            }
-        }
-    }
-    Ok(QrRaster { size, runs })
-}
-
 fn cloud_login_worker(
     gen: u64,
     active: std::sync::Arc<AtomicU64>,
@@ -215,7 +186,7 @@ fn cloud_login_worker(
 /// 扫码登录弹窗状态（全局最上层弹窗，可从设置页或存档页打开）。
 pub(crate) struct CloudLoginModal {
     pub gen: u64,
-    pub raster: Option<QrRaster>,
+    pub qr_tex: Option<egui::TextureHandle>,
     pub status: String,
     pub error: Option<String>,
     pub busy: bool,
@@ -759,25 +730,26 @@ impl App {
             }
             match msg {
                 CloudLoginMsg::Qr { result, .. } => match result {
-                    Ok(info) => match rasterize_qr(&info.qr_url) {
-                        Ok(raster) => {
-                            modal.busy = false;
-                            modal.scanned = false;
-                            modal.error = None;
-                            modal.raster = Some(raster);
-                            modal.status = "请用阿里云盘 App 扫码登录".into();
-                        }
-                        Err(e) => {
-                            modal.busy = false;
-                            modal.raster = None;
-                            modal.error = Some(e);
-                            modal.status = "二维码生成失败".into();
-                        }
-                    },
+                    Ok(info) => {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [info.image_w.max(1), info.image_h.max(1)],
+                            &info.image_rgba,
+                        );
+                        let tex = ctx.load_texture(
+                            format!("cloud_login_qr_{}", modal.gen),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        modal.busy = false;
+                        modal.scanned = false;
+                        modal.error = None;
+                        modal.qr_tex = Some(tex);
+                        modal.status = "请用阿里云盘 App 扫码登录".into();
+                    }
                     Err(e) => {
                         modal.busy = false;
                         modal.scanned = false;
-                        modal.raster = None;
+                        modal.qr_tex = None;
                         modal.error = Some(e);
                         modal.status = "获取二维码失败".into();
                     }
@@ -829,7 +801,7 @@ impl App {
             Err(e) => {
                 if let Some(modal) = self.cloud_login.as_mut() {
                     modal.busy = false;
-                    modal.raster = None;
+                    modal.qr_tex = None;
                     modal.scanned = false;
                     modal.error = Some(e);
                     modal.status = "登录失败".into();
@@ -847,7 +819,7 @@ impl App {
         self.cloud_pending_sync = pending_sync;
         self.cloud_login = Some(CloudLoginModal {
             gen,
-            raster: None,
+            qr_tex: None,
             status: "正在生成二维码…".into(),
             error: None,
             busy: true,
@@ -1731,7 +1703,7 @@ impl App {
         let busy = m.busy;
         let scanned = m.scanned;
         let pending = m.pending_sync;
-        let raster = m.raster.as_ref().map(|r| (r.size, r.runs.clone()));
+        let qr_tex = m.qr_tex.as_ref().map(|t| t.id());
         let t = if animations_enabled() && self.modal_kind == 12 {
             ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
         } else {
@@ -1801,22 +1773,16 @@ impl App {
                     Pos2::new(qr_center_x, qr_top + qr_box * 0.5),
                     egui::vec2(qr_box, qr_box),
                 );
-                match &raster {
-                    Some((size, runs)) => {
+                match qr_tex {
+                    Some(tex) => {
                         p.rect_filled(qr_rect, Rounding::same(10.0), Color32::WHITE);
-                        let modules = (*size + 8) as f32;
-                        let cell = (qr_box / modules).floor().max(2.0);
-                        let actual = cell * modules;
-                        let ox = qr_center_x - actual * 0.5 + cell * 4.0;
-                        let oy = qr_top + (qr_box - actual) * 0.5 + cell * 4.0;
-                        let dark = Color32::from_rgb(10, 16, 28);
-                        for (row, start, len) in runs {
-                            let r = Rect::from_min_size(
-                                Pos2::new(ox + *start as f32 * cell, oy + *row as f32 * cell),
-                                egui::vec2(*len as f32 * cell, cell),
-                            );
-                            p.rect_filled(r, Rounding::ZERO, dark);
-                        }
+                        let img_rect = qr_rect.shrink(4.0);
+                        p.image(
+                            tex,
+                            img_rect,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     }
                     None => {
                         p.rect_filled(qr_rect, Rounding::same(10.0), CARD3);
@@ -1907,7 +1873,7 @@ impl App {
                     ids::CLOUD_LOGIN_RETRY,
                     retry_rect,
                     !busy,
-                    if raster.is_none() { BtnKind::Primary } else { BtnKind::Soft },
+                    if qr_tex.is_none() { BtnKind::Primary } else { BtnKind::Soft },
                     Some("refresh"),
                     if busy { "生成中…" } else { "刷新二维码" },
                 ) {

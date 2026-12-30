@@ -280,6 +280,71 @@ fn decode_and_cache(_path: &Path) -> Result<String, String> {
     Err("当前系统不支持本地图片解码".into())
 }
 
+/// 将内存中的图片字节（JPEG / PNG / BMP）解码成 RGBA 像素（用于阿里云盘登录二维码）。
+#[cfg(windows)]
+pub fn decode_image_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect, GUID_WICPixelFormat32bppRGBA,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_DISABLE_OLE1DDE,
+        COINIT_MULTITHREADED,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| "WIC 解码器不可用".to_string())?;
+        let stream = factory.CreateStream().map_err(|_| "WIC 流创建失败".to_string())?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|_| "二维码图片数据无效".to_string())?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .map_err(|_| "二维码图片格式不支持".to_string())?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|_| "二维码图片帧读取失败".to_string())?;
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|_| "WIC 格式转换不可用".to_string())?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|_| "二维码图片格式转换失败".to_string())?;
+        let (mut w, mut h) = (0u32, 0u32);
+        converter
+            .GetSize(&mut w, &mut h)
+            .map_err(|_| "读取二维码尺寸失败".to_string())?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return Err("二维码图片尺寸无效".to_string());
+        }
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let rect = WICRect {
+            X: 0,
+            Y: 0,
+            Width: w as i32,
+            Height: h as i32,
+        };
+        converter
+            .CopyPixels(&rect, w * 4, &mut buf)
+            .map_err(|_| "二维码图片解码失败".to_string())?;
+        Ok((w as usize, h as usize, buf))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn decode_image_rgba(_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    Err("当前系统不支持图片解码".into())
+}
+
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {

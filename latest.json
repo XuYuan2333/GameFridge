@@ -1,9 +1,9 @@
 {
-  "version": "0.19.1",
+  "version": "0.19.2",
   "asset": "GameToolbox.exe",
-  "sha256": "d7125345df2ba94979d7e8916b13f319062c41b1bc48653728a67f409ec3df65",
-  "size": 4598784,
-  "tag": "v0.19.1",
-  "notes": "修复扫码登录时「生成登录二维码失败：发送请求失败（Win32=2）」：更正 WinINet 请求标志（原先误用 INTERNET_FLAG_OFFLINE 与错误的 SECURE 常量），同时恢复阿里云盘开放平台 API、扫码状态查询、AI 联网搜索 / OpenAI 接口与文件下载等全部 HTTPS 请求；其余同 v0.19.0（仅阿里云盘云存档、扫码登录、直传云盘、手动一键同步，移除局域网与 WebDAV）。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.1"
+  "sha256": "97e583380a07e5ba61b971fc8e58bd36faa2dc925a1802cc69a5bdd307a837c8",
+  "size": 4566016,
+  "tag": "v0.19.2",
+  "notes": "修复扫码后出现第二个二维码：阿里云盘开放平台返回的 qrCodeUrl 是二维码 JPEG 图片而非登录地址，现下载官方二维码图片并用 WIC 解码后直接显示，移除内置 qrcode 编码依赖；扫码状态直查阿里云盘官方接口，确认后自动换取 token 并同步。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.19.2"
 }

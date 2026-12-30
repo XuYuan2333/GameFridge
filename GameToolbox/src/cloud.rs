@@ -24,7 +24,7 @@ const API_PRIMARY: &str = "https://openapi.alipan.com";
 const API_FALLBACK: &str = "https://openapi.aliyundrive.com";
 const OPLIST_BASE: &str = "https://api.oplist.org";
 const OPLIST_FINGERPRINT: &str = "gtboxcli01";
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 GameToolbox/0.19.1";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 GameToolbox/0.19.2";
 const ROOT_DIR: &str = "GameToolbox";
 const SAVES_DIR: &str = "Saves";
 const TIMEOUT_MS: u32 = 30_000;
@@ -84,9 +84,12 @@ impl CloudAuth {
 
 #[derive(Clone, Debug)]
 pub struct QrCodeInfo {
-    pub qr_url: String,
     pub session_id: String,
     pub expires_in: u64,
+    /// 阿里云盘返回的二维码图片（解码后的 RGBA 像素）
+    pub image_w: usize,
+    pub image_h: usize,
+    pub image_rgba: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,10 +172,18 @@ pub fn login_qr_start() -> Result<QrCodeInfo, String> {
             json_err_msg(&v, "登录服务返回内容异常")
         ));
     }
+    // 阿里云盘返回的 qr_code_url 是一张二维码图片（JPEG），需要下载并解码后直接显示，
+    // 不能把该 URL 本身编码成二维码（否则扫码会打开这张图片，看起来像“又出来一个二维码”）。
+    let img_bytes = native::http_get_bytes(&qr_url, 2 * 1024 * 1024, TIMEOUT_MS)
+        .map_err(|e| format!("下载登录二维码失败：{}", e))?;
+    let (image_w, image_h, image_rgba) = crate::cover::decode_image_rgba(&img_bytes)
+        .map_err(|e| format!("解析登录二维码失败：{}", e))?;
     Ok(QrCodeInfo {
-        qr_url,
         session_id,
         expires_in: 900,
+        image_w,
+        image_h,
+        image_rgba,
     })
 }
 
