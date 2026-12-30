@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod appicon;
 mod audio;
 mod cover;
@@ -17,7 +18,6 @@ mod shell;
 mod sleep;
 mod store;
 mod sync;
-mod savedetect;
 mod ui;
 mod updater;
 

@@ -1087,7 +1087,9 @@ impl App {
         let disp_h = DISP_HEADER + disp_grid_h + DISP_PAD;
         let pause_top = DISP_TOP + disp_h + CARD_GAP;
         let update_top = pause_top + 96.0 + CARD_GAP;
-        let total_h = update_top + 96.0;
+        let ai_top = update_top + 96.0 + CARD_GAP;
+        const AI_H: f32 = 248.0;
+        let total_h = ai_top + AI_H;
         let track = Rect::from_min_max(
             Pos2::new(outer.right() - 6.0, viewport.top() + 2.0),
             Pos2::new(outer.right(), viewport.bottom() - 2.0),
@@ -1113,6 +1115,7 @@ impl App {
                     ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some((pause_top + 49.0, 46.0)),
                     ids::SET_AUTO_UPDATE => Some((update_top + 4.0, 46.0)),
                     ids::SET_UPDATE_ACTION => Some((update_top + 49.0, 46.0)),
+                    ids::SET_AI_TEST => Some((ai_top + 190.0, 48.0)),
                     _ => None,
                 };
                 if let Some((top, h)) = focus_target {
@@ -1482,6 +1485,160 @@ impl App {
             up_label,
         ) {
             self.pending_actions.push(ids::SET_UPDATE_ACTION);
+        }
+
+        // ---------- AI 模型：OpenAI 兼容接口（用于「存档 → 添加游戏」自动识别存档位置） ----------
+        let ai_card = Rect::from_min_size(
+            Pos2::new(body.left(), update_card.bottom() + CARD_GAP),
+            egui::vec2(cw, AI_H),
+        );
+        panel_card(&p, ai_card, CARD2, BORDER);
+        let gai = Rect::from_min_size(
+            Pos2::new(ai_card.left() + 10.0, ai_card.top() + 8.0),
+            egui::vec2(28.0, 28.0),
+        );
+        p.rect_filled(gai, Rounding::same(8.0), PURPLE_BG);
+        draw_icon(&p, "cpu", gai.center(), 6.8, PURPLE, 1.8);
+        p.text(
+            Pos2::new(ai_card.left() + 46.0, ai_card.top() + 16.0),
+            Align2::LEFT_CENTER,
+            "AI 模型",
+            bold(12.5),
+            TEXT,
+        );
+        text_elided(
+            &p,
+            Pos2::new(ai_card.left() + 46.0, ai_card.top() + 30.0),
+            Align2::LEFT_CENTER,
+            "OpenAI 兼容接口 · 用于自动识别游戏存档位置",
+            prop(9.2),
+            TEXT3,
+            cw - 58.0,
+        );
+
+        let old_url = self.settings.ai_base_url.clone();
+        let old_model = self.settings.ai_model.clone();
+        let old_key = self.settings.ai_api_key.clone();
+        // (id, 标签, 占位提示, 最大字符数, 是否密码框)
+        let ai_fields: [(u64, &str, &str, usize, bool); 3] = [
+            (132, "API 地址", "https://api.openai.com/v1", 260, false),
+            (133, "模型名称", "gpt-4o-mini", 120, false),
+            (134, "API Key", "sk-...", 240, true),
+        ];
+        for (i, (fid, label, hint, max_chars, password)) in ai_fields.iter().enumerate() {
+            let row_top = ai_card.top() + 38.0 + i as f32 * 50.0;
+            let row = Rect::from_min_size(
+                Pos2::new(ai_card.left() + 8.0, row_top),
+                egui::vec2(cw - 16.0, 46.0),
+            );
+            p.rect(row, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+            p.text(
+                Pos2::new(row.left() + 10.0, row.center().y),
+                Align2::LEFT_CENTER,
+                *label,
+                prop(10.8),
+                TEXT2,
+            );
+            let input_rect = Rect::from_min_size(
+                Pos2::new(row.left() + 80.0, row.top() + 4.0),
+                egui::vec2((row.width() - 88.0).max(80.0), 38.0),
+            );
+            let active_before = self.native_input.active_id() == Some(*fid);
+            p.rect(
+                input_rect,
+                Rounding::same(8.0),
+                mix(CARD3, PURPLE_BG, if active_before { 0.25 } else { 0.0 }),
+                Stroke::new(1.0_f32, BORDER_LIGHT),
+            );
+            let value: &mut String = match *fid {
+                132 => &mut self.settings.ai_base_url,
+                133 => &mut self.settings.ai_model,
+                _ => &mut self.settings.ai_api_key,
+            };
+            let opts = if *password {
+                crate::ui::native_input::FieldOpts::password(*max_chars, 11.2)
+            } else {
+                crate::ui::native_input::FieldOpts::normal(*max_chars, 11.2)
+            };
+            let inner = input_rect.shrink2(egui::vec2(10.0, 5.0));
+            // 原生 EDIT 浮层不会被 egui 裁剪：只在输入框完整位于滚动视口内时启用，
+            // 避免滚动到一半时浮层盖住底部固定按钮。
+            let fully_visible = input_rect.top() >= viewport.top()
+                && input_rect.bottom() <= viewport.bottom();
+            let editing = fully_visible
+                && self
+                    .native_input
+                    .field(ui, *fid, input_rect, value, hint, opts);
+            if editing {
+                p.rect(
+                    input_rect,
+                    Rounding::same(8.0),
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.4_f32, PURPLE),
+                );
+            } else {
+                crate::ui::native_input::paint_field_text(
+                    &p,
+                    inner,
+                    value,
+                    hint,
+                    *password,
+                    prop(11.2),
+                    if *password && !value.is_empty() { TEXT2 } else { TEXT },
+                    TEXT3,
+                );
+            }
+        }
+        if self.settings.ai_base_url != old_url
+            || self.settings.ai_model != old_model
+            || self.settings.ai_api_key != old_key
+        {
+            self.settings_dirty = true;
+        }
+
+        // 状态 + 测试连接按钮
+        let srow = Rect::from_min_size(
+            Pos2::new(ai_card.left() + 8.0, ai_card.top() + 38.0 + 150.0 + 4.0),
+            egui::vec2(cw - 16.0, 44.0),
+        );
+        p.rect(srow, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER));
+        let cfg_ready = !self.settings.ai_base_url.trim().is_empty()
+            && !self.settings.ai_model.trim().is_empty()
+            && !self.settings.ai_api_key.trim().is_empty();
+        let (status_text, status_color) = if self.ai_test_busy {
+            ("正在测试 AI 连接…".to_string(), TEXT2)
+        } else if let Some((msg, err)) = &self.ai_test_msg {
+            (msg.clone(), if *err { RED } else { GREEN })
+        } else if cfg_ready {
+            ("已配置，可点击右侧测试连接".to_string(), GREEN)
+        } else {
+            ("填写后可在添加游戏时让 AI 自动识别存档位置".to_string(), TEXT3)
+        };
+        let test_btn = Rect::from_min_size(
+            Pos2::new(srow.right() - 8.0 - 78.0, srow.top() + 5.0),
+            egui::vec2(78.0, 34.0),
+        );
+        text_elided(
+            &p,
+            Pos2::new(srow.left() + 10.0, srow.center().y),
+            Align2::LEFT_CENTER,
+            &status_text,
+            prop(9.8),
+            status_color,
+            (test_btn.left() - 10.0 - (srow.left() + 10.0)).max(30.0),
+        );
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
+            ids::SET_AI_TEST,
+            test_btn,
+            !self.ai_test_busy,
+            BtnKind::Soft,
+            Some("refresh"),
+            if self.ai_test_busy { "测试中" } else { "测试" },
+        ) {
+            self.pending_actions.push(ids::SET_AI_TEST);
         }
 
         // ---------- 恢复裁切，绘制滚动条与固定底部按钮 ----------

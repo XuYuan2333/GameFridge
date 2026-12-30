@@ -4,7 +4,7 @@ use super::theme::*;
 use super::widgets::*;
 use super::*;
 use crate::cpu_tune::{ProcessRow, RuleRow};
-use egui::{Align2, Color32, Id, Key, Pos2, Rect, Rounding, Sense, Stroke, Ui};
+use egui::{Align2, Color32, Id, Pos2, Rect, Rounding, Sense, Stroke, Ui};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -620,6 +620,7 @@ impl App {
     // ============================================================ 搜索弹窗（可触屏点按 / 手柄选择 / 实体键盘）
 
     pub(super) fn open_process_search(&mut self, ctx: &Context) {
+        self.native_input.blur();
         self.process_search_buf = self.process_query.clone();
         self.process_search_modal = true;
         self.modal_open_at = Instant::now();
@@ -630,6 +631,7 @@ impl App {
     }
 
     pub(super) fn confirm_process_search(&mut self, ctx: &Context) {
+        self.native_input.blur();
         self.process_query = self.process_search_buf.trim().to_string();
         self.process_search_buf.clear();
         self.process_search_modal = false;
@@ -640,6 +642,7 @@ impl App {
     }
 
     pub(super) fn cancel_process_search(&mut self, ctx: &Context) {
+        self.native_input.blur();
         self.process_search_buf.clear();
         self.process_search_modal = false;
         self.nav.reset_base();
@@ -698,10 +701,10 @@ impl App {
             egui::vec2(cw, card_h),
         );
         let mut buf = std::mem::take(&mut self.process_search_buf);
-        let focus_pending = self.process_focus_pending;
         self.process_focus_pending = false;
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
+        let native = &mut self.native_input;
         let key_total = key_count();
         egui::Area::new(Id::new("process_search_modal"))
             .order(Order::Foreground)
@@ -730,28 +733,30 @@ impl App {
                     egui::vec2(inner_w, 40.0),
                 );
                 p.rect(edit_rect, Rounding::same(9.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
-                let edit_id = Id::new("process_search_edit");
-                if focus_pending {
-                    ctx.memory_mut(|m| {
-                        m.request_focus(edit_id);
-                    });
-                }
-                let te_rect = edit_rect.shrink2(egui::vec2(8.0, 3.0));
-                let te = egui::TextEdit::singleline(&mut buf)
-                    .id(edit_id)
-                    .frame(false)
-                    .desired_width(f32::INFINITY)
-                    .vertical_align(egui::Align::Center)
-                    .font(prop(13.5))
-                    .text_color(TEXT)
-                    .hint_text(
-                        egui::RichText::new("进程名 / PID / 路径")
-                            .color(TEXT3)
-                            .font(prop(12.0)),
+                let editing = native.field(
+                    ui,
+                    0x5F00_0020,
+                    edit_rect,
+                    &mut buf,
+                    "进程名 / PID / 路径",
+                    super::native_input::FieldOpts::normal(120, 13.0),
+                );
+                if editing {
+                    p.rect(edit_rect, Rounding::same(9.0), Color32::TRANSPARENT, Stroke::new(1.4_f32, BLUE));
+                } else {
+                    super::native_input::paint_field_text(
+                        &p,
+                        Rect::from_min_max(
+                            Pos2::new(edit_rect.left() + 12.0, edit_rect.top() + 1.0),
+                            Pos2::new(edit_rect.right() - 12.0, edit_rect.bottom() - 1.0),
+                        ),
+                        &buf,
+                        "进程名 / PID / 路径",
+                        false,
+                        prop(13.0),
+                        TEXT,
+                        TEXT3,
                     );
-                let out = ui.put(te_rect, te);
-                if out.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    clicks.push(ids::PROC_SEARCH_OK);
                 }
 
                 // 屏幕键盘：10 列等宽按键

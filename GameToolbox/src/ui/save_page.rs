@@ -1,7 +1,7 @@
 //! 「存档」独立标签页：游戏存档列表（封面 / 名称 / 路径 / 勾选记忆）+ 局域网一键手动同步。
-//! 添加 / 编辑游戏弹窗支持：输入名称后自动识别存档文件夹、自动刮削 Steam 封面；失败时可手动选择
-//! 文件夹、输入名称搜索封面或上传本地图片作为封面。
-use super::pages::choice_tile;
+//! 添加 / 编辑游戏弹窗：可选游戏安装文件夹交给 AI（OpenAI 兼容接口 + 联网搜索）自动识别存档位置、
+//! 下载封面并协调局域网其它电脑完成配置；同时保留手动填写名称、手动选择存档文件夹、搜索/上传封面。
+//! 输入框使用原生 Win32 EDIT 浮层（见 native_input.rs），掌机触摸 / 输入法 / 物理键盘均可正常输入。
 use super::theme::*;
 use super::widgets::*;
 use super::*;
@@ -16,28 +16,12 @@ const SYNC_BTN_H: f32 = 50.0;
 const CARD_H: f32 = 152.0;
 const CARD_GAP: f32 = 8.0;
 const COVER_H: f32 = 96.0;
-const KB_ROWS: &[&str] = &["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm._"];
-const MODAL_KB_EXTRA_H: f32 = 174.0;
+const MODAL_RESULTS_EXTRA_H: f32 = 144.0;
 
-fn kb_count() -> usize {
-    KB_ROWS.iter().map(|r| r.chars().count()).sum()
-}
-
-fn kb_char(idx: usize) -> Option<char> {
-    let mut base = 0usize;
-    for row in KB_ROWS {
-        let n = row.chars().count();
-        if idx < base + n {
-            return row.chars().nth(idx - base);
-        }
-        base += n;
-    }
-    None
-}
-
-fn kb_label(ch: char) -> String {
-    ch.to_ascii_uppercase().to_string()
-}
+// 原生输入框 ID（全局唯一）：名称 / 游戏安装文件夹 / 本机存档文件夹
+const FIELD_NAME: u64 = 0x5F00_0001;
+const FIELD_GAME_DIR: u64 = 0x5F00_0002;
+const FIELD_PATH: u64 = 0x5F00_0003;
 
 fn cover_key(appid: &str, name: &str) -> String {
     let a = sync::sanitize_appid(appid);
@@ -48,13 +32,8 @@ fn cover_key(appid: &str, name: &str) -> String {
     }
 }
 
-/// 存档页后台任务（自动识别 / 对端清单 / 列表封面 / 加入对方游戏）。
+/// 存档页后台任务（对端清单 / 列表封面 / 加入对方游戏）。
 pub(crate) enum SaveAutoMsg {
-    Scan {
-        gen: u64,
-        manual: bool,
-        result: crate::savedetect::DetectOutcome,
-    },
     Remote {
         gen: u64,
         peer_id: String,
@@ -81,10 +60,10 @@ pub(crate) enum SaveBgMsg {
         gen: u64,
         result: Result<Vec<cover::CoverItem>, String>,
     },
-    Path {
+    Ai {
         gen: u64,
-        result: Option<String>,
-        manual: bool,
+        result: Result<crate::ai::AiSaveResult, String>,
+        lan: Vec<sync::ConfigPushResult>,
     },
 }
 
@@ -104,11 +83,14 @@ pub(crate) struct SaveGameModal {
     pub cover: String,
     pub error: Option<String>,
     pub focus_pending: bool,
-    /// 名称最近一次被修改的时刻（用于停顿 600ms 后自动识别）
+    /// 游戏安装文件夹（交给 AI 分析目录并联网搜索存档位置）
+    pub game_dir: String,
+    /// 名称最近一次被修改的时刻（用于停顿 800ms 后自动刮削封面）
     pub name_edit_at: Option<Instant>,
-    /// 已经为哪个规范化名称自动识别过（避免同一名称反复请求网络 / 扫描）
+    /// 已经为哪个规范化名称自动刮削过封面（避免同一名称反复请求）
     pub auto_done_for: String,
-    pub path_busy: bool,
+    pub ai_busy: bool,
+    pub ai_note: String,
     pub cover_busy: bool,
     pub search_busy: bool,
     pub path_note: String,
@@ -116,9 +98,6 @@ pub(crate) struct SaveGameModal {
     pub results: Vec<cover::CoverItem>,
     pub results_open: bool,
     pub appid: Option<String>,
-    /// 内置屏幕键盘（掌机无实体键盘时输入游戏名）
-    pub kb_open: bool,
-    pub kb_shift: bool,
     /// 弹窗内删除按钮已点过一次（再点一次才真正删除）
     pub delete_armed: bool,
 }
@@ -129,21 +108,15 @@ pub(crate) fn is_save_modal_item(id: u64) -> bool {
         id,
         ids::SAVE_EDIT_CANCEL
             | ids::SAVE_EDIT_SAVE
-            | ids::SAVE_EDIT_DETECT
+            | ids::SAVE_EDIT_AI
+            | ids::SAVE_EDIT_PICK_GAME_DIR
             | ids::SAVE_EDIT_PICK_FOLDER
             | ids::SAVE_EDIT_COVER_SCRAPE
             | ids::SAVE_EDIT_COVER_SEARCH
             | ids::SAVE_EDIT_COVER_UPLOAD
             | ids::SAVE_EDIT_COVER_BACK
-            | ids::SAVE_EDIT_KB
-            | ids::SAVE_EDIT_KB_SHIFT
-            | ids::SAVE_EDIT_KB_SPACE
-            | ids::SAVE_EDIT_KB_DEL
-            | ids::SAVE_EDIT_KB_CLEAR
-            | ids::SAVE_EDIT_KB_CLOSE
             | ids::SAVE_EDIT_DELETE
     ) || ids::save_cover_result_idx(id).is_some()
-        || ids::save_kb_idx(id).is_some()
 }
 
 fn norm_name(s: &str) -> String {
@@ -290,32 +263,67 @@ impl App {
             });
     }
 
-    fn launch_path_job(&mut self, ctx: &Context, manual: bool) {
-        let name = match self.save_game_modal.as_ref() {
-            Some(m) => m.name.trim().to_string(),
-            None => return,
-        };
-        if name.is_empty() {
-            if manual {
-                if let Some(m) = self.save_game_modal.as_mut() {
-                    m.error = Some("请先输入游戏名称".into());
-                }
-            }
-            return;
-        }
+    /// AI 自动配置：后台线程分析游戏安装文件夹 → 联网搜索文档 → 调模型 → 本机展开校验 → 刮削封面 →
+    /// 通过局域网把标准路径令牌推送给正在运行的其它电脑（对方自动映射本机目录并加入列表）。
+    fn launch_ai_job(&mut self, ctx: &Context) {
         let Some(m) = self.save_game_modal.as_mut() else { return };
-        if m.path_busy {
+        if m.ai_busy {
             return;
         }
-        m.path_busy = true;
-        m.error = None;
-        m.path_note = "正在识别存档位置…".into();
+        let game_dir = sync::normalize_win_path(m.game_dir.trim());
+        if game_dir.is_empty() {
+            m.error = Some("请先选择游戏安装文件夹".into());
+            m.ai_note.clear();
+            ctx.request_repaint();
+            return;
+        }
+        if !std::path::Path::new(&game_dir).is_dir() {
+            m.error = Some("游戏安装文件夹不存在，请重新选择".into());
+            m.ai_note.clear();
+            ctx.request_repaint();
+            return;
+        }
+        let cfg = crate::ai::AiConfig::new(
+            &self.settings.ai_base_url,
+            &self.settings.ai_model,
+            &self.settings.ai_api_key,
+        );
+        if !cfg.is_configured() {
+            let hint = cfg.missing_hint();
+            if let Some(m) = self.save_game_modal.as_mut() {
+                m.error = Some(hint);
+                m.ai_note.clear();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let name_hint = m.name.trim().to_string();
         let gen = m.gen;
-        let appid = m.appid.clone();
+        m.ai_busy = true;
+        m.error = None;
+        m.ai_note = "正在分析游戏文件夹并联网搜索存档位置…".into();
+        m.delete_armed = false;
+        let peers = self.sync.peers();
+        let own_id = self
+            .save_store
+            .lock()
+            .map(|s| s.device_id.clone())
+            .unwrap_or_default();
         self.spawn_save_job(ctx, move || {
-            let result = crate::savedetect::detect_save_for_game(&name, appid.as_deref());
-            SaveBgMsg::Path { gen, result, manual }
+            let (result, lan) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = crate::ai::recognize_and_configure(&cfg, &game_dir, &name_hint);
+                let lan = match &result {
+                    Ok(r) if !r.tokens.is_empty() && !peers.is_empty() => {
+                        sync::push_config_to_peers(peers, &own_id, &r.game_name, &r.appid, &r.tokens)
+                    }
+                    _ => Vec::new(),
+                };
+                (result, lan)
+            }))
+            .unwrap_or_else(|_| (Err("AI 识别过程异常中断，请重试或手动填写".to_string()), Vec::new()));
+            SaveBgMsg::Ai { gen, result, lan }
         });
+        ctx.request_repaint();
     }
 
     fn launch_cover_job(&mut self, ctx: &Context, mode: CoverJobMode) {
@@ -379,7 +387,7 @@ impl App {
         });
     }
 
-    pub(super) fn poll_save_bg(&mut self, _ctx: &Context) {
+    pub(super) fn poll_save_bg(&mut self, ctx: &Context) {
         let mut stale_cover: Option<String> = None;
         while let Ok(msg) = self.save_bg_rx.try_recv() {
             if self.save_game_modal.is_none() {
@@ -405,6 +413,18 @@ impl App {
             match msg {
                 SaveBgMsg::Cover { gen, result } => {
                     if gen != m.gen || !m.cover_busy {
+                        // 迟到 / 已作废的封面结果：若未被当前弹窗或列表引用则清理，避免残留文件
+                        if let Ok(path) = result {
+                            let modal_uses = m.cover == path;
+                            let list_uses = self
+                                .save_store
+                                .lock()
+                                .map(|s| s.entries.iter().any(|e| e.cover == path))
+                                .unwrap_or(true);
+                            if !modal_uses && !list_uses && cover::is_valid_cover_path(&path) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
                         continue;
                     }
                     m.cover_busy = false;
@@ -444,24 +464,63 @@ impl App {
                         }
                     }
                 }
-                SaveBgMsg::Path { gen, result, manual } => {
-                    if gen != m.gen || !m.path_busy {
+                SaveBgMsg::Ai { gen, result, lan } => {
+                    if gen != m.gen || !m.ai_busy {
                         continue;
                     }
-                    m.path_busy = false;
+                    m.ai_busy = false;
                     match result {
-                        Some(p) => {
-                            if manual || m.path.trim().is_empty() {
-                                m.path = p;
-                                m.path_note = "已自动识别存档位置".into();
-                            } else {
-                                m.path_note = "已识别到存档位置（当前路径未改动）".into();
+                        Ok(r) => {
+                            if !r.game_name.trim().is_empty() {
+                                m.name = r.game_name.clone();
                             }
+                            m.path = r.path.clone();
+                            m.path_note = "已由 AI 自动配置存档文件夹".into();
+                            m.error = None;
+                            if !r.appid.trim().is_empty() {
+                                m.appid = Some(r.appid.clone());
+                            }
+                            if !r.cover.trim().is_empty() {
+                                if !m.cover.trim().is_empty() && m.cover != r.cover {
+                                    stale_cover = Some(m.cover.clone());
+                                }
+                                m.cover = r.cover.clone();
+                                m.cover_busy = false;
+                                m.cover_note.clear();
+                            } else if m.cover_busy {
+                                // 已有封面刮削任务在跑：AI 没拿到封面时仍允许旧任务完成
+                            } else if m.cover.trim().is_empty() {
+                                m.cover_note = "未找到封面，可搜索或上传封面".into();
+                            }
+                            // 使用 AI 名称作为封面刮削的完成标记，避免 800ms 后重复刮削
+                            m.auto_done_for = title_key(&m.name);
+                            m.name_edit_at = None;
+                            let mut note = format!("AI 已识别「{}」并配置存档位置", m.name);
+                            if !r.search_used {
+                                note.push_str("（未获取到网页结果）");
+                            }
+                            if !lan.is_empty() {
+                                let ok = lan.iter().filter(|x| x.ok).count();
+                                note.push_str(&format!("；局域网 {} 台已配置 {}", ok, lan.len()));
+                                let fails: Vec<String> = lan
+                                    .iter()
+                                    .filter(|x| !x.ok)
+                                    .take(2)
+                                    .map(|x| format!("{}：{}", x.peer_name, x.message))
+                                    .collect();
+                                if !fails.is_empty() {
+                                    note.push_str(&format!("（{}）", fails.join("；")));
+                                }
+                            }
+                            m.ai_note = note;
+                            m.delete_armed = false;
                         }
-                        None => {
-                            m.path_note = "未自动识别到存档位置，请手动选择文件夹".into();
+                        Err(e) => {
+                            m.ai_note.clear();
+                            m.error = Some(e);
                         }
                     }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -516,23 +575,6 @@ impl App {
         self.save_remote_err.clear();
     }
 
-    fn start_save_scan(&mut self, ctx: &Context, manual: bool) {
-        if self.save_scan_busy {
-            if manual {
-                self.toast("正在识别本机游戏…", false);
-            }
-            return;
-        }
-        self.save_scan_busy = true;
-        self.save_scan_seq = self.save_scan_seq.wrapping_add(1);
-        let gen = self.save_scan_seq;
-        self.spawn_save_auto_job(ctx, "gt-save-scan", move || SaveAutoMsg::Scan {
-            gen,
-            manual,
-            result: crate::savedetect::scan_detected_saves(),
-        });
-    }
-
     fn start_remote_fetch(&mut self, ctx: &Context, peer: sync::PeerView) {
         self.save_remote_seq = self.save_remote_seq.wrapping_add(1);
         let gen = self.save_remote_seq;
@@ -558,12 +600,10 @@ impl App {
     pub(super) fn refresh_save_page(&mut self, ctx: &Context) {
         self.save_cover_failed.clear();
         if let Some(peer) = self.selected_save_peer() {
-            self.start_save_scan(ctx, true);
             self.save_remote.clear();
             self.save_remote_err.clear();
             self.start_remote_fetch(ctx, peer);
         } else {
-            self.start_save_scan(ctx, true);
             self.invalidate_save_remote();
             self.toast("未发现局域网设备", true);
         }
@@ -575,19 +615,12 @@ impl App {
             return;
         };
         if self.save_join_busy.is_some() {
-            self.toast("正在识别存档位置…", false);
+            self.toast("正在匹配对方存档路径…", false);
             return;
         }
         self.save_join_busy = Some(remote.name.clone());
         self.spawn_save_auto_job(ctx, "gt-save-join", move || {
-            let path = sync::local_path_for_remote(&remote).or_else(|| {
-                let appid = if remote.appid.trim().is_empty() {
-                    None
-                } else {
-                    Some(remote.appid.as_str())
-                };
-                crate::savedetect::detect_save_for_game(&remote.name, appid)
-            });
+            let path = sync::local_path_for_remote(&remote);
             SaveAutoMsg::Join {
                 remote,
                 result: path,
@@ -632,80 +665,6 @@ impl App {
     pub(super) fn poll_save_auto(&mut self, ctx: &Context) {
         while let Ok(msg) = self.save_auto_rx.try_recv() {
             match msg {
-                SaveAutoMsg::Scan {
-                    gen,
-                    manual,
-                    result,
-                } => {
-                    if gen != self.save_scan_seq {
-                        continue;
-                    }
-                    self.save_scan_busy = false;
-                    let mut added = 0usize;
-                    let mut dirty = false;
-                    if let Ok(mut st) = self.save_store.lock() {
-                        for d in result.detected {
-                            if st.is_ignored(&d.name, &d.appid) {
-                                continue;
-                            }
-                            let norm = sync::normalize_win_path(&d.path);
-                            if let Some(e) = st
-                                .entries
-                                .iter_mut()
-                                .find(|e| sync::normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
-                            {
-                                // 旧条目补全 AppID（用于双机配对与按 AppID 刮削封面）
-                                if e.appid.trim().is_empty() && !d.appid.trim().is_empty() {
-                                    e.appid = d.appid.clone();
-                                    dirty = true;
-                                }
-                                continue;
-                            }
-                            if st
-                                .entries
-                                .iter()
-                                .any(|e| sync::same_game(&e.appid, &e.name, &d.appid, &d.name))
-                            {
-                                continue;
-                            }
-                            if st.entries.len() >= 256 {
-                                break;
-                            }
-                            st.entries.push(SaveEntry {
-                                name: d.name,
-                                path: d.path,
-                                kind: SaveKind::Folder,
-                                sync: false,
-                                cover: String::new(),
-                                appid: d.appid,
-                            });
-                            added += 1;
-                            dirty = true;
-                        }
-                        if dirty {
-                            st.save();
-                        }
-                    }
-                    if added > 0 {
-                        self.toast(
-                            if manual {
-                                format!("已识别 {} 个游戏存档", added)
-                            } else {
-                                format!("已自动识别 {} 个游戏存档", added)
-                            },
-                            false,
-                        );
-                    } else if manual {
-                        if result.installed == 0 {
-                            self.toast("未发现已安装游戏，可手动添加", false);
-                        } else {
-                            self.toast("没有新的可识别游戏存档", false);
-                        }
-                    } else if result.installed == 0 {
-                        self.toast("未发现已安装游戏，可手动添加", false);
-                    }
-                    ctx.request_repaint();
-                }
                 SaveAutoMsg::Remote {
                     gen,
                     peer_id,
@@ -831,6 +790,7 @@ impl App {
     }
 
     fn open_join_game_modal(&mut self, remote: &sync::RemoteSaveInfo, ctx: &Context) {
+        self.native_input.blur();
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
         let gen = self.save_bg_seq;
         let has_appid = !remote.appid.trim().is_empty();
@@ -842,13 +802,14 @@ impl App {
             cover: String::new(),
             error: None,
             focus_pending: false,
+            game_dir: String::new(),
             name_edit_at: None,
-            // 已为这个名称做过存档位置识别（失败才会走到这里），不再自动重复请求；手动「自动识别」仍可用
             auto_done_for: title_key(&remote.name),
-            path_busy: false,
+            ai_busy: false,
+            ai_note: String::new(),
             cover_busy: false,
             search_busy: false,
-            path_note: "未自动识别到存档位置，请手动选择文件夹".into(),
+            path_note: "未自动匹配路径：可填写游戏安装文件夹让 AI 识别，或手动选择文件夹".into(),
             cover_note: String::new(),
             results: Vec::new(),
             results_open: false,
@@ -857,8 +818,6 @@ impl App {
             } else {
                 None
             },
-            kb_open: false,
-            kb_shift: false,
             delete_armed: false,
         });
         // 立即后台刮削封面，添加后列表里就能看到
@@ -879,75 +838,14 @@ impl App {
             });
         }
         self.nav.reset_base();
-        self.nav.focus(ids::SAVE_EDIT_PICK_FOLDER);
-        ctx.request_repaint();
-    }
-
-    pub(super) fn close_save_modal_kb(&mut self, ctx: &Context) -> bool {
-        let was_open = self
-            .save_game_modal
-            .as_mut()
-            .map(|m| {
-                if m.kb_open {
-                    m.kb_open = false;
-                    m.kb_shift = false;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if was_open {
-            self.nav.focus(ids::SAVE_EDIT_KB);
-            ctx.request_repaint();
-        }
-        was_open
-    }
-
-    fn apply_save_modal_name(&mut self, new_name: String, ctx: &Context) {
-        let mut bump = false;
-        if let Some(m) = self.save_game_modal.as_mut() {
-            if m.name == new_name {
-                return;
-            }
-            let had_async = m.cover_busy || m.path_busy || m.search_busy || m.results_open;
-            m.name = new_name;
-            m.name_edit_at = Some(Instant::now());
-            m.auto_done_for.clear();
-            m.appid = None;
-            m.error = None;
-            m.delete_armed = false;
-            if had_async {
-                bump = true;
-                m.cover_busy = false;
-                m.path_busy = false;
-                m.search_busy = false;
-                m.results_open = false;
-                m.results.clear();
-                m.path_note.clear();
-                m.cover_note.clear();
-            }
-        }
-        if bump {
-            self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
-            if let Some(m) = self.save_game_modal.as_mut() {
-                m.gen = self.save_bg_seq;
-            }
-            if self
-                .nav
-                .current()
-                .map(|c| ids::save_cover_result_idx(c).is_some() || c == ids::SAVE_EDIT_COVER_BACK)
-                .unwrap_or(false)
-            {
-                self.nav.focus(ids::SAVE_EDIT_SAVE);
-            }
-        }
+        self.nav.focus(ids::SAVE_EDIT_AI);
         ctx.request_repaint();
     }
 
     // ============================================================ 打开 / 关闭弹窗
 
     pub(super) fn open_add_game_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
         let gen = self.save_bg_seq;
         self.save_game_modal = Some(SaveGameModal {
@@ -957,10 +855,12 @@ impl App {
             path: String::new(),
             cover: String::new(),
             error: None,
-            focus_pending: true,
+            focus_pending: false,
+            game_dir: String::new(),
             name_edit_at: None,
             auto_done_for: String::new(),
-            path_busy: false,
+            ai_busy: false,
+            ai_note: String::new(),
             cover_busy: false,
             search_busy: false,
             path_note: String::new(),
@@ -968,12 +868,10 @@ impl App {
             results: Vec::new(),
             results_open: false,
             appid: None,
-            kb_open: false,
-            kb_shift: false,
             delete_armed: false,
         });
         self.nav.reset_base();
-        self.nav.focus(ids::SAVE_EDIT_SAVE);
+        self.nav.focus(ids::SAVE_EDIT_AI);
         ctx.request_repaint();
     }
 
@@ -984,6 +882,7 @@ impl App {
             .ok()
             .and_then(|s| s.entries.get(idx).cloned());
         let Some(e) = entry else { return };
+        self.native_input.blur();
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
         let gen = self.save_bg_seq;
         self.save_game_modal = Some(SaveGameModal {
@@ -993,10 +892,12 @@ impl App {
             path: e.path.clone(),
             cover: e.cover.clone(),
             error: None,
-            focus_pending: true,
+            focus_pending: false,
+            game_dir: String::new(),
             name_edit_at: None,
             auto_done_for: title_key(&e.name),
-            path_busy: false,
+            ai_busy: false,
+            ai_note: String::new(),
             cover_busy: false,
             search_busy: false,
             path_note: String::new(),
@@ -1008,8 +909,6 @@ impl App {
             } else {
                 Some(e.appid.clone())
             },
-            kb_open: false,
-            kb_shift: false,
             delete_armed: false,
         });
         self.nav.reset_base();
@@ -1018,6 +917,7 @@ impl App {
     }
 
     pub(super) fn close_save_game_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         if let Some(m) = self.save_game_modal.take() {
             if !m.cover.trim().is_empty() {
                 let entries = self
@@ -1242,27 +1142,49 @@ impl App {
             }
         }
         match id {
-            ids::SAVE_EDIT_CANCEL => self.close_save_game_modal(ctx),
-            ids::SAVE_EDIT_SAVE => self.confirm_save_game_modal(ctx),
-            ids::SAVE_EDIT_DETECT => self.launch_path_job(ctx, true),
-            ids::SAVE_EDIT_PICK_FOLDER => {
+            ids::SAVE_EDIT_CANCEL => {
+                self.native_input.blur();
+                self.close_save_game_modal(ctx);
+            }
+            ids::SAVE_EDIT_SAVE => {
+                self.native_input.blur();
+                self.confirm_save_game_modal(ctx);
+            }
+            ids::SAVE_EDIT_AI => {
+                self.native_input.blur();
+                self.launch_ai_job(ctx);
+            }
+            ids::SAVE_EDIT_PICK_GAME_DIR => {
+                self.native_input.blur();
                 if let Some(p) = self.pick_folder_guarded() {
                     let norm = sync::normalize_win_path(&p);
                     if let Some(m) = self.save_game_modal.as_mut() {
-                        // 手动选定路径后，之前尚未返回的自动识别结果作废（path_busy=false 时会忽略旧消息）
-                        m.path_busy = false;
-                        m.path = norm;
+                        m.game_dir = norm;
                         m.error = None;
-                        m.path_note = "已选择存档文件夹".into();
+                        m.ai_note = "已选择游戏安装文件夹，可点击「AI 识别并配置」".into();
                     }
                 }
                 ctx.request_repaint();
             }
-            ids::SAVE_EDIT_COVER_SCRAPE => self.launch_cover_job(ctx, CoverJobMode::Scrape),
+            ids::SAVE_EDIT_PICK_FOLDER => {
+                self.native_input.blur();
+                if let Some(p) = self.pick_folder_guarded() {
+                    let norm = sync::normalize_win_path(&p);
+                    if let Some(m) = self.save_game_modal.as_mut() {
+                        m.path = norm;
+                        m.error = None;
+                        m.path_note = "已手动选择存档文件夹".into();
+                    }
+                }
+                ctx.request_repaint();
+            }
+            ids::SAVE_EDIT_COVER_SCRAPE => {
+                self.native_input.blur();
+                self.launch_cover_job(ctx, CoverJobMode::Scrape);
+            }
             ids::SAVE_EDIT_COVER_SEARCH => {
+                self.native_input.blur();
                 if let Some(m) = self.save_game_modal.as_mut() {
-                    m.kb_open = false;
-                    m.kb_shift = false;
                     m.results_open = false;
                 }
                 self.launch_search_job(ctx);
@@ -1275,70 +1197,12 @@ impl App {
                 ctx.request_repaint();
             }
             ids::SAVE_EDIT_COVER_UPLOAD => {
+                self.native_input.blur();
                 let path = self.pick_image_guarded();
                 if let Some(p) = path {
                     self.launch_cover_job(ctx, CoverJobMode::Local(p));
                 }
                 ctx.request_repaint();
-            }
-            ids::SAVE_EDIT_KB => {
-                let was_open = self
-                    .save_game_modal
-                    .as_ref()
-                    .map(|m| m.kb_open)
-                    .unwrap_or(false);
-                if let Some(m) = self.save_game_modal.as_mut() {
-                    m.kb_open = !was_open;
-                    m.kb_shift = false;
-                    m.results_open = false;
-                    m.results.clear();
-                    m.error = None;
-                }
-                if let Some(f) = ctx.memory(|m| m.focused()) {
-                    ctx.memory_mut(|m| m.surrender_focus(f));
-                }
-                self.nav.focus(if was_open {
-                    ids::SAVE_EDIT_KB
-                } else {
-                    ids::save_kb_id(0)
-                });
-                ctx.request_repaint();
-            }
-            ids::SAVE_EDIT_KB_CLOSE => {
-                self.close_save_modal_kb(ctx);
-            }
-            ids::SAVE_EDIT_KB_SHIFT => {
-                if let Some(m) = self.save_game_modal.as_mut() {
-                    m.kb_shift = !m.kb_shift;
-                }
-                ctx.request_repaint();
-            }
-            ids::SAVE_EDIT_KB_SPACE => {
-                let next = self.save_game_modal.as_ref().and_then(|m| {
-                    if m.name.chars().count() < 32 {
-                        let mut n = m.name.clone();
-                        n.push(' ');
-                        Some(n)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(n) = next {
-                    self.apply_save_modal_name(n, ctx);
-                }
-            }
-            ids::SAVE_EDIT_KB_DEL => {
-                let next = self.save_game_modal.as_ref().map(|m| {
-                    let mut n = m.name.clone();
-                    n.pop();
-                    n
-                });
-                if let Some(n) = next {
-                    self.apply_save_modal_name(n, ctx);
-                }
-            }
-            ids::SAVE_EDIT_KB_CLEAR => {
-                self.apply_save_modal_name(String::new(), ctx);
             }
             ids::SAVE_EDIT_DELETE => {
                 let armed = self
@@ -1383,28 +1247,8 @@ impl App {
                             m.results.clear();
                             m.appid = Some(item.appid.clone());
                         }
-                        self.nav.focus(ids::SAVE_EDIT_SAVE);
+                        self.nav.focus(ids::SAVE_EDIT_COVER_SEARCH);
                         self.launch_cover_job(ctx, CoverJobMode::AppId(item.appid));
-                    }
-                    ctx.request_repaint();
-                } else if let Some(idx) = ids::save_kb_idx(id) {
-                    if let Some(ch) = kb_char(idx) {
-                        let next = self.save_game_modal.as_ref().and_then(|m| {
-                            if m.name.chars().count() >= 32 {
-                                return None;
-                            }
-                            let c = if m.kb_shift && ch.is_ascii_alphabetic() {
-                                ch.to_ascii_uppercase()
-                            } else {
-                                ch
-                            };
-                            let mut n = m.name.clone();
-                            n.push(c);
-                            Some(n)
-                        });
-                        if let Some(n) = next {
-                            self.apply_save_modal_name(n, ctx);
-                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1419,12 +1263,6 @@ impl App {
         let body = area;
         let cw = body.width();
         let p = ui.painter().clone();
-
-        // 首次进入存档页：后台自动识别本机已安装游戏与存档位置
-        if !self.save_auto_ready {
-            self.save_auto_ready = true;
-            self.start_save_scan(&ctx, false);
-        }
 
         let entries = self
             .save_store
@@ -1460,7 +1298,6 @@ impl App {
         self.ensure_save_covers(&ctx, &entries);
 
         let busy = self.sync.is_busy();
-        let scan_busy = self.save_scan_busy;
         let remote_busy = self.save_remote_busy;
         let remote_err = self.save_remote_err.clone();
         let remotes = std::mem::take(&mut self.save_remote);
@@ -1609,7 +1446,7 @@ impl App {
             let fill = mix(CARD2, CARD_HOVER, hover_t);
             let stroke = mix(BORDER, BORDER_LIGHT, hover_t);
             p.rect(refresh_rect, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
-            let col = if scan_busy || remote_busy { BLUE } else { TEXT2 };
+            let col = if remote_busy { BLUE } else { TEXT2 };
             draw_icon(&p, "refresh", refresh_rect.center(), 6.6, col, 1.8);
             focus_ring(ui, &p, id, refresh_rect, 10.0, focused);
         }
@@ -1629,23 +1466,13 @@ impl App {
 
         // ---------- 状态行 ----------
         let info_y = top_rect.bottom() + 11.0;
-        if scan_busy {
-            p.text(
-                Pos2::new(body.left() + 2.0, info_y),
-                Align2::LEFT_CENTER,
-                "正在识别本机游戏与存档…",
-                prop(10.2),
-                BLUE,
-            );
-        } else {
-            p.text(
-                Pos2::new(body.left() + 2.0, info_y),
-                Align2::LEFT_CENTER,
-                format!("本机 {} · 已选 {}", entries.len(), selected_count),
-                prop(10.2),
-                TEXT3,
-            );
-        }
+        p.text(
+            Pos2::new(body.left() + 2.0, info_y),
+            Align2::LEFT_CENTER,
+            format!("本机 {} · 已选 {}", entries.len(), selected_count),
+            prop(10.2),
+            TEXT3,
+        );
         if has_peer {
             let (right, col) = if remote_busy {
                 ("正在读取对方…".to_string(), BLUE)
@@ -1723,38 +1550,21 @@ impl App {
             let cy = view.center().y - 8.0;
             let ic = Rect::from_center_size(Pos2::new(cx, cy - 30.0), egui::vec2(56.0, 56.0));
             p.rect_filled(ic, Rounding::same(16.0), BLUE_BG);
-            draw_icon(
-                &p,
-                if scan_busy { "clock" } else { "folder" },
-                ic.center(),
-                12.0,
-                BLUE,
-                1.9,
+            draw_icon(&p, "folder", ic.center(), 12.0, BLUE, 1.9);
+            p.text(
+                Pos2::new(cx, cy + 22.0),
+                Align2::CENTER_CENTER,
+                "还没有可同步的游戏",
+                bold(12.6),
+                TEXT2,
             );
-            if scan_busy {
-                p.text(
-                    Pos2::new(cx, cy + 22.0),
-                    Align2::CENTER_CENTER,
-                    "正在识别本机游戏…",
-                    bold(12.6),
-                    TEXT2,
-                );
-            } else {
-                p.text(
-                    Pos2::new(cx, cy + 22.0),
-                    Align2::CENTER_CENTER,
-                    "还没有可同步的游戏",
-                    bold(12.6),
-                    TEXT2,
-                );
-                p.text(
-                    Pos2::new(cx, cy + 43.0),
-                    Align2::CENTER_CENTER,
-                    "点右上角刷新重扫，或添加手动选择",
-                    prop(10.2),
-                    TEXT3,
-                );
-            }
+            p.text(
+                Pos2::new(cx, cy + 43.0),
+                Align2::CENTER_CENTER,
+                "点右上角「添加」，选择游戏文件夹让 AI 自动识别",
+                prop(10.2),
+                TEXT3,
+            );
         } else {
             let card_w = ((view.width() - CARD_GAP) * 0.5).max(120.0);
             let stride_x = card_w + CARD_GAP;
@@ -1958,7 +1768,7 @@ impl App {
                         .map(|n| norm_name(n) == norm_name(&r.name))
                         .unwrap_or(false);
                     let (status, st_col) = if joining {
-                        ("正在识别存档位置…", BLUE)
+                        ("正在匹配存档路径…", BLUE)
                     } else {
                         ("对方游戏 · 点击添加", BLUE)
                     };
@@ -2022,13 +1832,15 @@ impl App {
         let Some(m) = self.save_game_modal.as_ref() else { return };
         let gen = m.gen;
         let orig_name = m.name.clone();
+        let orig_dir = m.game_dir.clone();
         let orig_path = m.path.clone();
         let mut name_buf = m.name.clone();
+        let mut dir_buf = m.game_dir.clone();
         let mut path_buf = m.path.clone();
-        let focus_pending = m.focus_pending;
         let is_edit = m.editing.is_some();
         let error = m.error.clone();
-        let path_busy = m.path_busy;
+        let ai_busy = m.ai_busy;
+        let ai_note = m.ai_note.clone();
         let cover_busy = m.cover_busy;
         let search_busy = m.search_busy;
         let path_note = m.path_note.clone();
@@ -2036,21 +1848,16 @@ impl App {
         let results_open = m.results_open;
         let results = m.results.clone();
         let modal_cover = m.cover.clone();
-        let kb_open = m.kb_open;
-        let kb_shift = m.kb_shift;
         let delete_armed = m.delete_armed;
 
         let cover_tex = self.save_cover_texture(ctx, &modal_cover);
+        let ai_ready = !self.settings.ai_base_url.trim().is_empty()
+            && !self.settings.ai_model.trim().is_empty()
+            && !self.settings.ai_api_key.trim().is_empty();
 
         let cw = (area.width() - 24.0).max(280.0);
-        let base_h = 360.0f32;
-        let extra_h = if results_open {
-            144.0
-        } else if kb_open {
-            MODAL_KB_EXTRA_H
-        } else {
-            0.0
-        };
+        let base_h = 434.0f32;
+        let extra_h = if results_open { MODAL_RESULTS_EXTRA_H } else { 0.0 };
         let card_h = base_h + extra_h;
         let t = if animations_enabled() && self.modal_kind == 11 {
             ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
@@ -2068,6 +1875,7 @@ impl App {
         let inner_w = cw - 32.0;
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
+        let native = &mut self.native_input;
 
         egui::Area::new(Id::new("save_game_modal"))
             .order(Order::Foreground)
@@ -2083,99 +1891,87 @@ impl App {
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF6u64), Sense::click());
                 p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
                 p.text(
-                    Pos2::new(inner_x, card.top() + 26.0),
+                    Pos2::new(inner_x, card.top() + 24.0),
                     Align2::LEFT_CENTER,
                     if is_edit { "编辑游戏" } else { "添加游戏" },
                     bold(15.5),
                     TEXT,
                 );
 
-                // ---------- 游戏名称 ----------
+                // ---------- 游戏名称（原生输入框） ----------
                 let name_rect = Rect::from_min_size(
-                    Pos2::new(inner_x, card.top() + 46.0),
-                    egui::vec2(inner_w, 44.0),
+                    Pos2::new(inner_x, card.top() + 42.0),
+                    egui::vec2(inner_w, 42.0),
                 );
-                p.rect(name_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
-                // ---------- 本机存档文件夹 ----------
-                let path_rect = Rect::from_min_size(
-                    Pos2::new(inner_x, card.top() + 98.0),
-                    egui::vec2(inner_w, 40.0),
-                );
-                p.rect(path_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
-
-                let name_id = Id::new("save_game_name");
-                let path_id = Id::new("save_game_path");
-                if focus_pending && !kb_open {
-                    let target = if name_buf.trim().is_empty() { name_id } else { path_id };
-                    ui.ctx().memory_mut(|m| {
-                        m.request_focus(target);
-                    });
-                }
-                let name_te = egui::TextEdit::singleline(&mut name_buf)
-                    .id(name_id)
-                    .frame(false)
-                    .char_limit(32)
-                    .desired_width(f32::INFINITY)
-                    .vertical_align(egui::Align::Center)
-                    .font(prop(12.8))
-                    .text_color(TEXT)
-                    .hint_text(egui::RichText::new("游戏名称").color(TEXT3).font(prop(12.0)));
-                let name_edit_rect = Rect::from_min_max(
-                    Pos2::new(name_rect.left() + 10.0, name_rect.top() + 5.0),
-                    Pos2::new(name_rect.right() - 58.0, name_rect.bottom() - 5.0),
-                );
-                let name_resp = ui.put(name_edit_rect, name_te);
-                let kb_btn_rect = Rect::from_min_max(
-                    Pos2::new(name_rect.right() - 52.0, name_rect.top() + 7.0),
-                    Pos2::new(name_rect.right() - 6.0, name_rect.bottom() - 7.0),
-                );
-                if button(
+                draw_modal_native_field(
                     ui,
+                    native,
                     &p,
-                    nav,
-                    ids::SAVE_EDIT_KB,
-                    kb_btn_rect,
+                    FIELD_NAME,
+                    name_rect,
+                    &mut name_buf,
+                    "游戏名称（可选，AI 会自动识别）",
+                    32,
+                    12.6,
                     true,
-                    if kb_open { BtnKind::Soft } else { BtnKind::Ghost },
-                    None,
-                    if kb_open { "收起" } else { "键盘" },
-                ) {
-                    clicks.push(ids::SAVE_EDIT_KB);
-                }
+                );
 
-                let path_te = egui::TextEdit::singleline(&mut path_buf)
-                    .id(path_id)
-                    .frame(false)
-                    .char_limit(400)
-                    .desired_width(f32::INFINITY)
-                    .vertical_align(egui::Align::Center)
-                    .font(prop(10.8))
-                    .text_color(TEXT)
-                    .hint_text(egui::RichText::new("本机存档文件夹路径").color(TEXT3).font(prop(10.5)));
-                let path_resp = ui.put(path_rect.shrink2(egui::vec2(10.0, 4.0)), path_te);
-                if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && (name_resp.lost_focus() || path_resp.lost_focus())
-                {
-                    clicks.push(ids::SAVE_EDIT_SAVE);
-                }
-
-                // ---------- 路径操作 ----------
-                let btn_y = card.top() + 144.0;
-                let half_w = (inner_w - 6.0) * 0.5;
-                let detect_b = Rect::from_min_size(Pos2::new(inner_x, btn_y), egui::vec2(half_w, 36.0));
-                let pick_b = Rect::from_min_size(Pos2::new(detect_b.right() + 6.0, btn_y), egui::vec2(half_w, 36.0));
+                // ---------- 游戏安装文件夹（交给 AI 分析 + 联网搜索） ----------
+                let dir_rect = Rect::from_min_size(
+                    Pos2::new(inner_x, card.top() + 92.0),
+                    egui::vec2((inner_w - 74.0).max(100.0), 40.0),
+                );
+                draw_modal_native_field(
+                    ui,
+                    native,
+                    &p,
+                    FIELD_GAME_DIR,
+                    dir_rect,
+                    &mut dir_buf,
+                    "游戏安装文件夹（例如 ...\\steamapps\\common\\游戏名）",
+                    400,
+                    10.6,
+                    false,
+                );
+                let dir_b = Rect::from_min_size(
+                    Pos2::new(dir_rect.right() + 6.0, dir_rect.top()),
+                    egui::vec2(68.0, 40.0),
+                );
                 if button(
                     ui,
                     &p,
                     nav,
-                    ids::SAVE_EDIT_DETECT,
-                    detect_b,
-                    !path_busy,
+                    ids::SAVE_EDIT_PICK_GAME_DIR,
+                    dir_b,
+                    !ai_busy,
                     BtnKind::Soft,
-                    Some("search"),
-                    if path_busy { "识别中…" } else { "自动识别" },
+                    Some("folder"),
+                    "选择",
                 ) {
-                    clicks.push(ids::SAVE_EDIT_DETECT);
+                    clicks.push(ids::SAVE_EDIT_PICK_GAME_DIR);
+                }
+
+                // ---------- AI 识别并配置 / 手动选择存档文件夹 ----------
+                let btn_y = card.top() + 142.0;
+                let gap = 6.0f32;
+                let ai_w = ((inner_w - gap) * 0.56).max(100.0);
+                let ai_b = Rect::from_min_size(Pos2::new(inner_x, btn_y), egui::vec2(ai_w, 38.0));
+                let pick_b = Rect::from_min_size(
+                    Pos2::new(ai_b.right() + gap, btn_y),
+                    egui::vec2(inner_w - ai_w - gap, 38.0),
+                );
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_EDIT_AI,
+                    ai_b,
+                    !ai_busy,
+                    if ai_ready { BtnKind::Primary } else { BtnKind::Soft },
+                    Some("cpu"),
+                    if ai_busy { "AI 识别中…" } else { "AI 识别并配置" },
+                ) {
+                    clicks.push(ids::SAVE_EDIT_AI);
                 }
                 if button(
                     ui,
@@ -2183,31 +1979,56 @@ impl App {
                     nav,
                     ids::SAVE_EDIT_PICK_FOLDER,
                     pick_b,
-                    true,
+                    !ai_busy,
                     BtnKind::Soft,
                     Some("folder"),
-                    "选择文件夹",
+                    "选择存档文件夹",
                 ) {
                     clicks.push(ids::SAVE_EDIT_PICK_FOLDER);
                 }
 
-                // 状态 / 错误行
-                let note_y = card.top() + 193.0;
+                // 状态 / 错误 / AI 结果说明
+                let note_y = card.top() + 197.0;
                 if let Some(err) = &error {
-                    text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, err, prop(10.5), RED, inner_w);
-                } else if !path_note.is_empty() {
-                    let col = if path_note.starts_with("已自动识别") || path_note.starts_with("已选择") {
-                        GREEN
-                    } else if path_note.starts_with("正在") {
+                    text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, err, prop(10.2), RED, inner_w);
+                } else if !ai_note.is_empty() {
+                    let col = if ai_busy {
                         BLUE
+                    } else if ai_note.starts_with("AI 已识别") || ai_note.starts_with("已选择游戏") {
+                        GREEN
                     } else {
-                        AMBER
+                        TEXT2
                     };
-                    text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, &path_note, prop(10.3), col, inner_w);
+                    text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, &ai_note, prop(10.0), col, inner_w);
+                } else if !path_note.is_empty() {
+                    let col = if path_note.starts_with("已由") || path_note.starts_with("已手动") || path_note.starts_with("已选择") {
+                        GREEN
+                    } else {
+                        TEXT3
+                    };
+                    text_elided(&p, Pos2::new(inner_x, note_y), Align2::LEFT_CENTER, &path_note, prop(10.0), col, inner_w);
                 }
 
+                // ---------- 本机存档文件夹（AI 自动填写 / 手动输入） ----------
+                let path_rect = Rect::from_min_size(
+                    Pos2::new(inner_x, card.top() + 212.0),
+                    egui::vec2(inner_w, 40.0),
+                );
+                draw_modal_native_field(
+                    ui,
+                    native,
+                    &p,
+                    FIELD_PATH,
+                    path_rect,
+                    &mut path_buf,
+                    "本机存档文件夹（AI 自动填写，可手动修改）",
+                    400,
+                    10.6,
+                    false,
+                );
+
                 // ---------- 封面：预览 + 自动刮削 / 搜索 / 上传 ----------
-                let cover_y = card.top() + 208.0;
+                let cover_y = card.top() + 260.0;
                 let preview = Rect::from_min_size(Pos2::new(inner_x, cover_y), egui::vec2(112.0, 63.0));
                 p.rect(preview, Rounding::same(8.0), CARD3, Stroke::new(1.0_f32, BORDER));
                 if let Some(tex) = cover_tex {
@@ -2232,7 +2053,7 @@ impl App {
                     nav,
                     ids::SAVE_EDIT_COVER_SCRAPE,
                     scrape_b,
-                    !cover_busy && !search_busy,
+                    !cover_busy && !search_busy && !ai_busy,
                     BtnKind::Soft,
                     Some("refresh"),
                     if cover_busy { "处理中" } else { "自动刮削" },
@@ -2245,7 +2066,7 @@ impl App {
                     nav,
                     ids::SAVE_EDIT_COVER_SEARCH,
                     search_b,
-                    !cover_busy && !search_busy,
+                    !cover_busy && !search_busy && !ai_busy,
                     BtnKind::Soft,
                     Some("search"),
                     if search_busy { "搜索中" } else { "搜索封面" },
@@ -2258,7 +2079,7 @@ impl App {
                     nav,
                     ids::SAVE_EDIT_COVER_UPLOAD,
                     upload_b,
-                    !cover_busy,
+                    !cover_busy && !ai_busy,
                     BtnKind::Ghost,
                     Some("image"),
                     "上传封面",
@@ -2267,7 +2088,7 @@ impl App {
                 }
 
                 // 封面状态行
-                let cover_note_y = card.top() + 285.0;
+                let cover_note_y = card.top() + 334.0;
                 if !cover_note.is_empty() {
                     let col = if cover_note.starts_with("正在") { BLUE } else { TEXT3 };
                     text_elided(&p, Pos2::new(inner_x, cover_note_y), Align2::LEFT_CENTER, &cover_note, prop(10.2), col, inner_w);
@@ -2283,70 +2104,9 @@ impl App {
                     );
                 }
 
-                // ---------- 内置屏幕键盘（掌机触控 / 手柄输入游戏名） ----------
-                if kb_open {
-                    let kb_top = card.top() + 304.0;
-                    let kgap = 4.0f32;
-                    let key_h = 30.0f32;
-                    let kcols = 10.0f32;
-                    let kw = ((inner_w - kgap * (kcols - 1.0)) / kcols).max(20.0);
-                    let mut idx_base = 0usize;
-                    for (ri, row) in KB_ROWS.iter().enumerate() {
-                        let chars: Vec<char> = row.chars().collect();
-                        let row_w = chars.len() as f32 * kw
-                            + (chars.len() as f32 - 1.0) * kgap;
-                        let start_x = inner_x + ((inner_w - row_w) * 0.5).max(0.0);
-                        let y = kb_top + ri as f32 * (key_h + kgap);
-                        for (ci, ch) in chars.iter().enumerate() {
-                            let idx = idx_base + ci;
-                            if idx >= kb_count() {
-                                break;
-                            }
-                            let kr = Rect::from_min_size(
-                                Pos2::new(start_x + ci as f32 * (kw + kgap), y),
-                                egui::vec2(kw, key_h),
-                            );
-                            let kid = ids::save_kb_id(idx);
-                            if choice_tile(ui, &p, nav, kid, kr, &kb_label(*ch), false, true, BLUE) {
-                                clicks.push(kid);
-                            }
-                        }
-                        idx_base += chars.len();
-                    }
-                    let fy = kb_top + KB_ROWS.len() as f32 * (key_h + kgap);
-                    let fgap = 6.0f32;
-                    let fw = ((inner_w - fgap * 3.0) / 4.0).max(40.0);
-                    let f1 = Rect::from_min_size(Pos2::new(inner_x, fy), egui::vec2(fw, 30.0));
-                    let f2 = Rect::from_min_size(Pos2::new(f1.right() + fgap, fy), egui::vec2(fw, 30.0));
-                    let f3 = Rect::from_min_size(Pos2::new(f2.right() + fgap, fy), egui::vec2(fw, 30.0));
-                    let f4 = Rect::from_min_size(Pos2::new(f3.right() + fgap, fy), egui::vec2(fw, 30.0));
-                    if button(
-                        ui,
-                        &p,
-                        nav,
-                        ids::SAVE_EDIT_KB_SHIFT,
-                        f1,
-                        true,
-                        if kb_shift { BtnKind::Soft } else { BtnKind::Ghost },
-                        None,
-                        "大写",
-                    ) {
-                        clicks.push(ids::SAVE_EDIT_KB_SHIFT);
-                    }
-                    if button(ui, &p, nav, ids::SAVE_EDIT_KB_SPACE, f2, true, BtnKind::Ghost, None, "空格") {
-                        clicks.push(ids::SAVE_EDIT_KB_SPACE);
-                    }
-                    if button(ui, &p, nav, ids::SAVE_EDIT_KB_DEL, f3, true, BtnKind::Soft, None, "删除") {
-                        clicks.push(ids::SAVE_EDIT_KB_DEL);
-                    }
-                    if button(ui, &p, nav, ids::SAVE_EDIT_KB_CLEAR, f4, true, BtnKind::Ghost, None, "清空") {
-                        clicks.push(ids::SAVE_EDIT_KB_CLEAR);
-                    }
-                }
-
                 // ---------- 封面搜索结果（最多 3 条） ----------
                 if results_open {
-                    let res_y = card.top() + 300.0;
+                    let res_y = card.top() + 356.0;
                     p.text(
                         Pos2::new(inner_x, res_y + 9.0),
                         Align2::LEFT_CENTER,
@@ -2390,12 +2150,12 @@ impl App {
                 }
 
                 // ---------- 底部按钮 ----------
-                let act_y = card.top() + card_h - 56.0;
+                let act_y = card.top() + card_h - 52.0;
                 let (cancel_b, save_b) = if is_edit {
                     let del_w = 96.0f32;
                     let del_b = Rect::from_min_size(
                         Pos2::new(inner_x, act_y),
-                        egui::vec2(del_w, 42.0),
+                        egui::vec2(del_w, 40.0),
                     );
                     if button(
                         ui,
@@ -2414,75 +2174,99 @@ impl App {
                     let aw = ((inner_w - del_w - gap2 * 2.0) * 0.5).max(40.0);
                     let cb = Rect::from_min_size(
                         Pos2::new(del_b.right() + gap2, act_y),
-                        egui::vec2(aw, 42.0),
+                        egui::vec2(aw, 40.0),
                     );
                     let sb = Rect::from_min_size(
                         Pos2::new(cb.right() + gap2, act_y),
-                        egui::vec2(aw, 42.0),
+                        egui::vec2(aw, 40.0),
                     );
                     (cb, sb)
                 } else {
                     let aw = (inner_w - 8.0) * 0.5;
-                    let cb = Rect::from_min_size(Pos2::new(inner_x, act_y), egui::vec2(aw, 42.0));
-                    let sb = Rect::from_min_size(Pos2::new(cb.right() + 8.0, act_y), egui::vec2(aw, 42.0));
+                    let cb = Rect::from_min_size(Pos2::new(inner_x, act_y), egui::vec2(aw, 40.0));
+                    let sb = Rect::from_min_size(Pos2::new(cb.right() + 8.0, act_y), egui::vec2(aw, 40.0));
                     (cb, sb)
                 };
                 if button(ui, &p, nav, ids::SAVE_EDIT_CANCEL, cancel_b, true, BtnKind::Ghost, None, "取消") {
                     clicks.push(ids::SAVE_EDIT_CANCEL);
                 }
-                if button(ui, &p, nav, ids::SAVE_EDIT_SAVE, save_b, true, BtnKind::Primary, Some("check"), "保存") {
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_EDIT_SAVE,
+                    save_b,
+                    !ai_busy,
+                    BtnKind::Primary,
+                    Some("check"),
+                    "保存",
+                ) {
                     clicks.push(ids::SAVE_EDIT_SAVE);
                 }
             });
 
-        // 写回输入框并检测名称 / 路径修改
+        // 写回输入框并检测名称 / 安装文件夹 / 路径修改
         let now = Instant::now();
         let mut auto_cover: Option<(String, Option<String>)> = None;
-        let mut auto_path: Option<(String, Option<String>)> = None;
         let mut bump_gen = false;
         if let Some(m) = self.save_game_modal.as_mut() {
             if gen != m.gen {
                 return;
             }
-            if name_buf != orig_name {
-                let had_async = m.cover_busy || m.path_busy || m.search_busy || m.results_open;
-                m.name = name_buf;
-                m.name_edit_at = Some(now);
-                m.auto_done_for.clear();
-                m.appid = None;
-                m.error = None;
-                m.delete_armed = false;
-                if had_async {
-                    // 名称变了：用新的会话代号作废旧的后台结果，避免把上一个游戏的封面 / 路径填进来
-                    bump_gen = true;
-                    m.cover_busy = false;
-                    m.path_busy = false;
-                    m.search_busy = false;
-                    m.results_open = false;
-                    m.results.clear();
-                    m.path_note.clear();
-                    m.cover_note.clear();
+            let name_changed = name_buf != orig_name;
+            let dir_changed = dir_buf != orig_dir;
+            if name_changed || dir_changed {
+                if name_changed {
+                    let had_async = m.cover_busy || m.search_busy || m.ai_busy || m.results_open;
+                    m.name = name_buf;
+                    m.name_edit_at = Some(now);
+                    m.auto_done_for.clear();
+                    m.appid = None;
+                    m.error = None;
+                    m.ai_note.clear();
+                    m.delete_armed = false;
+                    if had_async {
+                        // 名称变了：用新的会话代号作废旧的后台结果，避免把上一个游戏的封面 / AI 结果填进来
+                        bump_gen = true;
+                        m.cover_busy = false;
+                        m.search_busy = false;
+                        m.ai_busy = false;
+                        m.results_open = false;
+                        m.results.clear();
+                        m.path_note.clear();
+                        m.cover_note.clear();
+                    }
+                }
+                if dir_changed {
+                    m.game_dir = dir_buf;
+                    m.error = None;
+                    if m.ai_busy {
+                        bump_gen = true;
+                        m.ai_busy = false;
+                        m.ai_note.clear();
+                    } else if !m.ai_note.starts_with("AI 已识别") {
+                        m.ai_note.clear();
+                    }
                 }
             }
             if path_buf != orig_path {
                 m.path = path_buf;
-                m.path_busy = false;
                 m.error = None;
+                m.path_note = "已手动修改存档文件夹".into();
             }
             m.focus_pending = false;
             let key = title_key(&m.name);
-            if !key.is_empty() && key != m.auto_done_for {
+            if !key.is_empty()
+                && key != m.auto_done_for
+                && m.cover.trim().is_empty()
+                && !m.cover_busy
+                && !m.search_busy
+                && !m.ai_busy
+            {
                 if let Some(at) = m.name_edit_at {
                     if at.elapsed() >= Duration::from_millis(800) {
                         m.auto_done_for = key;
-                        let name = m.name.trim().to_string();
-                        let appid = m.appid.clone();
-                        if m.cover.trim().is_empty() && !m.cover_busy && !m.search_busy {
-                            auto_cover = Some((name.clone(), appid.clone()));
-                        }
-                        if m.path.trim().is_empty() && !m.path_busy {
-                            auto_path = Some((name, appid));
-                        }
+                        auto_cover = Some((m.name.trim().to_string(), m.appid.clone()));
                     }
                 }
             }
@@ -2501,31 +2285,80 @@ impl App {
                 self.nav.focus(ids::SAVE_EDIT_SAVE);
             }
         }
-        // 自动识别任务：后台执行，不覆盖已有的路径 / 封面
-        if let (Some((name, appid)), Some(m)) = (auto_cover, self.save_game_modal.as_mut()) {
+        // 名称停顿 800ms 且没有封面时后台自动刮削（不覆盖已有封面 / 不触发任何存档扫描）
+        if let Some((name, appid)) = auto_cover {
             if !name.is_empty() {
-                m.cover_busy = true;
-                m.cover_note = "正在刮削封面…".into();
-                let gen2 = m.gen;
-                self.spawn_save_job(ctx, move || {
-                    let result = cover::scrape_cover(&name, appid.as_deref());
-                    SaveBgMsg::Cover { gen: gen2, result }
-                });
-            }
-        }
-        if let (Some((name, appid)), Some(m)) = (auto_path, self.save_game_modal.as_mut()) {
-            if !name.is_empty() {
-                m.path_busy = true;
-                m.path_note = "正在识别存档位置…".into();
-                let gen2 = m.gen;
-                self.spawn_save_job(ctx, move || {
-                    let result = crate::savedetect::detect_save_for_game(&name, appid.as_deref());
-                    SaveBgMsg::Path { gen: gen2, result, manual: false }
-                });
+                if let Some(m) = self.save_game_modal.as_mut() {
+                    if m.cover.trim().is_empty() && !m.cover_busy && !m.ai_busy {
+                        m.cover_busy = true;
+                        m.cover_note = "正在刮削封面…".into();
+                    }
+                }
+                let gen2 = self.save_game_modal.as_ref().map(|m| m.gen).unwrap_or(0);
+                let busy = self.save_game_modal.as_ref().map(|m| m.cover_busy).unwrap_or(false);
+                if busy {
+                    self.spawn_save_job(ctx, move || {
+                        let result = cover::scrape_cover(&name, appid.as_deref());
+                        SaveBgMsg::Cover { gen: gen2, result }
+                    });
+                }
             }
         }
         for cid in clicks {
             self.handle_save_modal_action(cid, ctx);
         }
+    }
+}
+
+/// 弹窗内的自绘原生输入框：非编辑态用 egui 画统一深色外观；点击后由原生 Win32 EDIT 接管输入。
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_native_field(
+    ui: &mut Ui,
+    native: &mut native_input::NativeInput,
+    p: &Painter,
+    id: u64,
+    rect: Rect,
+    value: &mut String,
+    hint: &str,
+    max_chars: usize,
+    font_size: f32,
+    name_style: bool,
+) {
+    p.rect(
+        rect,
+        Rounding::same(10.0),
+        CARD3,
+        Stroke::new(1.0_f32, BORDER_LIGHT),
+    );
+    let editing = native.field(
+        ui,
+        id,
+        rect,
+        value,
+        hint,
+        native_input::FieldOpts::normal(max_chars, font_size),
+    );
+    if editing {
+        p.rect(
+            rect,
+            Rounding::same(10.0),
+            Color32::TRANSPARENT,
+            Stroke::new(1.4_f32, BLUE),
+        );
+    } else {
+        let inner = Rect::from_min_max(
+            Pos2::new(rect.left() + 12.0, rect.top() + 1.0),
+            Pos2::new(rect.right() - 12.0, rect.bottom() - 1.0),
+        );
+        native_input::paint_field_text(
+            p,
+            inner,
+            value,
+            hint,
+            false,
+            if name_style { prop(font_size) } else { prop(font_size) },
+            TEXT,
+            TEXT3,
+        );
     }
 }

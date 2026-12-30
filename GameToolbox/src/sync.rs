@@ -347,6 +347,18 @@ enum Request {
         #[serde(default)]
         files: Vec<FileMeta>,
     },
+    /// AI 配置联动：本机 AI 识别成功后，把游戏名 / AppID / 标准路径令牌发给局域网其它电脑，
+    /// 对方按自己的用户目录映射出一个真实存在的存档文件夹后自动加入列表（不传任何文件）。
+    Configure {
+        #[serde(default)]
+        from_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        appid: String,
+        #[serde(default)]
+        tokens: Vec<String>,
+    },
 }
 
 impl Request {
@@ -355,7 +367,8 @@ impl Request {
             Request::Manifest { from_id }
             | Request::Ensure { from_id, .. }
             | Request::Get { from_id, .. }
-            | Request::Put { from_id, .. } => from_id,
+            | Request::Put { from_id, .. }
+            | Request::Configure { from_id, .. } => from_id,
         }
     }
 }
@@ -1449,6 +1462,119 @@ fn handle_conn(
                 files,
             );
         }
+        Request::Configure {
+            name,
+            appid,
+            tokens,
+            ..
+        } => {
+            let display = sanitize_save_name(&name);
+            if display.is_empty() {
+                send_simple_err(&mut stream, "游戏名称无效");
+                return;
+            }
+            let clean_appid = sanitize_appid(&appid);
+            if store
+                .lock()
+                .ok()
+                .map(|s| s.is_ignored(&display, &clean_appid))
+                .unwrap_or(false)
+            {
+                send_simple_err(&mut stream, "对方已忽略该游戏");
+                return;
+            }
+            // 对方按本机用户目录逐个尝试标准路径令牌，只接受真实存在的归档文件夹
+            let mut found: Option<String> = None;
+            for tok in tokens.iter().take(12) {
+                let Some(p) = resolve_token_local(tok) else {
+                    continue;
+                };
+                if !safe_auto_path(&p) {
+                    continue;
+                }
+                let n = normalize_win_path(&p.to_string_lossy());
+                if validate_save_folder(&n).is_ok() {
+                    found = Some(n);
+                    break;
+                }
+            }
+            let Some(norm) = found else {
+                send_simple_err(&mut stream, "对方未找到对应存档文件夹");
+                return;
+            };
+            let mut added_new = false;
+            let added = match store.lock() {
+                Ok(mut st) => {
+                    if let Some(idx) = find_entry_idx(&st.entries, &display, &clean_appid) {
+                        let mut changed = false;
+                        if st.entries[idx].appid.trim().is_empty() && !clean_appid.is_empty() {
+                            st.entries[idx].appid = clean_appid.clone();
+                            changed = true;
+                        }
+                        // 已存在但路径不同（例如以前手动配错）：AI 明确找到对应目录时更新路径
+                        if !st.entries[idx].path.eq_ignore_ascii_case(&norm)
+                            && validate_save_folder(&norm).is_ok()
+                        {
+                            st.entries[idx].path = norm.clone();
+                            st.entries[idx].sync = true;
+                            st.entries[idx].cover.clear();
+                            added_new = true;
+                            changed = true;
+                        }
+                        if changed {
+                            st.save();
+                        }
+                        true
+                    } else if st.entries.len() >= 256
+                        || st
+                            .entries
+                            .iter()
+                            .any(|e| normalize_win_path(&e.path).eq_ignore_ascii_case(&norm))
+                    {
+                        false
+                    } else {
+                        st.entries.push(SaveEntry {
+                            name: display.clone(),
+                            path: norm.clone(),
+                            kind: SaveKind::Folder,
+                            sync: true,
+                            cover: String::new(),
+                            appid: clean_appid.clone(),
+                        });
+                        st.save();
+                        added_new = true;
+                        true
+                    }
+                }
+                Err(_) => false,
+            };
+            if added {
+                if added_new {
+                    let store2 = store.clone();
+                    let name2 = display.clone();
+                    let appid2 = clean_appid.clone();
+                    let _ = thread::Builder::new().name("gt-ai-peer-cover".into()).spawn(move || {
+                        let cover = crate::cover::scrape_cover(
+                            &name2,
+                            if appid2.is_empty() { None } else { Some(&appid2) },
+                        );
+                        if let Ok(cover) = cover {
+                            if let Ok(mut st) = store2.lock() {
+                                if let Some(idx) = find_entry_idx(&st.entries, &name2, &appid2) {
+                                    if st.entries[idx].cover.trim().is_empty() {
+                                        st.entries[idx].cover = cover;
+                                        st.save();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                send_simple(&mut stream, true, "", Vec::new(), SaveKind::Folder);
+            } else {
+                send_simple_err(&mut stream, "对方列表已满或路径冲突");
+            }
+        }
     }
 }
 
@@ -1799,6 +1925,65 @@ fn fetch_manifest_from(
     }
     resp.saves.retain(|s| !s.name.is_empty() && !s.path.is_empty());
     Ok(resp)
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigPushResult {
+    pub peer_name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 把 AI 识别出的游戏配置推送给局域网其它电脑（后台线程调用；每个电脑只做目录映射 + 加列表，不传输存档）。
+pub fn push_config_to_peers(
+    peers: Vec<PeerView>,
+    own_id: &str,
+    name: &str,
+    appid: &str,
+    tokens: &[String],
+) -> Vec<ConfigPushResult> {
+    let mut out = Vec::new();
+    for peer in peers {
+        match rpc_configure(&peer, own_id, name, appid, tokens) {
+            Ok(resp) => out.push(ConfigPushResult {
+                peer_name: peer.name.clone(),
+                ok: resp.ok,
+                message: if resp.ok {
+                    "已自动配置".to_string()
+                } else if resp.error.is_empty() {
+                    "对方拒绝配置".to_string()
+                } else {
+                    resp.error
+                },
+            }),
+            Err(e) => out.push(ConfigPushResult {
+                peer_name: peer.name.clone(),
+                ok: false,
+                message: e,
+            }),
+        }
+    }
+    out
+}
+
+fn rpc_configure(
+    peer: &PeerView,
+    own_id: &str,
+    name: &str,
+    appid: &str,
+    tokens: &[String],
+) -> Result<SimpleResp, String> {
+    let mut stream = connect_peer_with(peer, 900, 6)?;
+    let req = Request::Configure {
+        from_id: own_id.to_string(),
+        name: name.to_string(),
+        appid: appid.to_string(),
+        tokens: tokens.iter().take(12).cloned().collect(),
+    };
+    write_json_line(&mut stream, &req)?;
+    let mut reader = BufReader::new(stream);
+    let line = read_json_line(&mut reader, MAX_HEADER_BYTES)?;
+    serde_json::from_slice(&line).map_err(|_| "对方响应无效".to_string())
 }
 
 fn rpc_ensure(

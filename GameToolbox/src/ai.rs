@@ -1,0 +1,1473 @@
+//! OpenAI 兼容 AI 存档识别：
+//! 1) 检查用户选择的游戏安装文件夹（Steam 清单、exe、存档样式子目录）；
+//! 2) 联网检索 Bing RSS 文档 / 攻略摘要（并抓取 PCGamingWiki 等页面片段）；
+//! 3) 调用 `/chat/completions` 识别游戏名、Steam AppID 与 Windows 存档文件夹候选；
+//! 4) 在本机展开 `%APPDATA%` / `%LOCALAPPDATA%` / `%USERPROFILE%\Documents` / `<gamedir>` 等模板，
+//!    校验真实存在的文件夹，返回可勾选同步的条目信息与局域网配置令牌。
+//! 只在后台线程调用；模块本身不碰界面状态。
+
+use crate::cover;
+use crate::native;
+use crate::sync;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+#[derive(Clone, Debug)]
+pub struct AiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl AiConfig {
+    pub fn new(base_url: &str, model: &str, api_key: &str) -> Self {
+        Self {
+            base_url: base_url.trim().to_string(),
+            model: model.trim().to_string(),
+            api_key: api_key.trim().to_string(),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+            && !self.api_key.trim().is_empty()
+    }
+
+    pub fn missing_hint(&self) -> String {
+        let mut miss = Vec::new();
+        if self.base_url.trim().is_empty() {
+            miss.push("API 地址");
+        }
+        if self.model.trim().is_empty() {
+            miss.push("模型名称");
+        }
+        if self.api_key.trim().is_empty() {
+            miss.push("API Key");
+        }
+        if miss.is_empty() {
+            String::new()
+        } else {
+            format!("请先在「设置 → AI 模型」填写：{}", miss.join(" / "))
+        }
+    }
+}
+
+pub fn chat_url(base: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    if b.ends_with("/chat/completions") {
+        b.to_string()
+    } else {
+        format!("{}/chat/completions", b)
+    }
+}
+
+fn parse_api_error(status: u32, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let detail = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let t: String = text.trim().chars().take(160).collect();
+            if t.is_empty() {
+                format!("HTTP {}", status)
+            } else {
+                t
+            }
+        });
+    match status {
+        401 | 403 => format!("API Key 无效或没有权限（HTTP {}）：{}", status, detail),
+        404 => format!("API 地址或模型不存在（HTTP 404）：{}", detail),
+        429 => format!("请求过于频繁或额度不足（HTTP 429）：{}", detail),
+        _ => format!("AI 接口返回错误（HTTP {}）：{}", status, detail),
+    }
+}
+
+fn extract_content(v: &Value) -> Option<String> {
+    let msg = v.pointer("/choices/0/message")?;
+    let content = msg.get("content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for it in arr {
+            if let Some(s) = it.get("text").and_then(|x| x.as_str()) {
+                out.push_str(s);
+            } else if let Some(s) = it.get("content").and_then(|x| x.as_str()) {
+                out.push_str(s);
+            }
+        }
+        if !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    if let Some(s) = msg.as_str() {
+        return Some(s.to_string());
+    }
+    v.get("output_text").and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn chat_completion_inner(
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    token_field: &str,
+    timeout_ms: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    let body = json!({
+        "model": cfg.model.trim(),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        "stream": false,
+        token_field: max_tokens
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| format!("构造请求失败：{}", e))?;
+    let key = cfg.api_key.trim();
+    if key.contains(['\r', '\n']) {
+        return Err("API Key 格式无效".into());
+    }
+    let auth = format!("Bearer {}", key);
+    let url = chat_url(&cfg.base_url);
+    native::http_post_json(
+        &url,
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        &bytes,
+        2 * 1024 * 1024,
+        timeout_ms,
+    )
+}
+
+/// 调用 OpenAI 兼容 Chat Completions 接口，返回助手文本。
+pub fn chat_completion(
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    if !cfg.is_configured() {
+        return Err(cfg.missing_hint());
+    }
+    let mut res = chat_completion_inner(cfg, system, user, max_tokens, "max_tokens", timeout_ms)?;
+    if res.0 == 400 {
+        let body_text = String::from_utf8_lossy(&res.1).to_lowercase();
+        if body_text.contains("max_tokens") {
+            if let Ok(r2) = chat_completion_inner(
+                cfg,
+                system,
+                user,
+                max_tokens,
+                "max_completion_tokens",
+                timeout_ms,
+            ) {
+                res = r2;
+            }
+        }
+    }
+    let (status, bytes) = res;
+    if !(200..300).contains(&status) {
+        return Err(parse_api_error(status, &bytes));
+    }
+    let v: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "AI 接口返回的不是有效 JSON".to_string())?;
+    extract_content(&v)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "AI 接口没有返回内容".to_string())
+}
+
+/// 设置页「测试」按钮：发一条极短的请求验证地址 / 模型 / Key。
+pub fn test_connection(cfg: &AiConfig) -> Result<String, String> {
+    let reply = chat_completion(
+        cfg,
+        "You are a connectivity test. Reply with OK only.",
+        "Reply OK",
+        16,
+        18_000,
+    )?;
+    let t: String = reply.trim().chars().take(40).collect();
+    Ok(if t.is_empty() { "连接成功".into() } else { format!("连接成功：{}", t) })
+}
+
+// ============================================================ 游戏文件夹检查 ============================================================
+
+#[derive(Clone, Debug, Default)]
+pub struct FolderInfo {
+    pub dir: String,
+    pub folder_name: String,
+    pub derived_name: String,
+    pub steam_appid: String,
+    pub steam_title: String,
+    pub summary: String,
+    pub queries: Vec<String>,
+}
+
+fn read_dir_sorted(dir: &Path, want_dir: Option<bool>) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if let Some(w) = want_dir {
+            if is_dir != w {
+                continue;
+            }
+        }
+        if let Some(name) = ent.file_name().to_str() {
+            if !name.is_empty() {
+                out.push((name.to_string(), is_dir));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
+}
+
+fn acf_value(text: &str, key: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let needle = format!("\"{}\"", key.to_lowercase());
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(&needle) {
+        let mut i = from + pos + needle.len();
+        let bytes = text.as_bytes();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            let start = i + 1;
+            if let Some(end_rel) = text[start..].find('"') {
+                return Some(text[start..start + end_rel].to_string());
+            }
+        }
+        from = from + pos + needle.len();
+    }
+    None
+}
+
+/// 如果游戏目录位于 `...\steamapps\common\<文件夹>`，只在相邻的 steamapps 清单中按 installdir 找游戏名 / AppID，
+/// 不扫描整机游戏库。
+fn steam_manifest_for(dir: &Path, folder_name: &str) -> Option<(String, String)> {
+    let common = dir;
+    if !common
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("common"))
+        .unwrap_or(false)
+    {
+        // dir 本身可能就是 .../steamapps/common/Game；向上找 steamapps/common 结构
+    }
+    let mut cur = Some(dir);
+    let mut steamapps: Option<PathBuf> = None;
+    for _ in 0..5 {
+        let Some(p) = cur else { break };
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if name.eq_ignore_ascii_case("common") {
+                if let Some(parent) = p.parent() {
+                    if parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("steamapps"))
+                        .unwrap_or(false)
+                    {
+                        steamapps = Some(parent.to_path_buf());
+                        break;
+                    }
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    let steamapps = steamapps?;
+    let entries = read_dir_sorted(&steamapps, Some(false));
+    let mut scanned = 0usize;
+    for (name, _) in entries {
+        let lower = name.to_lowercase();
+        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+            continue;
+        }
+        scanned += 1;
+        if scanned > 96 {
+            break;
+        }
+        let p = steamapps.join(&name);
+        let Ok(meta) = fs::metadata(&p) else { continue };
+        if meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&p) else { continue };
+        let Some(installdir) = acf_value(&text, "installdir") else {
+            continue;
+        };
+        if installdir.trim().eq_ignore_ascii_case(folder_name.trim()) {
+            let appid = acf_value(&text, "appid").unwrap_or_default();
+            let title = acf_value(&text, "name").unwrap_or_default();
+            if !appid.trim().is_empty() || !title.trim().is_empty() {
+                return Some((sync::sanitize_appid(&appid), title.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn clean_title_from_folder(name: &str) -> String {
+    let s = name.replace(['_', '.'], " ");
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() {
+        name.to_string()
+    } else {
+        s
+    }
+}
+
+fn walk_exes(dir: &Path, depth: usize, rel: &str, out: &mut Vec<String>, budget: &mut usize) {
+    if depth == 0 || *budget == 0 {
+        return;
+    }
+    for (name, is_dir) in read_dir_sorted(dir, None) {
+        if *budget == 0 {
+            break;
+        }
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}\\{}", rel, name)
+        };
+        if is_dir {
+            if depth > 1 && !name.starts_with('.') {
+                *budget -= 1;
+                walk_exes(&dir.join(&name), depth - 1, &child_rel, out, budget);
+            }
+        } else if name.to_lowercase().ends_with(".exe") && out.len() < 10 {
+            out.push(child_rel);
+        }
+    }
+}
+
+fn collect_save_like(dir: &Path, depth: usize, rel: &str, out: &mut Vec<String>, budget: &mut usize) {
+    if depth == 0 || *budget == 0 || out.len() >= 16 {
+        return;
+    }
+    let save_words = ["save", "saves", "saved", "savedata", "savegames", "savegame", "profile", "userdata"];
+    for (name, _is_dir) in read_dir_sorted(dir, Some(true)) {
+        if out.len() >= 16 || *budget == 0 {
+            break;
+        }
+        let lower = name.to_lowercase();
+        let matched = save_words.iter().any(|w| lower == *w || lower.starts_with(w));
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}\\{}", rel, name)
+        };
+        if matched {
+            let count = read_dir_sorted(&dir.join(&name), None).len();
+            out.push(format!("{}\\ ({} 项)", child_rel, count));
+        }
+        if depth > 1 {
+            *budget -= 1;
+            collect_save_like(&dir.join(&name), depth - 1, &child_rel, out, budget);
+        }
+    }
+}
+
+/// 读取游戏安装文件夹的轻量摘要（只读文件名与清单，不读取个人文档内容）。
+pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
+    let norm = sync::normalize_win_path(dir);
+    let p = Path::new(&norm);
+    let meta = fs::metadata(p).map_err(|_| "游戏文件夹不存在".to_string())?;
+    if !meta.is_dir() {
+        return Err("请选择游戏安装文件夹".into());
+    }
+    let folder_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if folder_name.is_empty() {
+        return Err("不能选择磁盘根目录".into());
+    }
+    if folder_name.eq_ignore_ascii_case("common")
+        || folder_name.eq_ignore_ascii_case("steamapps")
+        || folder_name.eq_ignore_ascii_case("windows")
+        || folder_name.eq_ignore_ascii_case("system32")
+    {
+        return Err("请选择具体游戏的安装文件夹（不要选 common / steamapps 等上一级目录）".into());
+    }
+    let norm_l = norm.to_lowercase();
+    for (_, root) in native::known_save_roots() {
+        if sync::normalize_win_path(&root).to_lowercase().eq_ignore_ascii_case(&norm_l) {
+            return Err("请选择游戏安装文件夹，不要选择系统用户目录".into());
+        }
+    }
+    let (mut appid, mut title) = steam_manifest_for(p, &folder_name).unwrap_or_default();
+    if appid.is_empty() {
+        if let Ok(t) = fs::read_to_string(p.join("steam_appid.txt")) {
+            let d: String = t.trim().chars().filter(|c| c.is_ascii_digit()).take(16).collect();
+            if !d.is_empty() && d.len() <= 10 {
+                appid = d;
+            }
+        }
+    }
+    if title.is_empty() {
+        title = String::new();
+    }
+    let derived_name = if !title.is_empty() {
+        title.clone()
+    } else {
+        clean_title_from_folder(&folder_name)
+    };
+    let top_dirs: Vec<String> = read_dir_sorted(p, Some(true))
+        .into_iter()
+        .take(18)
+        .map(|(n, _)| n)
+        .collect();
+    let top_files: Vec<String> = read_dir_sorted(p, Some(false))
+        .into_iter()
+        .take(20)
+        .map(|(n, _)| n)
+        .collect();
+    let mut exes = Vec::new();
+    let mut budget = 80usize;
+    walk_exes(p, 3, "", &mut exes, &mut budget);
+    let mut save_like = Vec::new();
+    let mut sbudget = 60usize;
+    collect_save_like(p, 3, "", &mut save_like, &mut sbudget);
+    let parent_name = p
+        .parent()
+        .and_then(|x| x.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let mut s = String::new();
+    s.push_str(&format!("安装文件夹名: {}\n", folder_name));
+    if !parent_name.is_empty() {
+        s.push_str(&format!("上层文件夹: {}\n", parent_name));
+    }
+    if !title.is_empty() {
+        s.push_str(&format!("Steam 清单名称: {}\n", title));
+    }
+    if !appid.is_empty() {
+        s.push_str(&format!("Steam AppID: {}\n", appid));
+    }
+    if !top_dirs.is_empty() {
+        s.push_str(&format!("顶层文件夹: {}\n", top_dirs.join(" | ")));
+    }
+    if !top_files.is_empty() {
+        s.push_str(&format!("顶层文件: {}\n", top_files.join(" | ")));
+    }
+    if !exes.is_empty() {
+        s.push_str(&format!("可执行文件: {}\n", exes.join(" | ")));
+    }
+    if !save_like.is_empty() {
+        s.push_str(&format!("目录内疑似存档文件夹: {}\n", save_like.join(" | ")));
+    }
+
+    let mut queries = Vec::new();
+    let qtitle = if !title.is_empty() {
+        title.clone()
+    } else {
+        derived_name.clone()
+    };
+    if !qtitle.trim().is_empty() {
+        queries.push(format!("\"{}\" save file location PC", qtitle));
+        queries.push(format!("\"{}\" 存档位置", qtitle));
+    }
+    Ok(FolderInfo {
+        dir: norm,
+        folder_name,
+        derived_name,
+        steam_appid: appid,
+        steam_title: title,
+        summary: s,
+        queries,
+    })
+}
+
+// ============================================================ 联网搜索 ============================================================
+
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut t = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    // 数字实体（十进制 / 十六进制）
+    let mut out = String::with_capacity(t.len());
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '&' && i + 2 < chars.len() && chars[i + 1] == '#' {
+            let mut j = i + 2;
+            let hex = j < chars.len() && (chars[j] == 'x' || chars[j] == 'X');
+            if hex {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && j - start < 8 && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > start && j < chars.len() && chars[j] == ';' {
+                let digits: String = chars[start..j].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&digits, if hex { 16 } else { 10 }) {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    t = out.replace("&amp;", "&");
+    t
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut last_space = true;
+    for c in s.chars() {
+        if c == '<' {
+            in_tag = true;
+            continue;
+        }
+        if c == '>' {
+            in_tag = false;
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if !in_tag {
+            if c.is_whitespace() {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                out.push(c);
+                last_space = false;
+            }
+        }
+    }
+    decode_entities(out.trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rss_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{}", tag);
+    let close = format!("</{}>", tag);
+    let Some(start) = block.to_ascii_lowercase().find(&open) else {
+        return String::new();
+    };
+    let Some(gt) = block[start..].find('>') else {
+        return String::new();
+    };
+    let body_start = start + gt + 1;
+    let Some(end_rel) = block[body_start..].to_ascii_lowercase().find(&close) else {
+        return String::new();
+    };
+    let raw = &block[body_start..body_start + end_rel];
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|x| x.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    decode_entities(&strip_html_tags(raw))
+}
+
+fn parse_bing_rss(body: &str) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    let lower = body.to_ascii_lowercase();
+    let mut from = 0usize;
+    while out.len() < 8 {
+        let Some(p) = lower[from..].find("<item") else { break };
+        let start = from + p;
+        let Some(e) = lower[start..].find("</item>") else { break };
+        let block = &body[start..start + e + 7];
+        let title = rss_tag(block, "title");
+        let url = rss_tag(block, "link");
+        let snippet = rss_tag(block, "description");
+        if !url.is_empty() && url.starts_with("http") {
+            out.push(SearchHit {
+                title: if title.is_empty() { url.clone() } else { title },
+                url,
+                snippet: snippet.chars().take(500).collect(),
+            });
+        }
+        from = start + e + 7;
+    }
+    out
+}
+
+fn ddg_redirect_url(href: &str) -> String {
+    let h = href.trim();
+    if let Some(rest) = h.split_once("uddg=").map(|(_, r)| r) {
+        let enc = rest.split('&').next().unwrap_or(rest);
+        return url_decode(enc);
+    }
+    if h.starts_with("//") {
+        format!("https:{}", h)
+    } else {
+        h.to_string()
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h = (bytes[i + 1] as char).to_digit(16);
+            let l = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_ddg_html(body: &str) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    let lower = body.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while out.len() < 8 {
+        let Some(rel) = lower[pos..].find("result__a") else { break };
+        let a_open = pos + rel;
+        let Some(href_pos) = body[a_open..].find("href=\"") else {
+            pos = a_open + 8;
+            continue;
+        };
+        let hs = a_open + href_pos + 6;
+        let Some(he) = body[hs..].find('"') else { break };
+        let href = &body[hs..hs + he];
+        let Some(gt) = body[hs + he..].find('>') else { break };
+        let ts = hs + he + gt + 1;
+        let Some(te) = body[ts..].find("</a>") else { break };
+        let title = strip_html_tags(&body[ts..ts + te]);
+        let url = ddg_redirect_url(href);
+        let mut snippet = String::new();
+        if let Some(srel) = lower[ts + te..].find("result__snippet") {
+            let sp = ts + te + srel;
+            if let Some(sgt) = body[sp..].find('>') {
+                let ss = sp + sgt + 1;
+                if let Some(se) = body[ss..].find("</a>").or_else(|| body[ss..].find("</td>")) {
+                    snippet = strip_html_tags(&body[ss..ss + se]);
+                }
+            }
+        }
+        if url.starts_with("http") && !title.is_empty() {
+            out.push(SearchHit {
+                title,
+                url,
+                snippet: snippet.chars().take(400).collect(),
+            });
+        }
+        pos = ts + te + 4;
+    }
+    out
+}
+
+/// 联网搜索（Bing RSS 优先，DuckDuckGo HTML 兜底）。失败返回空列表，不阻断 AI 流程。
+pub fn web_search(query: &str) -> Vec<SearchHit> {
+    let headers = [
+        (
+            "Accept",
+            "application/rss+xml, application/xml, text/xml, text/html;q=0.8",
+        ),
+        ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+    ];
+    let bing = format!(
+        "https://www.bing.com/search?format=rss&q={}&setlang=zh-Hans&cc=CN",
+        url_encode(query)
+    );
+    if let Ok((200, bytes)) = native::http_get_text_with_headers(&bing, &headers, 900 * 1024, 8500) {
+        let text = String::from_utf8_lossy(&bytes);
+        let hits = parse_bing_rss(&text);
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    let ddg = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
+    if let Ok((200, bytes)) = native::http_get_text_with_headers(&ddg, &headers, 900 * 1024, 8500) {
+        let text = String::from_utf8_lossy(&bytes);
+        return parse_ddg_html(&text);
+    }
+    Vec::new()
+}
+
+fn fetch_page_excerpt(url: &str) -> Option<String> {
+    let headers = [
+        (
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ),
+        ("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8"),
+    ];
+    let (status, bytes) = native::http_get_text_with_headers(url, &headers, 700 * 1024, 8000).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    let lower = html.to_ascii_lowercase();
+    // 去掉 script / style 内容避免噪声
+    let mut cleaned = String::with_capacity(html.len() / 2);
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest_lower = &lower[i..];
+        if rest_lower.starts_with("<script") || rest_lower.starts_with("<style") {
+            let tag = if rest_lower.starts_with("<script") { "</script>" } else { "</style>" };
+            if let Some(end) = rest_lower.find(tag) {
+                i += end + tag.len();
+                continue;
+            } else {
+                break;
+            }
+        }
+        let next_tag = rest_lower.find('<').unwrap_or(rest_lower.len());
+        if next_tag > 0 {
+            cleaned.push_str(&html[i..i + next_tag]);
+            i += next_tag;
+        } else {
+            // 跳过当前标签
+            if let Some(end) = rest_lower.find('>') {
+                cleaned.push(' ');
+                i += end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let text = strip_html_tags(&cleaned);
+    if text.is_empty() {
+        return None;
+    }
+    let lower_t = text.to_ascii_lowercase();
+    let keys = [
+        "save game data location",
+        "save game location",
+        "save game data",
+        "save location",
+        "存档位置",
+    ];
+    let mut anchor: Option<usize> = None;
+    'outer: for k in keys {
+        let mut last: Option<usize> = None;
+        for (pos, _) in lower_t.match_indices(k) {
+            last = Some(pos);
+            let window: String = lower_t[pos.min(lower_t.len())..]
+                .chars()
+                .take(700)
+                .collect();
+            if window.contains("%appdata%")
+                || window.contains("appdata")
+                || window.contains("documents")
+                || window.contains("saved games")
+                || window.contains(":\\")
+                || window.contains(".sav")
+            {
+                anchor = Some(pos);
+                break 'outer;
+            }
+        }
+        // 目录中的锚点（后面没有路径特征）不优先；保留最后出现的位置兜底
+        if anchor.is_none() {
+            if let Some(p) = last {
+                anchor = Some(p);
+            }
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (start_char, take) = if let Some(byte_pos) = anchor {
+        let safe_pos = if text.is_char_boundary(byte_pos) { byte_pos } else { 0 };
+        let prefix_chars = text[..safe_pos].chars().count();
+        (prefix_chars.saturating_sub(200), 2600usize)
+    } else {
+        (0usize, 1400usize)
+    };
+    let excerpt: String = chars.into_iter().skip(start_char).take(take).collect();
+    Some(excerpt)
+}
+
+fn build_search_context(info: &FolderInfo) -> (String, Vec<String>, bool) {
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for q in info.queries.iter().take(2) {
+        for h in web_search(q) {
+            if seen_urls.insert(h.url.to_lowercase()) {
+                hits.push(h);
+            }
+            if hits.len() >= 7 {
+                break;
+            }
+        }
+        if hits.len() >= 7 {
+            break;
+        }
+    }
+    let mut ctx = String::new();
+    let mut sources = Vec::new();
+    for (i, h) in hits.iter().enumerate() {
+        sources.push(h.url.clone());
+        ctx.push_str(&format!(
+            "[{}] {} | {}\n{}\n\n",
+            i + 1,
+            h.title,
+            h.url,
+            h.snippet
+        ));
+    }
+    let mut fetched = 0usize;
+    for h in &hits {
+        if fetched >= 2 {
+            break;
+        }
+        let u = h.url.to_lowercase();
+        let good = u.contains("pcgamingwiki.com/wiki/")
+            || u.contains("steamcommunity.com/")
+            || u.contains("gamepressure.com/")
+            || u.contains("gamesradar.com/");
+        if !good {
+            continue;
+        }
+        if let Some(ex) = fetch_page_excerpt(&h.url) {
+            ctx.push_str(&format!("页面摘录（{}）：\n{}\n\n", h.url, ex));
+            fetched += 1;
+        }
+    }
+    let used = !hits.is_empty();
+    (ctx, sources, used)
+}
+
+// ============================================================ 模板路径解析 ============================================================
+
+fn known_root(tag: &str) -> String {
+    let up = tag.trim().to_ascii_uppercase();
+    let alias = match up.as_str() {
+        "PROGRAMDATA" => "PROGRAMDATA",
+        "PUBLIC" => "PUBLIC",
+        "SYSTEMROOT" | "WINDIR" => "WINDIR",
+        "HOME" | "USERPROFILE" => "USERPROFILE",
+        "DOCUMENTS" => "DOCUMENTS",
+        "SAVEDGAMES" => "SAVEDGAMES",
+        "APPDATA" | "WINAPPDATA" => "APPDATA",
+        "LOCALAPPDATA" | "WINLOCALAPPDATA" => "LOCALAPPDATA",
+        "DESKTOP" => "DESKTOP",
+        _ => return String::new(),
+    };
+    native::known_save_roots()
+        .into_iter()
+        .find(|(t, _)| t.eq_ignore_ascii_case(alias))
+        .map(|(_, p)| sync::normalize_win_path(&p))
+        .or_else(|| std::env::var(alias).ok().map(|p| sync::normalize_win_path(&p)))
+        .unwrap_or_default()
+}
+
+fn replace_ci(s: &mut String, from: &str, to: &str) {
+    if from.is_empty() || !s.to_ascii_lowercase().contains(&from.to_ascii_lowercase()) {
+        return;
+    }
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let fl = from.to_ascii_lowercase();
+    let fl_bytes = fl.len();
+    while i < s.len() {
+        if i + fl_bytes <= s.len() && lower[i..i + fl_bytes] == fl {
+            out.push_str(to);
+            i += fl_bytes;
+        } else if let Some(c) = s[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    *s = out;
+}
+
+fn infer_steam_root(game_dir: &str) -> String {
+    let norm = sync::normalize_win_path(game_dir);
+    let lower = norm.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\\steamapps\\common\\") {
+        return norm[..pos].to_string();
+    }
+    if let Some(pos) = lower.rfind("\\steamapps\\") {
+        return norm[..pos].to_string();
+    }
+    String::new()
+}
+
+fn clean_template(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // 去掉 Markdown 反引号 / 引号 / 结尾说明
+    while s.starts_with(['`', '"', '\'', '“', '「']) {
+        s.remove(0);
+    }
+    while s.ends_with(['`', '"', '\'', '”', '」', '。', '.', ';', '；', ',', '，']) {
+        s.pop();
+    }
+    s.trim().to_string()
+}
+
+/// 文档示例常见 `C:\Users\<用户名>\AppData\Roaming\...`：改写为本机已知目录，
+/// 既避免用户名不同导致本机解析失败，也保证局域网其它电脑能映射到自己的目录。
+fn rewrite_user_profile_paths(input: &str) -> String {
+    let prefix = "c:\\users\\";
+    let rest = if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        &input[prefix.len()..]
+    } else {
+        return input.to_string();
+    };
+    let Some(pos) = rest.find(['\\', '/']) else {
+        return input.to_string();
+    };
+    let after = &rest[pos + 1..];
+    let al = after.to_lowercase();
+    let rules: [(&str, &str); 7] = [
+        ("appdata\\roaming", "APPDATA"),
+        ("appdata\\local\\", "LOCALAPPDATA"),
+        ("appdata\\local", "LOCALAPPDATA"),
+        ("appdata\\locallow", "LOCALAPPDATA"),
+        ("documents", "DOCUMENTS"),
+        ("saved games", "SAVEDGAMES"),
+        ("desktop", "DESKTOP"),
+    ];
+    for (prefix, tag) in rules {
+        if al == prefix || al.starts_with(&format!("{}\\", prefix)) {
+            let root = known_root(tag);
+            if root.is_empty() {
+                break;
+            }
+            let tail = after[prefix.len()..].trim_start_matches(['\\', '/']);
+            return if tail.is_empty() {
+                root
+            } else {
+                format!("{}\\{}", root, tail.replace('/', "\\"))
+            };
+        }
+    }
+    // 其它用户目录路径：映射到当前用户的同名相对位置
+    let root = known_root("USERPROFILE");
+    if root.is_empty() {
+        input.to_string()
+    } else {
+        format!("{}\\{}", root, after.replace('/', "\\"))
+    }
+}
+
+fn expand_placeholders(raw: &str, game_dir: &str) -> String {
+    let mut s = clean_template(raw).replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("~\\") {
+        s = format!("{}\\\\{}", known_root("USERPROFILE"), rest);
+    } else if s == "~" {
+        s = known_root("USERPROFILE");
+    }
+    // 先处理复合用户目录模板（文档 / 保存的游戏 / 桌面可能被 OneDrive 重定向）
+    for (pat, tag) in [
+        ("%USERPROFILE%\\DOCUMENTS", "DOCUMENTS"),
+        ("%USERPROFILE%\\SAVED GAMES", "SAVEDGAMES"),
+        ("%USERPROFILE%\\DESKTOP", "DESKTOP"),
+        ("%USERPROFILE%\\APPDATA", "APPDATA"),
+        ("%USERPROFILE%\\LOCALAPPDATA", "LOCALAPPDATA"),
+    ] {
+        let root = known_root(tag);
+        if !root.is_empty() {
+            replace_ci(&mut s, pat, &root);
+        }
+    }
+    // 把 `C:\Users\用户名\AppData...` 改写成标准占位符形式再展开
+    s = rewrite_user_profile_paths(&s);
+    // 某些模型会写 `%USERPROFILE%\AppData\Roaming` / `AppData\Local`
+    {
+        let tmp = s.clone();
+        let low = tmp.to_ascii_lowercase();
+        let roaming = known_root("APPDATA");
+        let local = known_root("LOCALAPPDATA");
+        if let Some(pos) = low.find("appdata\\roaming") {
+            let tail = tmp[pos + "appdata\\roaming".len()..].trim_start_matches(['\\', '/']);
+            s = if tail.is_empty() {
+                roaming
+            } else {
+                format!("{}\\{}", roaming, tail)
+            };
+        } else if let Some(pos) = low.find("appdata\\local") {
+            let tail = tmp[pos + "appdata\\local".len()..].trim_start_matches(['\\', '/']);
+            s = if tail.is_empty() {
+                local
+            } else {
+                format!("{}\\{}", local, tail)
+            };
+        }
+    }
+    let user_profile = known_root("USERPROFILE");
+    let username = Path::new(&user_profile)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let steam_root = infer_steam_root(game_dir);
+    let steamapps = if steam_root.is_empty() {
+        String::new()
+    } else {
+        format!("{}\\steamapps", steam_root)
+    };
+
+    let mut s = s;
+    // <...> 常见占位符
+    let game_pairs = [
+        ("<gamedir>", sync::normalize_win_path(game_dir)),
+        ("<game_dir>", sync::normalize_win_path(game_dir)),
+        ("<folder>", sync::normalize_win_path(game_dir)),
+        ("<steam>", if steam_root.is_empty() { "<UNKNOWN_STEAM>".into() } else { steam_root.clone() }),
+        ("<steamapps>", if steamapps.is_empty() { "<UNKNOWN_STEAM>".into() } else { steamapps.clone() }),
+        ("<steamuserdata>", if steam_root.is_empty() { "<UNKNOWN_STEAM>".into() } else { format!("{}\\userdata\\*", steam_root) }),
+        ("<username>", username.clone()),
+        ("<user>", username.clone()),
+        ("<home>", user_profile.clone()),
+        ("<winappdata>", known_root("APPDATA")),
+        ("<winlocalappdata>", known_root("LOCALAPPDATA")),
+        ("<windocuments>", known_root("DOCUMENTS")),
+        ("<documents>", known_root("DOCUMENTS")),
+        ("<savedgames>", known_root("SAVEDGAMES")),
+        ("<winprogramdata>", known_root("PROGRAMDATA")),
+        ("<winpublic>", known_root("PUBLIC")),
+        ("<windir>", known_root("WINDIR")),
+    ];
+    for (k, v) in game_pairs {
+        replace_ci(&mut s, k, &v);
+    }
+    // %VAR% 占位符
+    let vars = [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "DOCUMENTS",
+        "SAVEDGAMES",
+        "PUBLIC",
+        "PROGRAMDATA",
+        "WINDIR",
+        "DESKTOP",
+    ];
+    for v in vars {
+        let val = known_root(v);
+        if !val.is_empty() {
+            replace_ci(&mut s, &format!("%{}%", v), &val);
+        }
+    }
+    // %USERPROFILE%\Documents / Saved Games 标准化
+    // 一些模型会写 %DOCUMENTS% 已经处理；剩余的 %, < > 视为未知路径
+    s
+}
+
+fn wildcard_match(name: &str, pat: &str) -> bool {
+    let n = name.to_lowercase();
+    let p = pat.to_lowercase();
+    if let Some((pre, suf)) = p.split_once('*') {
+        n.starts_with(pre) && n.ends_with(suf) && n.len() >= pre.len() + suf.len()
+    } else {
+        n == p
+    }
+}
+
+fn expand_path_segments(segs: &[&str], idx: usize, cur: PathBuf, out: &mut Vec<PathBuf>, guard: &mut usize) {
+    if *guard > 512 || out.len() >= 48 {
+        return;
+    }
+    if idx >= segs.len() {
+        if !cur.as_os_str().is_empty() {
+            out.push(cur);
+        }
+        return;
+    }
+    *guard += 1;
+    let seg = segs[idx];
+    if seg.is_empty() || seg == "." {
+        expand_path_segments(segs, idx + 1, cur, out, guard);
+        return;
+    }
+    if seg.contains('*') {
+        let Ok(rd) = fs::read_dir(&cur) else { return };
+        let mut children: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| wildcard_match(n, seg))
+                    .unwrap_or(false)
+            })
+            .collect();
+        children.sort();
+        for c in children.into_iter().take(24) {
+            expand_path_segments(segs, idx + 1, c, out, guard);
+        }
+        return;
+    }
+    let mut next = cur;
+    // 驱动器段（C:）不能通过 push 变成普通相对段
+    if next.as_os_str().is_empty() && seg.len() == 2 && seg.as_bytes()[1] == b':' {
+        next.push(seg);
+    } else {
+        next.push(seg);
+    }
+    expand_path_segments(segs, idx + 1, next, out, guard);
+}
+
+/// 展开 AI 给出的存档路径模板为本机候选路径（不做存在性过滤）。
+pub fn resolve_save_template(raw: &str, game_dir: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let s = expand_placeholders(raw, game_dir);
+    let s = s.trim().to_string();
+    if s.is_empty() || s.contains('<') || s.contains('>') {
+        return Vec::new();
+    }
+    let norm = sync::normalize_win_path(&s);
+    let is_abs = norm.len() >= 3
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+        && norm.as_bytes()[2] == b'\\';
+    let full = if is_abs {
+        norm
+    } else {
+        format!("{}\\{}", sync::normalize_win_path(game_dir).trim_end_matches('\\'), norm.trim_start_matches('\\'))
+    };
+    let segs: Vec<&str> = full.split('\\').filter(|s| !s.is_empty()).collect();
+    if segs.iter().any(|s| *s == "..") {
+        return Vec::new();
+    }
+    let _ = &segs;
+    let mut out = Vec::new();
+    let mut guard = 0usize;
+    // 普通路径直接校验；带 * 的做目录枚举
+    let mut fixed_parts: Vec<&str> = Vec::new();
+    for seg in &segs {
+        let seg_s = *seg;
+        if seg_s.contains('*') {
+            // 从第一个通配段开始展开
+            break;
+        }
+        fixed_parts.push(seg_s);
+    }
+    if fixed_parts.len() == segs.len() {
+        let p = PathBuf::from(&full);
+        if p.is_dir() {
+            out.push(sync::normalize_win_path(&full));
+        }
+        return out;
+    }
+    let base = if fixed_parts.len() == 1 && fixed_parts[0].len() == 2 && fixed_parts[0].as_bytes()[1] == b':' {
+        // 形如 C:\*，从盘符根目录开始
+        PathBuf::from(format!("{}\\", fixed_parts[0]))
+    } else {
+        let joined = fixed_parts.join("\\");
+        let pb = PathBuf::from(&joined);
+        if !pb.is_dir() {
+            return Vec::new();
+        }
+        pb
+    };
+    let mut paths = Vec::new();
+    expand_path_segments(&segs[fixed_parts.len()..], 0, base, &mut paths, &mut guard);
+    for p in paths {
+        let n = sync::normalize_win_path(&p.to_string_lossy());
+        if sync::validate_save_folder(&n).is_ok() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn dir_file_count(p: &str) -> usize {
+    fs::read_dir(p)
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0)
+}
+
+fn pick_local_save_candidate(paths: &[String], game_dir: &str) -> Option<String> {
+    let mut valid: Vec<(String, usize)> = Vec::new();
+    for raw in paths {
+        for p in resolve_save_template(raw, game_dir) {
+            if sync::validate_save_folder(&p).is_ok() {
+                let count = dir_file_count(&p);
+                if !valid.iter().any(|(x, _)| x.eq_ignore_ascii_case(&p)) {
+                    valid.push((p, count));
+                }
+            }
+        }
+    }
+    // 优先有文件的目录；但若模型首推候选为空目录（游戏尚未启动），也接受目录本身存在
+    valid.sort_by(|a, b| {
+        let af = a.1 > 0;
+        let bf = b.1 > 0;
+        bf.cmp(&af)
+    });
+    valid.into_iter().next().map(|(p, _)| p)
+}
+
+fn parse_ai_json(text: &str) -> Result<Value, String> {
+    let t = text.trim();
+    let t = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```JSON"))
+        .or_else(|| t.strip_prefix("```"))
+        .unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t).trim();
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        if v.is_object() {
+            return Ok(v);
+        }
+    }
+    // 模型可能在 JSON 前后附加说明文字 / 思维过程：逐个 `{` 尝试解析第一个合法 JSON 对象
+    for (i, ch) in t.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut de = serde_json::Deserializer::from_str(&t[i..]);
+        if let Ok(v) = Value::deserialize(&mut de) {
+            if v.is_object() {
+                return Ok(v);
+            }
+        }
+    }
+    Err("AI 返回内容不是有效 JSON".to_string())
+}
+
+fn build_prompt(info: &FolderInfo, search_ctx: &str) -> String {
+    format!(
+        "以下是一台 Windows 电脑上用户选中的游戏安装文件夹摘要：\n{}\n{}联网搜索结果：\n{}\n\
+请根据文件夹信息与搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
+要求：\n\
+1. 只输出一个 JSON 对象，不要输出 Markdown、代码围栏或额外解释。\n\
+2. JSON 结构：{{\"game_name\":\"游戏官方名称\",\"appid\":\"Steam AppID 纯数字，没有就留空\",\"save_paths\":[{{\"path\":\"存档文件夹\",\"confidence\":0.9,\"note\":\"依据\"}}],\"notes\":\"简短中文说明\"}}。\n\
+3. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件，如果资料给的是文件请取所在文件夹）。\n\
+4. path 优先使用这些跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 可写 <steam>\\userdata\\*\\<appid>\\...；也可以写完整 Windows 路径。\n\
+5. 只有搜索结果/摘要能支持的路径才放前面；不确定时仍可给出常见候选并在 note 说明不确定。不要虚构游戏名。\n\
+6. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n",
+        info.summary,
+        if search_ctx.is_empty() { "（未获取到搜索结果，请基于游戏名与安装文件常识判断）\n" } else { "" },
+        search_ctx,
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AiSaveResult {
+    pub game_name: String,
+    pub appid: String,
+    pub path: String,
+    pub cover: String,
+    /// 可发给局域网其他电脑的路径令牌（%APPDATA% / %DOCUMENTS% 等）
+    pub tokens: Vec<String>,
+    pub notes: String,
+    pub search_used: bool,
+    pub sources: Vec<String>,
+}
+
+/// 完整 AI 流程（后台线程调用）：识别文件夹 → 联网搜索 → 调模型 → 展开并校验本机路径 → 下载封面。
+pub fn recognize_and_configure(
+    cfg: &AiConfig,
+    game_dir: &str,
+    user_name: &str,
+) -> Result<AiSaveResult, String> {
+    if !cfg.is_configured() {
+        return Err(cfg.missing_hint());
+    }
+    let info = inspect_game_folder(game_dir)?;
+    let (search_ctx, sources, search_used) = build_search_context(&info);
+    let user_prompt = build_prompt(&info, &search_ctx);
+    let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
+    let reply = chat_completion(cfg, system, &user_prompt, 1000, 45_000)?;
+    let v = parse_ai_json(&reply)?;
+
+    let mut name = v
+        .get("game_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        name = if !info.steam_title.is_empty() {
+            info.steam_title.clone()
+        } else {
+            info.derived_name.clone()
+        };
+    }
+    if !user_name.trim().is_empty() {
+        // 用户手动填写的名称优先作为显示名（保留其习惯叫法），但封面搜索仍可使用 AI 识别名
+        name = user_name.trim().to_string();
+    }
+    let ai_name = v.get("game_name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let mut appid = sync::sanitize_appid(v.get("appid").and_then(|x| x.as_str()).unwrap_or(""));
+    if appid.is_empty() {
+        appid = info.steam_appid.clone();
+    }
+    let notes = v
+        .get("notes")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect::<String>();
+
+    let mut templates: Vec<String> = Vec::new();
+    if let Some(arr) = v.get("save_paths").and_then(|x| x.as_array()) {
+        for it in arr.iter().take(6) {
+            let raw = if let Some(s) = it.as_str() {
+                s.to_string()
+            } else {
+                it.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string()
+            };
+            if !raw.trim().is_empty() {
+                templates.push(raw);
+            }
+        }
+    }
+    let local_path = pick_local_save_candidate(&templates, &info.dir).ok_or_else(|| {
+        let mut msg = String::from("AI 未找到本机已存在的存档文件夹");
+        if !name.is_empty() {
+            msg.push_str(&format!("（识别为「{}」）", name));
+        }
+        msg.push_str("，请手动选择存档文件夹");
+        if !notes.is_empty() {
+            msg.push_str(&format!("。{}", notes));
+        }
+        msg
+    })?;
+
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in &templates {
+        for p in resolve_save_template(raw, &info.dir) {
+            if let Some(t) = sync::to_token_path(&p) {
+                if !tokens.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                    tokens.push(t);
+                }
+            }
+        }
+        if tokens.len() >= 6 {
+            break;
+        }
+    }
+    if tokens.is_empty() {
+        if let Some(t) = sync::to_token_path(&local_path) {
+            tokens.push(t);
+        }
+    }
+    let cover_search_name = if !ai_name.is_empty() { ai_name } else { name.clone() };
+    let cover = cover::scrape_cover(&cover_search_name, if appid.is_empty() { None } else { Some(&appid) })
+        .unwrap_or_default();
+
+    Ok(AiSaveResult {
+        game_name: name,
+        appid,
+        path: local_path,
+        cover,
+        tokens,
+        notes,
+        search_used,
+        sources,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_url_handles_base_and_full_endpoint() {
+        assert_eq!(
+            chat_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn parses_bing_rss_items() {
+        let xml = r#"<rss><channel><item><title>Game save location</title><link>https://example.com/a</link><description>&lt;b&gt;%APPDATA%\Game&lt;/b&gt;</description></item></channel></rss>"#;
+        let hits = parse_bing_rss(xml);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.com/a");
+        assert!(hits[0].snippet.contains("%APPDATA%"));
+    }
+
+    #[test]
+    fn parses_ai_json_with_fence() {
+        let v = parse_ai_json("```json\n{\"game_name\":\"Test\",\"save_paths\":[]}\n```").unwrap();
+        assert_eq!(v["game_name"], "Test");
+    }
+
+    #[test]
+    fn template_expansion_handles_game_dir_relative() {
+        let gd = std::env::temp_dir().join("gt_ai_test_game");
+        let save = gd.join("SaveData");
+        let _ = fs::create_dir_all(&save);
+        let out = resolve_save_template("<gamedir>\\SaveData", &gd.to_string_lossy());
+        assert!(out.iter().any(|p| p.ends_with("SaveData")));
+        let _ = fs::remove_dir_all(&gd);
+    }
+}

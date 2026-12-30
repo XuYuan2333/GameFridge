@@ -1634,6 +1634,7 @@ impl App {
     }
 
     pub(super) fn confirm_name_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         let Some(mid) = self.name_modal.take() else { return };
         self.name_focus_pending = false;
         ctx.memory_mut(|m| {
@@ -1656,6 +1657,7 @@ impl App {
     }
 
     pub(super) fn cancel_name_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         if self.name_modal.take().is_none() {
             return;
         }
@@ -1688,10 +1690,10 @@ impl App {
             egui::vec2(cw, card_h),
         );
         let mut buf = std::mem::take(&mut self.name_buf);
-        let focus_pending = self.name_focus_pending;
         self.name_focus_pending = false;
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
+        let native = &mut self.native_input;
         egui::Area::new(Id::new("macro_name_modal"))
             .order(Order::Foreground)
             .fixed_pos(area.min)
@@ -1715,29 +1717,30 @@ impl App {
                     egui::vec2(cw - 36.0, 50.0),
                 );
                 p.rect(edit_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
-                let edit_id = Id::new("macro_name_edit");
-                if focus_pending {
-                    ui.ctx().memory_mut(|m| {
-                        m.request_focus(edit_id);
-                    });
-                }
-                let te_rect = edit_rect.shrink2(egui::vec2(6.0, 3.0));
-                let te = egui::TextEdit::singleline(&mut buf)
-                    .id(edit_id)
-                    .frame(false)
-                    .char_limit(24)
-                    .desired_width(f32::INFINITY)
-                    .vertical_align(egui::Align::Center)
-                    .font(prop(14.0))
-                    .text_color(TEXT)
-                    .hint_text(
-                        egui::RichText::new("留空：默认显示组合键")
-                            .color(TEXT3)
-                            .font(prop(12.0)),
+                let editing = native.field(
+                    ui,
+                    0x5F00_0010,
+                    edit_rect,
+                    &mut buf,
+                    "留空：默认显示组合键",
+                    super::native_input::FieldOpts::normal(24, 13.0),
+                );
+                if editing {
+                    p.rect(edit_rect, Rounding::same(10.0), Color32::TRANSPARENT, Stroke::new(1.4_f32, BLUE));
+                } else {
+                    super::native_input::paint_field_text(
+                        &p,
+                        Rect::from_min_max(
+                            Pos2::new(edit_rect.left() + 12.0, edit_rect.top() + 1.0),
+                            Pos2::new(edit_rect.right() - 12.0, edit_rect.bottom() - 1.0),
+                        ),
+                        &buf,
+                        "留空：默认显示组合键",
+                        false,
+                        prop(13.0),
+                        TEXT,
+                        TEXT3,
                     );
-                let out = ui.put(te_rect, te);
-                if out.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    clicks.push(ids::MACRO_NAME_OK);
                 }
 
                 let bw = (cw - 36.0 - 8.0) / 2.0;
@@ -2066,6 +2069,7 @@ impl App {
     }
 
     pub(super) fn confirm_args_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         let Some(mid) = self.args_modal.take() else { return };
         self.args_focus_pending = false;
         ctx.memory_mut(|m| {
@@ -2095,6 +2099,7 @@ impl App {
     }
 
     pub(super) fn cancel_args_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
         if self.args_modal.take().is_none() {
             return;
         }
@@ -2127,10 +2132,10 @@ impl App {
             egui::vec2(cw, card_h),
         );
         let mut buf = std::mem::take(&mut self.args_buf);
-        let focus_pending = self.args_focus_pending;
         self.args_focus_pending = false;
         let mut clicks: Vec<u64> = Vec::new();
         let nav = &mut self.nav;
+        let native = &mut self.native_input;
         egui::Area::new(Id::new("macro_args_modal"))
             .order(Order::Foreground)
             .fixed_pos(area.min)
@@ -2154,29 +2159,30 @@ impl App {
                     egui::vec2(cw - 36.0, 50.0),
                 );
                 p.rect(edit_rect, Rounding::same(10.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
-                let edit_id = Id::new("macro_args_edit");
-                if focus_pending {
-                    ui.ctx().memory_mut(|m| {
-                        m.request_focus(edit_id);
-                    });
-                }
-                let te_rect = edit_rect.shrink2(egui::vec2(6.0, 3.0));
-                let te = egui::TextEdit::singleline(&mut buf)
-                    .id(edit_id)
-                    .frame(false)
-                    .char_limit(200)
-                    .desired_width(f32::INFINITY)
-                    .vertical_align(egui::Align::Center)
-                    .font(prop(13.0))
-                    .text_color(TEXT)
-                    .hint_text(
-                        egui::RichText::new("留空不带参数，如 -dx11 --windowed")
-                            .color(TEXT3)
-                            .font(prop(11.2)),
+                let editing = native.field(
+                    ui,
+                    0x5F00_0011,
+                    edit_rect,
+                    &mut buf,
+                    "留空不带参数，如 -dx11 --windowed",
+                    super::native_input::FieldOpts::normal(200, 12.5),
+                );
+                if editing {
+                    p.rect(edit_rect, Rounding::same(10.0), Color32::TRANSPARENT, Stroke::new(1.4_f32, PURPLE));
+                } else {
+                    super::native_input::paint_field_text(
+                        &p,
+                        Rect::from_min_max(
+                            Pos2::new(edit_rect.left() + 12.0, edit_rect.top() + 1.0),
+                            Pos2::new(edit_rect.right() - 12.0, edit_rect.bottom() - 1.0),
+                        ),
+                        &buf,
+                        "留空不带参数，如 -dx11 --windowed",
+                        false,
+                        prop(12.5),
+                        TEXT,
+                        TEXT3,
                     );
-                let out = ui.put(te_rect, te);
-                if out.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    clicks.push(ids::MACRO_ARGS_OK);
                 }
 
                 let bw = (cw - 36.0 - 8.0) / 2.0;

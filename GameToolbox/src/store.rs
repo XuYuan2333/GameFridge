@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.16.0";
+pub const APP_VERSION: &str = "0.17.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -136,6 +136,10 @@ pub struct Settings {
     /// 局域网存档同步开关（开启后广播发现同局域网的其它工具箱并开放存档清单/传输）
     /// 上次选择的同步目标设备 id（空 = 自动选择第一台在线设备）
     pub save_sync_peer: String,
+    /// OpenAI 兼容 AI 接口配置（设置 → AI 模型）
+    pub ai_base_url: String,
+    pub ai_model: String,
+    pub ai_api_key: String,
 }
 
 impl Default for Settings {
@@ -159,6 +163,9 @@ impl Default for Settings {
             auto_update: true,
             panel_display: String::new(),
             save_sync_peer: String::new(),
+            ai_base_url: "https://api.openai.com/v1".to_string(),
+            ai_model: "gpt-4o-mini".to_string(),
+            ai_api_key: String::new(),
         }
     }
 }

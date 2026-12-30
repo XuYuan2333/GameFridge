@@ -1,5 +1,6 @@
 //! 应用壳层：常驻托盘 + 右侧约 32% 全高置顶面板（覆盖任务栏）+ 呼出热键 + 轻量动画 + 输入分发。
 mod macro_page;
+mod native_input;
 pub mod pages;
 mod process_page;
 mod save_page;
@@ -141,7 +142,6 @@ pub mod ids {
     pub const SAVE_EDIT_PICK_FOLDER: u64 = 112;
     pub const SAVE_EDIT_SAVE: u64 = 114;
     pub const SAVE_EDIT_CANCEL: u64 = 115;
-    pub const SAVE_EDIT_DETECT: u64 = 118;
     pub const SAVE_EDIT_COVER_SCRAPE: u64 = 119;
     pub const SAVE_EDIT_COVER_SEARCH: u64 = 120;
     pub const SAVE_EDIT_COVER_UPLOAD: u64 = 121;
@@ -151,22 +151,12 @@ pub mod ids {
     pub const SAVE_ROW_DEL_BASE: u64 = 0x5B00_0000;
     pub const SAVE_COVER_RESULT_BASE: u64 = 0x5C00_0000;
     pub const SAVE_REFRESH: u64 = 123;
-    pub const SAVE_EDIT_KB: u64 = 124;
-    pub const SAVE_EDIT_KB_SHIFT: u64 = 125;
-    pub const SAVE_EDIT_KB_SPACE: u64 = 126;
-    pub const SAVE_EDIT_KB_DEL: u64 = 127;
-    pub const SAVE_EDIT_KB_CLEAR: u64 = 128;
-    pub const SAVE_EDIT_KB_CLOSE: u64 = 129;
     pub const SAVE_EDIT_DELETE: u64 = 130;
-    pub const SAVE_KB_BASE: u64 = 0x5D00_0000;
+    pub const SET_AI_TEST: u64 = 131;
+    pub const SAVE_EDIT_AI: u64 = 135;
+    pub const SAVE_EDIT_PICK_GAME_DIR: u64 = 136;
     pub const SAVE_REMOTE_JOIN_BASE: u64 = 0x5E00_0000;
 
-    pub fn save_kb_id(idx: usize) -> u64 {
-        SAVE_KB_BASE + idx as u64
-    }
-    pub fn save_kb_idx(id: u64) -> Option<usize> {
-        dyn_off(id, SAVE_KB_BASE)
-    }
     pub fn save_remote_join_id(idx: usize) -> u64 {
         SAVE_REMOTE_JOIN_BASE + idx as u64
     }
@@ -537,9 +527,6 @@ pub struct App {
     /// 存档页后台任务：自动识别本机游戏 / 拉取对端清单 / 列表封面队列 / 加入对方游戏
     pub save_auto_tx: mpsc::Sender<save_page::SaveAutoMsg>,
     pub save_auto_rx: mpsc::Receiver<save_page::SaveAutoMsg>,
-    pub save_auto_ready: bool,
-    pub save_scan_busy: bool,
-    pub save_scan_seq: u64,
     pub save_join_busy: Option<String>,
     pub save_remote: Vec<crate::sync::RemoteSaveInfo>,
     pub save_remote_peer: String,
@@ -548,6 +535,16 @@ pub struct App {
     pub save_remote_seq: u64,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
+    /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
+    pub native_input: native_input::NativeInput,
+    /// AI 设置测试连接后台状态
+    pub ai_test_busy: bool,
+    pub ai_test_msg: Option<(String, bool)>,
+    ai_test_tx: mpsc::Sender<Result<String, String>>,
+    ai_test_rx: mpsc::Receiver<Result<String, String>>,
+    /// 延迟保存设置（AI 输入框打字时避免每次按键都写文件）
+    pub settings_dirty: bool,
+    last_settings_save: Instant,
 
     // 长按冻结 3s → 冻结完成后自动休眠
     pub freeze_rect: Option<(u64, Rect, bool)>,
@@ -627,6 +624,7 @@ impl App {
         let sync = crate::sync::SyncService::new(save_store.clone());
         let (save_bg_tx, save_bg_rx) = mpsc::channel::<save_page::SaveBgMsg>();
         let (save_auto_tx, save_auto_rx) = mpsc::channel::<save_page::SaveAutoMsg>();
+        let (ai_test_tx, ai_test_rx) = mpsc::channel::<Result<String, String>>();
 
         Self {
             settings,
@@ -718,9 +716,6 @@ impl App {
             save_bg_seq: 0,
             save_auto_tx,
             save_auto_rx,
-            save_auto_ready: false,
-            save_scan_busy: false,
-            save_scan_seq: 0,
             save_join_busy: None,
             save_remote: Vec::new(),
             save_remote_peer: String::new(),
@@ -729,6 +724,13 @@ impl App {
             save_remote_seq: 0,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
+            native_input: native_input::NativeInput::new(hwnd),
+            ai_test_busy: false,
+            ai_test_msg: None,
+            ai_test_tx,
+            ai_test_rx,
+            settings_dirty: false,
+            last_settings_save: Instant::now(),
             freeze_rect: None,
             freeze_hold: None,
             suppress_freeze_click: false,
@@ -956,6 +958,11 @@ impl App {
     fn hide_panel(&mut self, ctx: &Context) {
         if !self.visible || self.closing {
             return;
+        }
+        self.native_input.blur();
+        if self.settings_dirty {
+            self.settings_dirty = false;
+            self.settings.save();
         }
         // 收起时清掉弹窗 / 编辑器临时状态，下次打开回到干净的当前页
         self.macro_modal = None;
@@ -1222,6 +1229,11 @@ impl App {
 
     pub fn goto(&mut self, page: Page) {
         if self.page != page {
+            self.native_input.blur();
+            if self.settings_dirty {
+                self.settings_dirty = false;
+                self.settings.save();
+            }
             let dir = if page.index() > self.page.index() { 1.0 } else { -1.0 };
             if page != Page::Fridge {
                 self.fridge_close_confirm = None;
@@ -1794,7 +1806,22 @@ impl App {
     }
 
     fn poll_async(&mut self, ctx: &Context) {
-        // ---- 存档弹窗后台任务：封面刮削 / 搜索 / 自动识别存档位置 ----
+        // ---- AI 设置测试连接结果 ----
+        while let Ok(res) = self.ai_test_rx.try_recv() {
+            self.ai_test_busy = false;
+            match res {
+                Ok(msg) => {
+                    self.ai_test_msg = Some((msg.clone(), false));
+                    self.toast(format!("AI {}", msg), false);
+                }
+                Err(e) => {
+                    self.ai_test_msg = Some((e.clone(), true));
+                    self.toast(format!("AI 连接失败：{}", e), true);
+                }
+            }
+            ctx.request_repaint();
+        }
+        // ---- 存档弹窗后台任务：封面刮削 / 搜索 / AI 识别存档位置 ----
         self.poll_save_bg(ctx);
         // ---- 存档页后台任务：自动识别本机游戏 / 对端清单 / 封面队列 ----
         self.poll_save_auto(ctx);
@@ -2006,11 +2033,7 @@ impl App {
                     }
                 }
                 InputAction::Back => {
-                    if self.close_save_modal_kb(ctx) {
-                        ctx.request_repaint();
-                    } else {
-                        self.close_save_game_modal(ctx);
-                    }
+                    self.close_save_game_modal(ctx);
                 }
                 _ => {}
             }
@@ -2237,6 +2260,42 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 原生 EDIT 捕获的 Enter / Esc：按当前打开的弹窗分发（原生控件已处理文字、输入法与退格）。
+    fn handle_native_input_keys(&mut self, ctx: &Context) {
+        let keys = self.native_input.take_keys();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            match key {
+                native_input::EditKey::Escape => {
+                    self.native_input.blur();
+                    if self.save_game_modal.is_some() {
+                        self.close_save_game_modal(ctx);
+                    } else if self.args_modal.is_some() {
+                        self.cancel_args_modal(ctx);
+                    } else if self.name_modal.is_some() {
+                        self.cancel_name_modal(ctx);
+                    } else if self.process_search_modal {
+                        self.cancel_process_search(ctx);
+                    }
+                }
+                native_input::EditKey::Enter => {
+                    self.native_input.blur();
+                    if self.save_game_modal.is_some() {
+                        self.confirm_save_game_modal(ctx);
+                    } else if self.args_modal.is_some() {
+                        self.confirm_args_modal(ctx);
+                    } else if self.name_modal.is_some() {
+                        self.confirm_name_modal(ctx);
+                    } else if self.process_search_modal {
+                        self.confirm_process_search(ctx);
+                    }
+                }
+            }
+        }
+    }
+
     fn process_keyboard(&mut self, ctx: &Context) {
         if self.closing {
             return;
@@ -2244,11 +2303,7 @@ impl App {
         // ---- 添加 / 编辑游戏弹窗：文字交给输入框，这里只拦截 Esc 取消 ----
         if self.save_game_modal.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if self.close_save_modal_kb(ctx) {
-                    ctx.request_repaint();
-                } else {
-                    self.close_save_game_modal(ctx);
-                }
+                self.close_save_game_modal(ctx);
             }
             return;
         }
@@ -2739,6 +2794,37 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
+            }
+            ids::SET_AI_TEST => {
+                self.native_input.blur();
+                self.settings.ai_base_url = self.settings.ai_base_url.trim().to_string();
+                self.settings.ai_model = self.settings.ai_model.trim().to_string();
+                self.settings.ai_api_key = self.settings.ai_api_key.trim().to_string();
+                self.settings.save();
+                self.settings_dirty = false;
+                let cfg = crate::ai::AiConfig::new(
+                    &self.settings.ai_base_url,
+                    &self.settings.ai_model,
+                    &self.settings.ai_api_key,
+                );
+                if !cfg.is_configured() {
+                    self.toast(cfg.missing_hint(), true);
+                } else if self.ai_test_busy {
+                    // 正在测试中，忽略重复点击
+                } else {
+                    self.ai_test_busy = true;
+                    self.ai_test_msg = None;
+                    let tx = self.ai_test_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("gt-ai-test".into())
+                        .spawn(move || {
+                            let _ = tx.send(crate::ai::test_connection(&cfg));
+                            ctx2.request_repaint();
+                        });
+                    self.toast("正在测试 AI 连接…", false);
+                }
+                ctx.request_repaint();
             }
             ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
             ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad, ctx),
@@ -3265,6 +3351,12 @@ impl App {
 
         // 1) 异步结果 / 热键 / 托盘 / 手柄事件
         self.poll_async(ctx);
+        // 1.05) AI 设置输入防抖保存
+        if self.settings_dirty && self.last_settings_save.elapsed() >= Duration::from_millis(450) {
+            self.settings_dirty = false;
+            self.last_settings_save = Instant::now();
+            self.settings.save();
+        }
 
         // 1.1) 自动更新：轮询后台检查 / 下载结果，并按设置安排自动检查
         for (t, e) in self.updater.tick(ctx, self.settings.auto_update) {
@@ -3343,6 +3435,7 @@ impl App {
 
         // 4) 隐藏 / 收起中：不绘制（收起动画由 DWM 直接平移窗口已有画面）
         if !self.visible {
+            self.native_input.blur();
             let fast = self.limiter.active
                 || self.limiter.busy
                 || self.fridge.busy
@@ -3398,11 +3491,14 @@ impl App {
 
         // 5) 绘制
         self.nav.begin_frame();
+        self.native_input.begin_frame();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 self.draw(ui, ctx);
             });
+        self.native_input
+            .end_frame(ctx, self.visible && !self.closing, ctx.pixels_per_point());
         if self.nav.end_frame() {
             ctx.request_repaint();
         }
@@ -3420,6 +3516,7 @@ impl App {
         if self.freeze_hold.is_none() {
             self.suppress_freeze_click = false;
         }
+        self.handle_native_input_keys(ctx);
         self.drain_cpu_toasts();
 
         // 7) 下一帧调度：动画 / 录制时 15ms 一帧；操作后短时加快；静置时降频到 450ms，降低占用
@@ -3455,6 +3552,7 @@ impl App {
             || self.process_detail.is_some()
             || self.process_search_modal
             || self.save_game_modal.is_some()
+            || self.native_input.is_active()
             || self.sync.is_busy()
             || self
                 .status
@@ -3475,7 +3573,7 @@ impl App {
             || self.save_game_modal.is_some()
         {
             60
-        } else if self.sleep_after_freeze {
+        } else if self.sleep_after_freeze || self.native_input.is_active() {
             30
         } else if hot {
             200

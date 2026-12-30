@@ -2100,6 +2100,33 @@ extern "system" {
         index: *mut u32,
     ) -> BOOL;
     fn InternetCloseHandle(handle: HANDLE) -> BOOL;
+    fn InternetConnectW(
+        session: HANDLE,
+        server: *const u16,
+        port: u16,
+        user: *const u16,
+        pass: *const u16,
+        service: u32,
+        flags: u32,
+        context: usize,
+    ) -> HANDLE;
+    fn HttpOpenRequestW(
+        connect: HANDLE,
+        verb: *const u16,
+        object: *const u16,
+        version: *const u16,
+        referrer: *const u16,
+        accept_types: *const *const u16,
+        flags: u32,
+        context: usize,
+    ) -> HANDLE;
+    fn HttpSendRequestW(
+        request: HANDLE,
+        headers: *const u16,
+        headers_len: u32,
+        optional: *const c_void,
+        optional_len: u32,
+    ) -> BOOL;
 }
 
 const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
@@ -2839,4 +2866,200 @@ pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
             Some(e) => Err(format!("设置核心亲和性失败（Win32={}）", e)),
         }
     }
+}
+
+/// 通用 WinINet HTTP 请求（支持 GET / POST，http / https，沿用系统代理）。
+/// 返回 (HTTP 状态码, 响应体)；非 2xx 也会返回响应体方便读取接口错误信息。
+fn http_request(
+    method: &str,
+    url: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    max_bytes: usize,
+    timeout_ms: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    let (https, host, port, path) = parse_http_url(url)?;
+    unsafe {
+        let session = InternetOpenW(
+            wide("GameToolbox").as_ptr(),
+            0, // INTERNET_OPEN_TYPE_PRECONFIG
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err(format!("网络初始化失败（Win32={}）", GetLastError()));
+        }
+        set_inet_timeouts(session, timeout_ms);
+        let connect = InternetConnectW(
+            session,
+            wide(&host).as_ptr(),
+            port,
+            std::ptr::null(),
+            std::ptr::null(),
+            3, // INTERNET_SERVICE_HTTP
+            if https { 0x8000_0000 } else { 0 }, // INTERNET_FLAG_SECURE
+            0,
+        );
+        if connect.is_null() {
+            let e = GetLastError();
+            InternetCloseHandle(session);
+            return Err(format!("连接服务器失败（Win32={}）", e));
+        }
+        set_inet_timeouts(connect, timeout_ms);
+        let flags = INTERNET_FLAG_RELOAD
+            | INTERNET_FLAG_NO_CACHE_WRITE
+            | 0x0000_0200 // INTERNET_FLAG_NO_UI：失败不弹系统对话框
+            | 0x0100_0000 // INTERNET_FLAG_KEEP_CONNECTION
+            | if https { 0x8000_0000 } else { 0 };
+        let req = HttpOpenRequestW(
+            connect,
+            wide(method).as_ptr(),
+            wide(&path).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            flags,
+            0,
+        );
+        if req.is_null() {
+            let e = GetLastError();
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            return Err(format!("创建请求失败（Win32={}）", e));
+        }
+        set_inet_timeouts(req, timeout_ms);
+        let hdr_w = if headers.trim().is_empty() {
+            None
+        } else {
+            Some(wide(headers))
+        };
+        let (bptr, blen) = match body {
+            Some(b) => (b.as_ptr() as *const c_void, b.len() as u32),
+            None => (std::ptr::null(), 0),
+        };
+        let ok = HttpSendRequestW(
+            req,
+            hdr_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            hdr_w.as_ref().map(|v| (v.len() - 1) as u32).unwrap_or(0),
+            bptr,
+            blen,
+        );
+        if ok == 0 {
+            let e = GetLastError();
+            InternetCloseHandle(req);
+            InternetCloseHandle(connect);
+            InternetCloseHandle(session);
+            return Err(format!("发送请求失败（Win32={}）", e));
+        }
+        let mut status: u32 = 0;
+        let mut slen = std::mem::size_of::<u32>() as u32;
+        let _ = HttpQueryInfoW(
+            req,
+            19 | 0x2000_0000, // HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER
+            &mut status as *mut u32 as *mut c_void,
+            &mut slen,
+            std::ptr::null_mut(),
+        );
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let mut read: u32 = 0;
+            let r = InternetReadFile(
+                req,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut read,
+            );
+            if r == 0 {
+                let e = GetLastError();
+                InternetCloseHandle(req);
+                InternetCloseHandle(connect);
+                InternetCloseHandle(session);
+                return Err(format!("读取响应失败（Win32={}）", e));
+            }
+            if read == 0 {
+                break;
+            }
+            if out.len() + read as usize > max_bytes {
+                InternetCloseHandle(req);
+                InternetCloseHandle(connect);
+                InternetCloseHandle(session);
+                return Err("响应内容过大".into());
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        InternetCloseHandle(req);
+        InternetCloseHandle(connect);
+        InternetCloseHandle(session);
+        Ok((status, out))
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let u = url.trim();
+    let (scheme, rest) = u
+        .split_once("://")
+        .ok_or_else(|| "请求地址格式无效（需要 http:// 或 https://）".to_string())?;
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return Err("仅支持 http / https 地址".into()),
+    };
+    let (host_port, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{}", p)),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let port = p.parse::<u16>().map_err(|_| "端口无效".to_string())?;
+            (h.to_string(), port)
+        }
+        _ => (
+            host_port.to_string(),
+            if https { 443 } else { 80 },
+        ),
+    };
+    if host.is_empty() {
+        return Err("请求地址缺少主机名".into());
+    }
+    Ok((https, host, port, path))
+}
+
+/// POST JSON（OpenAI 兼容接口等）。返回 (HTTP 状态码, 响应体)。
+pub fn http_post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_bytes: usize,
+    timeout_ms: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    let mut h = String::new();
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err("请求头无效".into());
+        }
+        h.push_str(k);
+        h.push_str(": ");
+        h.push_str(v);
+        h.push_str("\r\n");
+    }
+    http_request("POST", url, &h, Some(body), max_bytes, timeout_ms)
+}
+
+/// 带自定义请求头的 GET 文本（网页检索等）。
+pub fn http_get_text_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    timeout_ms: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    let mut h = String::new();
+    for (k, v) in headers {
+        h.push_str(k);
+        h.push_str(": ");
+        h.push_str(v);
+        h.push_str("\r\n");
+    }
+    http_request("GET", url, &h, None, max_bytes, timeout_ms)
 }
