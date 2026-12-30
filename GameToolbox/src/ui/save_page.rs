@@ -373,7 +373,8 @@ impl App {
                 Some(id)
             }
             Err(_) => {
-                self.save_cover_tex.insert(path.to_string(), None);
+                // 不缓存失败占位：文件可能稍后才写入/修复，下一帧重新读取即可显示。
+                self.save_cover_tex.remove(path);
                 None
             }
         }
@@ -509,6 +510,7 @@ impl App {
 
     pub(super) fn poll_save_bg(&mut self, ctx: &Context) {
         let mut stale_cover: Option<String> = None;
+        let mut clear_cover_tex: Vec<String> = Vec::new();
         while let Ok(msg) = self.save_bg_rx.try_recv() {
             if self.save_game_modal.is_none() {
                 // 弹窗已关闭：迟到的封面结果直接清理，避免遗留孤立封面文件
@@ -553,6 +555,11 @@ impl App {
                             if !m.cover.trim().is_empty() && m.cover != path {
                                 stale_cover = Some(m.cover.clone());
                             }
+                            // 同一张封面重新刮削后缓存路径相同：必须清掉旧纹理缓存才会重新读取显示。
+                            if !m.cover.trim().is_empty() {
+                                clear_cover_tex.push(m.cover.clone());
+                            }
+                            clear_cover_tex.push(path.clone());
                             m.cover = path;
                             m.cover_note.clear();
                         }
@@ -612,6 +619,10 @@ impl App {
                                 if !m.cover.trim().is_empty() && m.cover != r.cover {
                                     stale_cover = Some(m.cover.clone());
                                 }
+                                if !m.cover.trim().is_empty() {
+                                    clear_cover_tex.push(m.cover.clone());
+                                }
+                                clear_cover_tex.push(r.cover.clone());
                                 m.cover = r.cover.clone();
                                 m.cover_busy = false;
                                 m.cover_note.clear();
@@ -658,6 +669,9 @@ impl App {
                     ctx.request_repaint();
                 }
             }
+        }
+        for p in clear_cover_tex {
+            self.save_cover_tex.remove(&p);
         }
         if let Some(old) = stale_cover {
             let modal_uses = self
@@ -2572,6 +2586,11 @@ impl App {
         let delete_armed = m.delete_armed;
 
         let cover_tex = self.save_cover_texture(ctx, &modal_cover);
+        let cover_load_err: Option<String> = if cover_tex.is_none() && !modal_cover.trim().is_empty() {
+            cover::load_cover_raw(&modal_cover).err()
+        } else {
+            None
+        };
         let ai_ready = !self.settings.ai_base_url.trim().is_empty()
             && !self.settings.ai_model.trim().is_empty()
             && !self.settings.ai_api_key.trim().is_empty();
@@ -2813,6 +2832,16 @@ impl App {
                 if !cover_note.is_empty() {
                     let col = if cover_note.starts_with("正在") { BLUE } else { TEXT3 };
                     text_elided(&p, Pos2::new(inner_x, cover_note_y), Align2::LEFT_CENTER, &cover_note, prop(10.2), col, inner_w);
+                } else if let Some(err) = &cover_load_err {
+                    text_elided(
+                        &p,
+                        Pos2::new(inner_x, cover_note_y),
+                        Align2::LEFT_CENTER,
+                        &format!("封面显示失败：{err}"),
+                        prop(10.2),
+                        AMBER,
+                        inner_w,
+                    );
                 } else if !modal_cover.is_empty() && !cover_busy {
                     text_elided(
                         &p,

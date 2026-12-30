@@ -76,23 +76,32 @@ fn cover_file_for(bytes: &[u8]) -> PathBuf {
 }
 
 /// 存档里记录的封面路径必须位于工具箱自己的 covers 目录内。
+/// 路径比较按字符串忽略大小写（Windows 盘符 / 用户目录大小写可能不同），不强制依赖 canonicalize。
 pub fn is_valid_cover_path(path: &str) -> bool {
     if path.trim().is_empty() {
         return false;
     }
-    let p = Path::new(path);
+    let p = Path::new(path.trim());
+    if !p.is_file() {
+        return false;
+    }
     let Some(parent) = p.parent() else {
         return false;
     };
-    let Ok(dir) = fs::canonicalize(covers_dir()) else {
-        // 目录还没建出来时按字面路径比较
-        let want = covers_dir();
-        return parent == want && p.is_file();
-    };
-    match fs::canonicalize(parent) {
-        Ok(par) => par == dir && p.is_file(),
-        Err(_) => false,
-    }
+    let want = covers_dir();
+    let parent_norm = fs::canonicalize(parent)
+        .unwrap_or_else(|_| parent.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let want_norm = fs::canonicalize(&want)
+        .unwrap_or(want)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    parent_norm.eq_ignore_ascii_case(&want_norm)
 }
 
 /// 清理不再被任何存档条目引用的封面缓存 / 残留临时文件（启动时调用一次，低内存占用）。
@@ -146,6 +155,7 @@ pub fn load_cover_raw(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
 }
 
 /// 把任意 jpg / png / bmp 图片字节解码并裁切缩略成 160×90 RGBA 缓存，返回缓存文件路径。
+/// 全程内存流解码（不落临时图片文件），再把 160×90 原始像素直接写入 covers 目录。
 pub fn save_cover_bytes(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() < 64 {
         return Err("图片文件为空或已损坏".into());
@@ -155,16 +165,26 @@ pub fn save_cover_bytes(bytes: &[u8]) -> Result<String, String> {
     }
     let dir = covers_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建封面目录失败：{e}"))?;
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        "tmp_{}_{}.img",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&tmp, bytes).map_err(|e| format!("写入临时图片失败：{e}"))?;
-    let res = decode_and_cache(&tmp);
-    let _ = fs::remove_file(&tmp);
-    res
+    decode_bytes_to_cache(bytes)
+}
+
+#[cfg(windows)]
+fn decode_bytes_to_cache(bytes: &[u8]) -> Result<String, String> {
+    let (w, h, mut buf) = decode_stream_rgba(bytes, 16384)?;
+    let out = box_downscale(&buf, w, h);
+    buf.clear();
+    if !out.iter().any(|&b| b != 0) {
+        return Err("图片解码后为空，无法生成封面".into());
+    }
+    let path = write_raw_cache(&out)?;
+    // 写完立即回读校验，确保返回给界面的路径一定能被封面纹理加载。
+    load_cover_raw(&path)?;
+    Ok(path)
+}
+
+#[cfg(not(windows))]
+fn decode_bytes_to_cache(_bytes: &[u8]) -> Result<String, String> {
+    Err("当前系统不支持本地图片解码".into())
 }
 
 /// 上传本地图片作为封面。
@@ -230,18 +250,15 @@ fn write_raw_cache(out: &[u8]) -> Result<String, String> {
     let target = cover_file_for(&data);
     let dir = covers_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建封面目录失败：{e}"))?;
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        "tmpraw_{}_{}.bin",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&tmp, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
-    // Windows 下 rename 不能覆盖已存在文件：先删旧缓存再改名，顺带修复损坏的历史缓存。
+    // 直接覆盖写入目标文件：不再走临时文件 rename（避免 Windows 文件占用 / 覆盖失败被静默吞掉），
+    // 写入失败会真实返回错误，也会顺便修复损坏的历史缓存。
     if target.is_file() {
         let _ = fs::remove_file(&target);
     }
-    let _ = fs::rename(&tmp, &target);
+    fs::write(&target, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
+    if !target.is_file() {
+        return Err("写入封面缓存失败：文件未生成".into());
+    }
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -305,20 +322,6 @@ fn decode_stream_rgba(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>),
             .map_err(|_| "图片解码失败".to_string())?;
         Ok((w, h, buf))
     }
-}
-
-#[cfg(windows)]
-fn decode_and_cache(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("读取临时图片失败：{e}"))?;
-    let (w, h, mut buf) = decode_stream_rgba(&bytes, 16384)?;
-    let out = box_downscale(&buf, w, h);
-    buf.clear();
-    write_raw_cache(&out)
-}
-
-#[cfg(not(windows))]
-fn decode_and_cache(_path: &Path) -> Result<String, String> {
-    Err("当前系统不支持本地图片解码".into())
 }
 
 /// 将内存中的图片字节（JPEG / PNG / BMP）解码成 RGBA 像素（用于阿里云盘登录二维码）。
