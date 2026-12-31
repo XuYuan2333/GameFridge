@@ -1,9 +1,9 @@
 {
-  "version": "0.26.0",
+  "version": "0.27.0",
   "asset": "GameToolbox.exe",
-  "sha256": "b8006d78b1b8ad204c94213da56fbab224c3b30e614ec16fd6ce4063fa6cbf8e",
+  "sha256": "f1c960960a7212ee81e5cf0e22a938f502869fa8454efe7571378a002c25a533",
   "size": 4785152,
-  "tag": "v0.26.0",
-  "notes": "主题与动态背景视觉重做（红黑 · 游戏科技 · 简洁 HUD）：默认主题改为近黑底+极淡科技网格+ROG 双红斜杠品牌标记+红竖线页面标签+极简方形关闭按钮，底部导航改为顶部红色指示条，控件圆角收紧、滑块/开关/胶囊矩形化，焦点环改红；动态背景重做为「轨道核心 Orbital Core」（深空星点+橙红能量核与吸积盘+6 条蓝紫粉发光椭圆轨道与沿轨亮弧能量珠，10s 无缝循环，纯自绘约 12fps），功能与交互不变。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.26.0"
+  "tag": "v0.27.0",
+  "notes": "默认主题恢复最早红黑 ROG 版本（红竖条标题栏、胶囊高亮底部导航、10px/12px 圆角与原版控件）；动态背景保留 v0.26「轨道核心 Orbital Core」程序化自绘（深空星点+橙红能量核与吸积盘+6 条蓝紫粉发光椭圆轨道与沿轨亮弧能量珠，10s 无缝循环，约 12fps）；设置页主题选项为「默认 / 经典红黑」与「动态背景 / 轨道能量环」。功能与交互不变。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.27.0"
 }
