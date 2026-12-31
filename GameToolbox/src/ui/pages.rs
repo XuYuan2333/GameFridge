@@ -112,7 +112,7 @@ pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Colo
             Pos2::new(r.left() + radius, r.top() + 0.8),
             Pos2::new(r.right() - radius, r.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 7)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 6)),
     );
 }
 
@@ -126,16 +126,16 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
     }
     let hover_t = anim_bool(ui.ctx(), Id::new(("preset_hover", id)), hovered, 0.10);
     let sel_t = anim_bool(ui.ctx(), Id::new(("preset_sel", id)), selected, 0.14);
-    let fill = mix(mix(CARD3, CARD_HOVER, hover_t), BLUE, 0.20 * sel_t);
+    let fill = mix(mix(CARD2, CARD_HOVER, hover_t), ROG_RED, 0.22 * sel_t);
     let border = alpha(
         mix(
             mix(BORDER, FOCUS_BORDER, if focused { 1.0 } else { hover_t * 0.7 }),
-            BLUE,
+            ROG_RED,
             sel_t,
         ),
         235,
     );
-    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+    p.rect(rect, Rounding::same(theme::RADIUS_CTRL), fill, Stroke::new(1.0_f32, border));
     p.text(
         Pos2::new(rect.center().x, rect.center().y + 0.5),
         Align2::CENTER_CENTER,
@@ -143,7 +143,7 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
         if selected { bold(12.5) } else { prop(12.5) },
         mix(TEXT2, Color32::WHITE, sel_t),
     );
-    focus_ring(ui, p, id, rect, 9.0, focused);
+    focus_ring(ui, p, id, rect, theme::RADIUS_CTRL, focused);
     clicked
 }
 
@@ -168,7 +168,7 @@ pub(super) fn choice_tile(
     }
     let hover_t = anim_bool(ui.ctx(), Id::new(("choice_hover", id)), hovered, 0.10);
     let sel_t = anim_bool(ui.ctx(), Id::new(("choice_sel", id)), selected, 0.14);
-    let base = if enabled { CARD3 } else { CARD };
+    let base = if enabled { CARD2 } else { CARD };
     let fill = mix(mix(base, CARD_HOVER, hover_t), accent, 0.22 * sel_t);
     let border = alpha(
         mix(
@@ -182,7 +182,7 @@ pub(super) fn choice_tile(
         ),
         if enabled { 235 } else { 130 },
     );
-    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
+    p.rect(rect, Rounding::same(theme::RADIUS_CTRL), fill, Stroke::new(1.0_f32, border));
     text_elided(
         p,
         Pos2::new(rect.center().x, rect.center().y + 0.5),
@@ -196,7 +196,7 @@ pub(super) fn choice_tile(
         },
         rect.width() - 6.0,
     );
-    focus_ring(ui, p, id, rect, 9.0, focused && enabled);
+    focus_ring(ui, p, id, rect, theme::RADIUS_CTRL, focused && enabled);
     clicked
 }
 
@@ -328,7 +328,7 @@ impl App {
             egui::vec2(mem_w, top_h),
         );
         let is_frozen = frozen.is_some();
-        let accent = if is_frozen { AMBER } else { BLUE };
+        let accent = if is_frozen { AMBER } else { ROG_RED };
         panel_card(
             &p,
             card,
@@ -381,9 +381,14 @@ impl App {
 
         // ---------- 快捷操作 2×2 磁贴 ----------
         let sec_y = card.bottom() + 16.0;
-        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT2);
+        p.rect_filled(
+            Rect::from_min_size(Pos2::new(body.left(), sec_y - 5.0), egui::vec2(3.0, 10.0)),
+            Rounding::same(1.0),
+            ROG_RED,
+        );
+        p.text(Pos2::new(body.left() + 9.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT);
         p.line_segment(
-            [Pos2::new(body.left() + 76.0, sec_y), Pos2::new(body.right(), sec_y)],
+            [Pos2::new(body.left() + 82.0, sec_y), Pos2::new(body.right(), sec_y)],
             Stroke::new(1.0_f32, alpha(BORDER, 170)),
         );
 
@@ -1204,8 +1209,8 @@ impl App {
             let tiles_top = theme_card.top() + 38.0;
             let current_video = self.settings.theme_video();
             let opts: [(u64, &str, &str, bool, Color32, Color32, bool); 2] = [
-                (ids::SET_THEME_DEFAULT, "默认", "ROG 深色", !current_video, BLUE, BLUE_BG, false),
-                (ids::SET_THEME_VIDEO, "动态背景", "自绘红黑光效", current_video, ROG_RED, ROG_RED_BG, true),
+                (ids::SET_THEME_DEFAULT, "默认", "红黑极简", !current_video, ROG_RED, ROG_RED_BG, false),
+                (ids::SET_THEME_VIDEO, "动态背景", "轨道能量环", current_video, ROG_RED, ROG_RED_BG, true),
             ];
             for (i, (tid, label, sub, selected, accent, accent_bg, is_video)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -1223,17 +1228,17 @@ impl App {
                     *accent,
                     sel_t,
                 );
-                p.rect(r, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
+                p.rect(r, Rounding::same(theme::RADIUS_CARD), fill, Stroke::new(1.0_f32, stroke));
                 // 左侧缩略预览
                 let pv = Rect::from_min_size(
                     Pos2::new(r.left() + 8.0, r.center().y - 21.0),
                     egui::vec2(34.0, 42.0),
                 );
-                p.rect_filled(pv, Rounding::same(7.0), BG);
+                p.rect_filled(pv, Rounding::same(5.0), BG);
                 if *is_video {
-                    // 动态背景预览：暗红黑底 + 红/蓝流动光带（对应程序化自绘红黑光效）
-                    let top = Color32::from_rgb(0x30, 0x14, 0x22);
-                    let bot = Color32::from_rgb(0x0A, 0x10, 0x26);
+                    // 动态背景预览：深空底 + 蓝紫椭圆轨道 + 橙红能量核（对应「轨道能量环」）
+                    let top = Color32::from_rgb(0x0C, 0x09, 0x18);
+                    let bot = Color32::from_rgb(0x03, 0x03, 0x08);
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
@@ -1242,27 +1247,31 @@ impl App {
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    p.circle_filled(Pos2::new(pv.right() - 4.0, pv.top() + 7.0), 12.0, alpha(ROG_RED, 105));
-                    p.circle_filled(Pos2::new(pv.left() + 3.0, pv.bottom() - 9.0), 11.0, alpha(Color32::from_rgb(0x3B, 0x6B, 0xFF), 95));
-                    let pts1: Vec<Pos2> = (0..=5)
-                        .map(|i| {
-                            let f = i as f32 / 5.0;
-                            Pos2::new(pv.left() + pv.width() * f, pv.top() + pv.height() * (0.32 + 0.08 * (f * 5.2).sin()))
-                        })
-                        .collect();
-                    p.add(egui::Shape::line(pts1, Stroke::new(4.5_f32, alpha(ROG_RED, 165))));
-                    let pts2: Vec<Pos2> = (0..=5)
-                        .map(|i| {
-                            let f = i as f32 / 5.0;
-                            Pos2::new(pv.left() + pv.width() * f, pv.top() + pv.height() * (0.60 + 0.09 * (f * 4.3 + 1.2).sin()))
-                        })
-                        .collect();
-                    p.add(egui::Shape::line(pts2, Stroke::new(5.0_f32, alpha(Color32::from_rgb(0x3B, 0x6B, 0xFF), 140))));
-                    p.circle_filled(Pos2::new(pv.left() + 10.0, pv.top() + 8.0), 1.2, alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), 200));
-                    p.circle_filled(Pos2::new(pv.left() + 23.0, pv.top() + 12.0), 1.0, alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), 170));
-                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(ROG_RED, 150)));
+                    let pc = Pos2::new(pv.center().x, pv.top() + pv.height() * 0.58);
+                    let ring = |a: f32, b: f32, rot: f32, col: Color32, w: f32| -> egui::Shape {
+                        let mut pts = Vec::with_capacity(25);
+                        for j in 0..=24 {
+                            let phi = j as f32 / 24.0 * std::f32::consts::TAU;
+                            let (cp, sp) = phi.sin_cos();
+                            let (x, y) = (a * cp, b * sp);
+                            let (cr, sr) = rot.sin_cos();
+                            pts.push(Pos2::new(pc.x + x * cr - y * sr, pc.y + x * sr + y * cr));
+                        }
+                        egui::Shape::line(pts, Stroke::new(w, col))
+                    };
+                    p.add(ring(17.0, 7.0, -0.45, alpha(Color32::from_rgb(0x8E, 0x7B, 0xFF), 215), 1.2));
+                    p.add(ring(14.0, 4.6, 0.55, alpha(Color32::from_rgb(0x6F, 0xE8, 0xFF), 225), 1.2));
+                    p.add(ring(11.0, 5.4, -1.0, alpha(Color32::from_rgb(0xFF, 0x7A, 0xD9), 210), 1.1));
+                    p.add(ring(7.0, 2.6, -0.45, alpha(Color32::from_rgb(0xFF, 0x56, 0x34), 220), 2.2));
+                    p.circle_filled(pc, 5.2, alpha(Color32::from_rgb(0xFF, 0x45, 0x28), 110));
+                    p.circle_filled(pc, 2.4, alpha(Color32::from_rgb(0xFF, 0xD8, 0xB0), 245));
+                    p.circle_filled(Pos2::new(pv.left() + 6.0, pv.top() + 7.0), 0.9, alpha(Color32::WHITE, 190));
+                    p.circle_filled(Pos2::new(pv.right() - 7.0, pv.top() + 13.0), 0.8, alpha(Color32::WHITE, 150));
+                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.bottom() - 8.0), 0.7, alpha(Color32::WHITE, 130));
+                    p.rect_stroke(pv, Rounding::same(5.0), Stroke::new(1.0_f32, alpha(ROG_RED, 150)));
                 } else {
-                    let top = mix(BG_TOP, BLUE, 0.10);
+                    // 默认主题预览：近黑底 + 极淡网格 + 红斜杠标记 + 红色顶线
+                    let top = BG_TOP;
                     let bot = BG;
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
@@ -1272,12 +1281,30 @@ impl App {
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(BLUE, 140)));
-                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 9.0), 3.0, alpha(ROG_RED, 220));
-                    let l1 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 19.0), egui::vec2(20.0, 3.0));
-                    let l2 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 26.0), egui::vec2(14.0, 3.0));
-                    p.rect_filled(l1, Rounding::same(1.5), alpha(TEXT2, 150));
-                    p.rect_filled(l2, Rounding::same(1.5), alpha(TEXT3, 170));
+                    p.circle_filled(Pos2::new(pv.left() + 4.0, pv.top() + 2.0), 16.0, alpha(ROG_RED, 26));
+                    for gx in [0.33_f32, 0.66] {
+                        p.line_segment(
+                            [Pos2::new(pv.left() + pv.width() * gx, pv.top()), Pos2::new(pv.left() + pv.width() * gx, pv.bottom())],
+                            Stroke::new(1.0_f32, alpha(Color32::WHITE, 10)),
+                        );
+                    }
+                    p.line_segment(
+                        [Pos2::new(pv.left() + 5.0, pv.top() + 13.0), Pos2::new(pv.left() + 6.0, pv.top() + 7.0)],
+                        Stroke::new(2.0_f32, ROG_RED),
+                    );
+                    p.line_segment(
+                        [Pos2::new(pv.left() + 9.0, pv.top() + 13.0), Pos2::new(pv.left() + 10.0, pv.top() + 7.0)],
+                        Stroke::new(2.0_f32, alpha(ROG_RED, 150)),
+                    );
+                    p.line_segment(
+                        [Pos2::new(pv.left() + 6.0, pv.top() + 0.6), Pos2::new(pv.right() - 7.0, pv.top() + 0.6)],
+                        Stroke::new(1.4_f32, alpha(ROG_RED, 200)),
+                    );
+                    let l1 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 21.0), egui::vec2(20.0, 2.5));
+                    let l2 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 28.0), egui::vec2(13.0, 2.5));
+                    p.rect_filled(l1, Rounding::same(1.0), alpha(TEXT2, 150));
+                    p.rect_filled(l2, Rounding::same(1.0), alpha(TEXT3, 170));
+                    p.rect_stroke(pv, Rounding::same(5.0), Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 150)));
                 }
                 // 文字
                 p.text(
@@ -1307,7 +1334,7 @@ impl App {
                     self.nav.focus(*tid);
                     self.pending_actions.push(*tid);
                 }
-                focus_ring(ui, &p, *tid, r, 10.0, focused);
+                focus_ring(ui, &p, *tid, r, theme::RADIUS_CARD, focused);
             }
         }
 

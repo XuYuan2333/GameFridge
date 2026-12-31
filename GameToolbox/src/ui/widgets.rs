@@ -43,7 +43,7 @@ pub fn button(
         BtnKind::Success => (GREEN, Color32::from_rgb(0x05, 0x14, 0x0E), Color32::TRANSPARENT),
         BtnKind::Purple => (PURPLE, Color32::from_rgb(0x0D, 0x0A, 0x1F), Color32::TRANSPARENT),
         BtnKind::Soft => (CARD3, TEXT, BORDER_LIGHT),
-        BtnKind::Ghost => (CARD2, TEXT, BORDER),
+        BtnKind::Ghost => (CARD, TEXT2, BORDER_LIGHT),
         BtnKind::Amber => (AMBER, Color32::from_rgb(0x1B, 0x12, 0x02), Color32::TRANSPARENT),
         BtnKind::Danger => (
             mix(CARD2, ROG_RED, 0.28),
@@ -63,6 +63,10 @@ pub fn button(
     let fill = match kind {
         BtnKind::Soft | BtnKind::Ghost => mix(base_fill, CARD_HOVER, hover_t),
         _ => mix(base_fill, Color32::WHITE, 0.14 * hover_t),
+    };
+    let border = match kind {
+        BtnKind::Ghost | BtnKind::Soft => mix(border, ROG_RED, 0.55 * hover_t),
+        _ => border,
     };
     let (fill, fg, border) = if enabled {
         (fill, fg, border)
@@ -176,12 +180,12 @@ pub fn tile(
     );
     if active_t > 0.01 {
         // 底部强调条（随激活状态展开）
-        let bw = (dr.width() - 28.0) * (0.35 + 0.65 * active_t);
+        let bw = (dr.width() - 22.0) * (0.30 + 0.70 * active_t);
         let bar = Rect::from_min_size(
-            Pos2::new(dr.center().x - bw / 2.0, dr.bottom() - 3.0),
-            egui::vec2(bw, 3.0),
+            Pos2::new(dr.center().x - bw / 2.0, dr.bottom() - 2.0),
+            egui::vec2(bw, 2.0),
         );
-        p.rect_filled(bar, Rounding::same(1.5), alpha(accent, (255.0 * active_t) as u8));
+        p.rect_filled(bar, Rounding::same(1.0), alpha(accent, (255.0 * active_t) as u8));
     }
 
     let ic_color = if !enabled {
@@ -240,10 +244,17 @@ pub fn slider(ui: &Ui, p: &Painter, rect: Rect, value: f32, accent: Color32, ena
     }
     let kx = rect.left() + 2.0 + (rect.width() - 4.0) * t;
     let hovered = enabled && (resp.hovered() || resp.dragged());
-    let r = if hovered { 11.0 } else { 9.0 };
-    p.circle_filled(Pos2::new(kx, cy), r + 3.0, alpha(accent, 70));
-    p.circle_filled(Pos2::new(kx, cy), r, Color32::from_rgb(0xF5, 0xF8, 0xFC));
-    p.circle_stroke(Pos2::new(kx, cy), r, Stroke::new(1.5_f32, accent));
+    // 极简科技风竖向滑块：窄矩形手柄 + 外扩描边光晕
+    let kw = if hovered { 10.0 } else { 8.0 };
+    let kh = if hovered { 20.0 } else { 17.0 };
+    let knob = Rect::from_center_size(Pos2::new(kx, cy), egui::vec2(kw, kh));
+    p.rect(knob.expand(3.0), Rounding::same(4.0), Color32::TRANSPARENT, Stroke::new(2.0_f32, alpha(accent, if enabled { 90 } else { 45 })));
+    p.rect(
+        knob,
+        Rounding::same(2.5),
+        if enabled { Color32::from_rgb(0xF4, 0xF6, 0xFA) } else { alpha(TEXT2, 130) },
+        Stroke::new(1.5_f32, if enabled { accent } else { alpha(accent, 110) }),
+    );
 
     if !enabled {
         return None;
@@ -268,10 +279,10 @@ pub fn pill(
 ) -> f32 {
     let font = theme::bold(font_size);
     let g = p.layout_no_wrap(text.to_string(), font.clone(), fg);
-    let w = g.size().x + 16.0;
+    let w = g.size().x + 14.0;
     let h = g.size().y + 6.0;
     let r = align.anchor_size(pos, egui::vec2(w, h));
-    p.rect_filled(r, Rounding::same(h / 2.0), bg);
+    p.rect_filled(r, Rounding::same(3.0), bg);
     p.text(
         Pos2::new(r.center().x, r.center().y + 0.5),
         Align2::CENTER_CENTER,
@@ -305,16 +316,21 @@ pub fn toggle(
     }
     let t = anim_bool(ui.ctx(), Id::new(("toggle_anim", id)), on, 0.12);
     let hover_t = anim_bool(ui.ctx(), Id::new(("toggle_hover", id)), hovered, 0.10);
-    let track_w = 48.0;
-    let track_h = 26.0;
+    let track_w = 46.0;
+    let track_h = 22.0;
     let track = Rect::from_center_size(rect.center(), egui::vec2(track_w, track_h));
     let track_fill = mix(CARD3, ROG_RED, t);
-    let track_fill = mix(track_fill, Color32::WHITE, 0.08 * hover_t);
+    let track_fill = mix(track_fill, Color32::WHITE, 0.07 * hover_t);
     let track_fill = if enabled { track_fill } else { alpha(track_fill, 110) };
-    p.rect_filled(track, Rounding::same(track_h / 2.0), track_fill);
-    let knob_r = 10.0;
-    let kx = track.left() + track_h / 2.0 + t * (track_w - track_h);
-    p.circle_filled(Pos2::new(kx, track.center().y), knob_r, Color32::from_rgb(0xF4, 0xF8, 0xFF));
+    p.rect(track, Rounding::same(4.0), track_fill, Stroke::new(1.0_f32, alpha(mix(BORDER_LIGHT, ROG_RED, t), if enabled { 210 } else { 100 })));
+    let kw = 16.0;
+    let kx = track.left() + 3.0 + t * (track_w - 6.0 - kw);
+    let knob = Rect::from_min_size(Pos2::new(kx, track.center().y - kw / 2.0), egui::vec2(kw, kw));
+    p.rect_filled(
+        knob,
+        Rounding::same(3.0),
+        if enabled { Color32::from_rgb(0xF4, 0xF6, 0xFA) } else { alpha(TEXT2, 140) },
+    );
     focus_ring(ui, p, id, rect, 8.0, focused);
     clicked
 }

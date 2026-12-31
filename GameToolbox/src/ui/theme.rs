@@ -7,43 +7,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-// ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
-pub const BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0D);
-pub const BG_TOP: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
-// 全部使用不透明配色（v4.8 移除了毛玻璃 / 透明度功能，界面保持稳定清晰）。
-pub const CARD: Color32 = Color32::from_rgb(0x12, 0x16, 0x1C);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1E, 0x24, 0x31);
-pub const CARD2: Color32 = Color32::from_rgb(0x17, 0x1C, 0x24);
-pub const CARD3: Color32 = Color32::from_rgb(0x22, 0x29, 0x36);
-pub const BORDER: Color32 = Color32::from_rgb(0x25, 0x2C, 0x39);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x3A, 0x44, 0x56);
-pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
+// ---------------- 配色（v0.26「红黑科技 TECH RED」：近黑底 + ROG 红主色 + 冷蓝辅色，极简电竞 HUD） ----------------
+pub const BG: Color32 = Color32::from_rgb(0x05, 0x05, 0x08);
+pub const BG_TOP: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x12);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x08, 0x08, 0x0D);
+pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x07, 0x07, 0x0B);
+pub const CARD: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x13);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x25);
+pub const CARD2: Color32 = Color32::from_rgb(0x12, 0x12, 0x18);
+pub const CARD3: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x27);
+pub const BORDER: Color32 = Color32::from_rgb(0x24, 0x24, 0x2F);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x3B, 0x3B, 0x4A);
+pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x7A);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
-pub const TEXT2: Color32 = Color32::from_rgb(0xA8, 0xB0, 0xBE);
-pub const TEXT3: Color32 = Color32::from_rgb(0x70, 0x7A, 0x8A);
+pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF7);
+pub const TEXT2: Color32 = Color32::from_rgb(0x9E, 0x9E, 0xAC);
+pub const TEXT3: Color32 = Color32::from_rgb(0x66, 0x66, 0x74);
 
-/// 统一圆角 / 间距：控件 10，卡片 12，弹窗 16；页面常规间距 10。
-pub const RADIUS_CTRL: f32 = 10.0;
-pub const RADIUS_CARD: f32 = 12.0;
-pub const RADIUS_MODAL: f32 = 16.0;
+/// 统一圆角 / 间距：极简锐利风格 —— 控件 6，卡片 8，弹窗 12。
+pub const RADIUS_CTRL: f32 = 6.0;
+pub const RADIUS_CARD: f32 = 8.0;
+pub const RADIUS_MODAL: f32 = 12.0;
 pub const GAP: f32 = 10.0;
 
-pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
-pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
-pub const BLUE_BG: Color32 = Color32::from_rgb(0x10, 0x2B, 0x3A);
-pub const GREEN: Color32 = Color32::from_rgb(0x35, 0xD0, 0x7F);
-pub const GREEN_BG: Color32 = Color32::from_rgb(0x0F, 0x33, 0x24);
-pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-pub const PURPLE_BG: Color32 = Color32::from_rgb(0x25, 0x1C, 0x45);
-pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
-pub const AMBER_BG: Color32 = Color32::from_rgb(0x38, 0x2A, 0x10);
-pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
-pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x13, 0x1A);
-pub const ROG_RED: Color32 = Color32::from_rgb(0xE6, 0x24, 0x3C);
-pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x10, 0x18);
+pub const BLUE: Color32 = Color32::from_rgb(0x3D, 0x9B, 0xFF);
+pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x16, 0x32, 0x4F);
+pub const BLUE_BG: Color32 = Color32::from_rgb(0x0F, 0x25, 0x40);
+pub const GREEN: Color32 = Color32::from_rgb(0x2E, 0xE0, 0x8A);
+pub const GREEN_BG: Color32 = Color32::from_rgb(0x0D, 0x33, 0x25);
+pub const PURPLE: Color32 = Color32::from_rgb(0x8B, 0x7B, 0xFF);
+pub const PURPLE_BG: Color32 = Color32::from_rgb(0x1D, 0x1B, 0x3F);
+pub const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB2, 0x24);
+pub const AMBER_BG: Color32 = Color32::from_rgb(0x36, 0x26, 0x0B);
+pub const RED: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x4E);
+pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x10, 0x17);
+pub const ROG_RED: Color32 = Color32::from_rgb(0xFF, 0x2D, 0x42);
+pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x0F, 0x16);
 
 /// 调整透明度（保持原色）。Color32 内部是预乘 sRGBA，半透明色需先反预乘再重新预乘。
 pub fn alpha(c: Color32, a: u8) -> Color32 {
@@ -75,7 +74,7 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// 底部导航条底色。
 pub fn nav_bg() -> Color32 {
-    Color32::from_rgb(0x09, 0x0B, 0x0F)
+    Color32::from_rgb(0x08, 0x08, 0x0C)
 }
 
 /// 动态背景主题是否启用：卡片 / 导航据此略微半透明，让自绘极光背景透出来一点。
@@ -115,96 +114,174 @@ pub fn panel_background_video(p: &Painter, rect: Rect) {
     );
 }
 
-/// 动态主题背景「熔岩极光」：纯程序化自绘，零纹理零帧缓冲，仅在 Painter 层提交十余个图元
-/// （1 条底色渐变 + 3 条起伏光带 + 3 组双层光晕 + 16 颗星点 + 底部渐变压暗），
-/// 配色延续默认主题的红黑 ROG 风格（ROG 红为主、蓝紫为辅），配合约 12fps 节流重绘，CPU / 内存占用极低。
+#[inline]
+fn ellipse_pt(c: Pos2, a: f32, b: f32, rot: f32, phi: f32) -> Pos2 {
+    let (cp, sp) = phi.sin_cos();
+    let x = a * cp;
+    let y = b * sp;
+    let (cr, sr) = rot.sin_cos();
+    Pos2::new(c.x + x * cr - y * sr, c.y + x * sr + y * cr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ellipse_line(
+    p: &Painter,
+    c: Pos2,
+    a: f32,
+    b: f32,
+    rot: f32,
+    phi0: f32,
+    phi1: f32,
+    n: usize,
+    width: f32,
+    color: Color32,
+) {
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let phi = phi0 + (phi1 - phi0) * (i as f32 / n as f32);
+        pts.push(ellipse_pt(c, a, b, rot, phi));
+    }
+    p.add(Shape::line(pts, Stroke::new(width, color)));
+}
+
+/// 动态主题背景「轨道核心 Orbital Core」（参考用户提供的竖屏环轨视频的视觉构成，
+/// 改为零纹理零帧缓冲的程序化自绘）：深空星点 + 倾斜吸积盘 + 橙红能量核心 + 6 条缓慢进动的
+/// 发光椭圆轨道（青 / 紫 / 粉 / 冰蓝），每环带一段沿轨道运行的亮弧与能量珠；
+/// 运动周期取 10s（与参考视频时长一致，首尾无缝）。每帧仅数十条折线与少量圆，12fps 节流重绘。
 pub fn panel_background_animated(p: &Painter, rect: Rect, t: f32) {
     use egui::epaint::{Vertex, WHITE_UV};
     let w = rect.width();
     let h = rect.height();
+    let t10 = (t / 10.0) * std::f32::consts::TAU;
 
-    // 1) 底色：暗酒红黑 → 墨夜黑垂直渐变
+    // 1) 深空底色：暗紫黑 → 纯黑
     let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: Color32::from_rgb(0x1A, 0x0C, 0x14) });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: Color32::from_rgb(0x1A, 0x0C, 0x14) });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x0A) });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x0A) });
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: Color32::from_rgb(0x0A, 0x08, 0x14) });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: Color32::from_rgb(0x0A, 0x08, 0x14) });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x02, 0x02, 0x06) });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x02, 0x02, 0x06) });
     mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     p.add(Shape::mesh(mesh));
 
-    // 2) 光带：三条缓慢起伏的半透明曲线（ROG 红主带 + 深蓝辅带 + 玫红细带）
-    let ribbon = |y_base: f32,
-                   amp: f32,
-                   freq: f32,
-                   speed: f32,
-                   phase: f32,
-                   width: f32,
-                   color: Color32,
-                   alpha_v: u8| {
-        let n = 18usize;
-        let mut pts = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let x = rect.left() - 14.0 + (w + 28.0) * (i as f32 / n as f32);
-            let y = rect.top()
-                + h * y_base
-                + amp * ((x * 0.010 + freq) + t * speed + phase).sin()
-                + amp * 0.45 * ((x * 0.021 - t * speed * 0.7 + phase * 2.0).cos());
-            pts.push(Pos2::new(x, y));
-        }
-        p.add(Shape::line(pts, Stroke::new(width, alpha(color, alpha_v))));
-    };
-    ribbon(0.28, 24.0, 0.30, 0.26, 0.0, 42.0, ROG_RED, 18);
-    ribbon(0.41, 32.0, 1.15, 0.20, 1.3, 56.0, Color32::from_rgb(0x3B, 0x6B, 0xFF), 12);
-    ribbon(0.55, 26.0, 0.65, 0.16, 2.4, 48.0, Color32::from_rgb(0xFF, 0x4D, 0x8A), 8);
+    // 2) 淡淡的紫 / 蓝星云
+    p.circle_filled(Pos2::new(rect.left() + w * 0.12, rect.top() + h * 0.14), 190.0, alpha(Color32::from_rgb(0x5A, 0x2B, 0x8C), 15));
+    p.circle_filled(Pos2::new(rect.right() - 24.0, rect.top() + h * 0.38), 170.0, alpha(Color32::from_rgb(0x1E, 0x4C, 0x9E), 12));
 
-    // 3) 三组缓慢漂移的双层光晕（红 / 蓝 / 玫红）
-    let blob = |cx: f32, cy: f32, r: f32, color: Color32, a_out: u8, a_in: u8| {
-        let c = Pos2::new(rect.left() + w * cx, rect.top() + h * cy);
-        p.circle_filled(c, r, alpha(color, a_out));
-        p.circle_filled(c, r * 0.52, alpha(color, a_in));
-    };
-    blob(0.80 + 0.09 * (t * 0.23).sin(), 0.15 + 0.05 * (t * 0.31).cos(), 215.0, ROG_RED, 30, 30);
-    blob(0.04 + 0.08 * (t * 0.19 + 1.7).sin(), 0.47 + 0.07 * (t * 0.27 + 0.6).cos(), 205.0, Color32::from_rgb(0x3B, 0x6B, 0xFF), 22, 20);
-    blob(0.84 + 0.07 * (t * 0.21 + 3.1).cos(), 0.80 + 0.05 * (t * 0.33).sin(), 180.0, Color32::from_rgb(0xFF, 0x4D, 0x8A), 16, 16);
+    // 3) 星点（确定性伪随机分布，52 颗，各自呼吸闪烁）
+    for i in 0..52u32 {
+        let hx = ((i.wrapping_mul(2654435761)) & 0xFFFF) as f32 / 65535.0;
+        let hy = ((i.wrapping_mul(2246822519)) & 0xFFFF) as f32 / 65535.0;
+        let rr = 0.7 + ((i * 7) % 13) as f32 / 13.0 * 1.15;
+        let ph = i as f32 * 1.37;
+        let tw = 0.5 + 0.5 * (t10 * 3.0 + ph).sin();
+        let a = (36.0 + 165.0 * tw) as u8;
+        let col = if i % 7 == 0 {
+            Color32::from_rgb(0xFF, 0xD9, 0xCC)
+        } else if i % 5 == 0 {
+            Color32::from_rgb(0xC9, 0xDB, 0xFF)
+        } else {
+            Color32::from_rgb(0xF2, 0xF2, 0xFF)
+        };
+        p.circle_filled(Pos2::new(rect.left() + w * hx, rect.top() + h * hy), rr, alpha(col, a));
+    }
 
-    // 4) 星点
-    const STARS: [(f32, f32, f32, f32); 16] = [
-        (0.12, 0.07, 1.1, 0.3),
-        (0.32, 0.12, 0.9, 1.9),
-        (0.55, 0.06, 1.3, 4.1),
-        (0.82, 0.10, 1.0, 2.7),
-        (0.92, 0.22, 1.2, 5.3),
-        (0.20, 0.24, 0.8, 3.4),
-        (0.63, 0.20, 1.0, 0.9),
-        (0.08, 0.38, 1.1, 4.8),
-        (0.90, 0.42, 0.9, 1.2),
-        (0.42, 0.34, 0.8, 5.9),
-        (0.72, 0.48, 1.0, 2.2),
-        (0.16, 0.62, 0.9, 0.1),
-        (0.50, 0.66, 1.1, 3.8),
-        (0.86, 0.68, 0.8, 1.5),
-        (0.30, 0.82, 1.0, 4.4),
-        (0.70, 0.88, 0.9, 2.9),
+    // 核心（能量奇点）位于面板中下部，与参考视频一致
+    let c = Pos2::new(rect.left() + w * 0.50, rect.top() + h * 0.54);
+    let pulse = 1.0 + 0.045 * (t10 * 2.0).sin();
+
+    // 4) 轨道参数表：(a/w, 扁率, 初始倾角, 进动幅度, 进动方向, 颜色, 亮弧长度, 亮弧方向, 中心偏移x, 中心偏移y)
+    const RINGS: [(f32, f32, f32, f32, f32, (u8, u8, u8), f32, f32, f32, f32); 6] = [
+        (1.06, 0.44, -0.34, 0.16, 1.0, (0x8E, 0x7B, 0xFF), 2.0, 1.0, 0.00, 0.00),
+        (0.88, 0.32, 0.30, 0.18, -1.0, (0x6F, 0xE8, 0xFF), 1.5, -1.0, 0.02, 0.01),
+        (0.74, 0.52, -0.98, 0.14, 1.0, (0xB9, 0xA6, 0xFF), 1.4, 1.0, -0.02, 0.02),
+        (0.60, 0.40, 0.86, 0.20, -1.0, (0xFF, 0x7A, 0xD9), 1.2, -1.0, 0.01, -0.01),
+        (0.46, 0.58, -0.16, 0.12, 1.0, (0x9B, 0xD7, 0xFF), 1.0, 1.0, -0.01, 0.01),
+        (0.33, 0.36, 1.30, 0.16, -1.0, (0xFF, 0x8A, 0xA8), 0.9, -1.0, 0.00, 0.00),
     ];
-    for &(sx, sy, r, ph) in STARS.iter() {
-        let tw = 0.5 + 0.5 * (t * 0.9 + ph).sin();
-        let a = (46.0 + 118.0 * tw) as u8;
+    let ring_geom = |i: usize| -> (Pos2, f32, f32, f32, Color32, f32, f32) {
+        let (ak, ecc, r0, ramp, rdir, rgb, arc_len, arc_dir, ox, oy) = RINGS[i];
+        let phase = t10 * rdir + i as f32 * 0.7;
+        let rot = r0 + ramp * phase.sin();
+        let cc = Pos2::new(c.x + w * ox, c.y + h * oy);
+        let a = w * ak;
+        let b = a * ecc;
+        (
+            cc,
+            a,
+            b,
+            rot,
+            Color32::from_rgb(rgb.0, rgb.1, rgb.2),
+            arc_len,
+            arc_dir,
+        )
+    };
+
+    // 5) 六条轨道本体（远环略暗、近环更亮；细亮线 + 宽淡光晕）
+    for i in 0..RINGS.len() {
+        let (cc, a, b, rot, col, _arc_len, _arc_dir) = ring_geom(i);
+        let dim = if i < 2 { 62 } else { 105 };
+        ellipse_line(p, cc, a, b, rot, 0.0, std::f32::consts::TAU, 44, 7.5, alpha(col, 22));
+        ellipse_line(p, cc, a, b, rot, 0.0, std::f32::consts::TAU, 44, 1.5, alpha(col, dim));
+    }
+
+    // 6) 倾斜吸积盘（多层扁平椭圆叠加出由暗红到橙金的热盘层次）
+    let disk_rot = -0.36 + 0.045 * t10.sin();
+    let disk_cc = Pos2::new(c.x, c.y + h * 0.004);
+    ellipse_line(p, disk_cc, w * 0.56, w * 0.56 * 0.20, disk_rot, 0.0, std::f32::consts::TAU, 40, 30.0, alpha(Color32::from_rgb(0x50, 0x10, 0x30), 28));
+    ellipse_line(p, disk_cc, w * 0.44, w * 0.44 * 0.21, disk_rot, 0.0, std::f32::consts::TAU, 40, 20.0, alpha(Color32::from_rgb(0x7E, 0x18, 0x36), 44));
+    ellipse_line(p, disk_cc, w * 0.32, w * 0.32 * 0.23, disk_rot, 0.0, std::f32::consts::TAU, 36, 13.0, alpha(Color32::from_rgb(0xBE, 0x2C, 0x3C), 62));
+    ellipse_line(p, disk_cc, w * 0.21, w * 0.21 * 0.26, disk_rot, 0.0, std::f32::consts::TAU, 32, 9.0, alpha(Color32::from_rgb(0xFF, 0x56, 0x34), 78));
+    ellipse_line(p, disk_cc, w * 0.12, w * 0.12 * 0.30, disk_rot, 0.0, std::f32::consts::TAU, 26, 7.0, alpha(Color32::from_rgb(0xFF, 0x97, 0x5A), 95));
+
+    // 7) 能量核心：橙红多层圆光 + 高热白芯（带轻微呼吸脉动）
+    p.circle_filled(c, 80.0 * pulse, alpha(Color32::from_rgb(0xFF, 0x28, 0x20), 18));
+    p.circle_filled(c, 48.0 * pulse, alpha(Color32::from_rgb(0xFF, 0x45, 0x28), 30));
+    p.circle_filled(c, 27.0 * pulse, alpha(Color32::from_rgb(0xFF, 0x6B, 0x34), 54));
+    p.circle_filled(c, 14.5 * pulse, alpha(Color32::from_rgb(0xFF, 0xA2, 0x64), 112));
+    p.circle_filled(c, 6.5 * pulse, alpha(Color32::from_rgb(0xFF, 0xEE, 0xD6), 205));
+
+    // 8) 每条轨道上运行的一段亮弧 + 能量珠（10s 绕行一周，首尾无缝）
+    for i in 0..RINGS.len() {
+        let (cc, a, b, rot, col, arc_len, arc_dir) = ring_geom(i);
+        let phi0 = i as f32 * 1.1 + arc_dir * t10;
+        let phi1 = phi0 + arc_dir * arc_len;
+        ellipse_line(p, cc, a, b, rot, phi0, phi1, 12, 9.5, alpha(col, 52));
+        ellipse_line(p, cc, a, b, rot, phi0, phi1, 12, 2.3, alpha(col, 235));
+        let bead = ellipse_pt(cc, a, b, rot, phi0);
+        let hot = mix(col, Color32::from_rgb(0xFF, 0xFF, 0xFF), 0.65);
+        p.circle_filled(bead, 8.5, alpha(col, 68));
+        p.circle_filled(bead, 3.0, alpha(hot, 235));
+    }
+
+    // 9) 前景少量星尘（压在轨道之上，增加空间层次）
+    for i in 0..10u32 {
+        let hx = ((i.wrapping_mul(1103515245) ^ 0x9E37) & 0xFFFF) as f32 / 65535.0;
+        let hy = ((i.wrapping_mul(22695477) ^ 0x51ED) & 0xFFFF) as f32 / 65535.0;
+        let tw = 0.5 + 0.5 * (t10 * 2.0 + i as f32 * 2.1).sin();
         p.circle_filled(
-            Pos2::new(rect.left() + w * sx, rect.top() + h * sy),
-            r,
-            alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), a),
+            Pos2::new(rect.left() + w * hx, rect.top() + h * hy),
+            1.0 + (i % 3) as f32 * 0.35,
+            alpha(Color32::from_rgb(0xFF, 0xE8, 0xE0), (60.0 + 140.0 * tw) as u8),
         );
     }
 
-    // 5) 底部渐变压暗，衔接底部导航条
-    let mut mesh = egui::Mesh::default();
+    // 10) 顶部压暗（保证标题栏文字可读）+ 底部渐变压暗（衔接导航条）
+    let mut mesh_t = egui::Mesh::default();
+    mesh_t.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: alpha(BG, 150) });
+    mesh_t.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: alpha(BG, 150) });
+    mesh_t.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.top() + 72.0), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh_t.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.top() + 72.0), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh_t.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+    p.add(Shape::mesh(mesh_t));
+
+    let mut mesh_b = egui::Mesh::default();
     let bh = 170.0_f32.min(h);
-    mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
-    mesh.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
-    mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 205) });
-    mesh.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 205) });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-    p.add(Shape::mesh(mesh));
+    mesh_b.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh_b.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh_b.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 200) });
+    mesh_b.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 200) });
+    mesh_b.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+    p.add(Shape::mesh(mesh_b));
 }
 
 /// 提示条停留时长：错误信息更长（方便看清具体报错），成功/普通提示短一些。
@@ -212,37 +289,75 @@ pub fn toast_lifetime(error: bool) -> Duration {
     Duration::from_millis(if error { 6200 } else { 2800 })
 }
 
-/// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕（不透明）。
+/// 默认主题背景：近黑底 + 极淡科技网格线（36px 间距、低透明度，仅 30 余条线）+ 左上 ROG 红光晕 + 顶部红色激光短线。
+/// 纯线条与色块，无模糊无纹理，静态主题只在界面重绘时顺带绘制，开销可忽略。
 pub fn panel_background(p: &Painter, rect: Rect) {
     use egui::epaint::{Vertex, WHITE_UV};
-    let top = BG_TOP;
-    let bottom = BG;
+    // 近黑垂直渐变
     let mut mesh = egui::Mesh::default();
-    let i0 = mesh.vertices.len() as u32;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: top });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: top });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: bottom });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: bottom });
-    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: BG_TOP });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: BG_TOP });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: BG });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: BG });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     p.add(Shape::mesh(mesh));
-    // 顶部 ROG 红色光晕（两层同心低透明度圆叠出柔和过渡，无模糊特效，比三层更省）
-    let c = Pos2::new(rect.left() + 30.0, rect.top() + 2.0);
-    p.circle_filled(c, 170.0, alpha(ROG_RED, 8));
-    p.circle_filled(c, 84.0, alpha(ROG_RED, 11));
-    // 底部轻微冷色压暗，让内容区与底部导航有层次
+
+    // 极淡科技网格（主网格 36px，每 3 条略亮一点，做出层次）
+    let step = 36.0_f32;
+    let grid = alpha(Color32::from_rgb(0xFF, 0xFF, 0xFF), 5);
+    let grid_major = alpha(Color32::from_rgb(0xFF, 0xFF, 0xFF), 10);
+    let mut i = 0i32;
+    let mut x = rect.left() + step;
+    while x < rect.right() - 1.0 {
+        p.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, if i % 3 == 0 { grid_major } else { grid }),
+        );
+        x += step;
+        i += 1;
+    }
+    i = 0;
+    let mut y = rect.top() + step;
+    while y < rect.bottom() - 1.0 {
+        p.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, if i % 3 == 0 { grid_major } else { grid }),
+        );
+        y += step;
+        i += 1;
+    }
+
+    // 左上 ROG 红色光晕（两层同心低透明度圆）
+    let c = Pos2::new(rect.left() + 8.0, rect.top() + 0.0);
+    p.circle_filled(c, 150.0, alpha(ROG_RED, 7));
+    p.circle_filled(c, 68.0, alpha(ROG_RED, 12));
+    // 左上红色斜向细光线，强化赛道 / 科技感
+    p.line_segment(
+        [Pos2::new(rect.left() + 34.0, rect.top()), Pos2::new(rect.left() + 74.0, rect.top() + 70.0)],
+        Stroke::new(1.0_f32, alpha(ROG_RED, 36)),
+    );
+    p.line_segment(
+        [Pos2::new(rect.left() + 58.0, rect.top()), Pos2::new(rect.left() + 110.0, rect.top() + 96.0)],
+        Stroke::new(1.0_f32, alpha(ROG_RED, 22)),
+    );
+
+    // 底部渐变压暗
     let mut mesh2 = egui::Mesh::default();
-    let j0 = mesh2.vertices.len() as u32;
-    let bh = 150.0_f32.min(rect.height());
+    let bh = 140.0_f32.min(rect.height());
     mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
     mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
-    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
-    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
-    mesh2.indices.extend_from_slice(&[j0, j0 + 1, j0 + 2, j0 + 1, j0 + 3, j0 + 2]);
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x03, 0x03, 0x05) });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x03, 0x03, 0x05) });
+    mesh2.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     p.add(Shape::mesh(mesh2));
-    // 左侧细分隔线
+
+    // 顶部左侧红色激光短线（品牌科技感）
     p.line_segment(
-        [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
-        Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 110)),
+        [
+            Pos2::new(rect.left(), rect.top() + 0.5),
+            Pos2::new(rect.left() + (rect.width() * 0.42).min(150.0), rect.top() + 0.5),
+        ],
+        Stroke::new(1.6_f32, alpha(ROG_RED, 210)),
     );
 }
 
@@ -564,7 +679,7 @@ pub fn focus_ring(ui: &egui::Ui, p: &Painter, id: u64, rect: Rect, radius: f32, 
     p.rect_stroke(
         rect.expand(2.5),
         Rounding::same(radius + 2.5),
-        Stroke::new(3.0_f32, alpha(BLUE, (a as f32 * 0.28) as u8)),
+        Stroke::new(3.0_f32, alpha(ROG_RED, (a as f32 * 0.30) as u8)),
     );
     p.rect_stroke(
         rect,

@@ -3137,12 +3137,20 @@ impl App {
             // 动态背景：标题栏留一点半透明压暗，背景在标题后若隐若现
             p.rect_filled(rect, Rounding::ZERO, alpha(BG, 96));
         }
-        // 左侧 ROG 红竖条 + 标题 + 当前页面标签
-        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), egui::vec2(4.0, 22.0));
-        p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
+        // 左侧 ROG 双红斜杠（品牌标记）+ 标题 + 当前页面标签（红竖线 + 极简文字）
+        let bar_top = rect.top() + 16.5;
+        let bar_bot = rect.top() + 37.5;
+        p.line_segment(
+            [Pos2::new(rect.left() + 20.0, bar_top), Pos2::new(rect.left() + 15.0, bar_bot)],
+            Stroke::new(3.2_f32, ROG_RED),
+        );
+        p.line_segment(
+            [Pos2::new(rect.left() + 26.0, bar_top), Pos2::new(rect.left() + 21.0, bar_bot)],
+            Stroke::new(3.2_f32, alpha(ROG_RED, 135)),
+        );
         let title = "掌机拓展工具箱";
         p.text(
-            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Pos2::new(rect.left() + 34.0, rect.center().y),
             Align2::LEFT_CENTER,
             title,
             bold(15.5),
@@ -3154,46 +3162,50 @@ impl App {
             .x;
         let page_label = self.page.label();
         let page_lw = p
-            .layout_no_wrap(page_label.to_string(), prop(9.8), TEXT2)
+            .layout_no_wrap(page_label.to_string(), prop(10.0), TEXT2)
             .size()
             .x;
-        let chip_w = page_lw + 18.0;
-        let chip_h = 22.0;
-        let chip_left = rect.left() + 26.0 + title_w + 10.0;
-        let close_left = rect.right() - 14.0 - 40.0;
-        if chip_left + chip_w < close_left - 8.0 {
-            let chip = Rect::from_min_size(
-                Pos2::new(chip_left, rect.center().y - chip_h * 0.5),
-                egui::vec2(chip_w, chip_h),
+        let close_left = rect.right() - 14.0 - 36.0;
+        let tag_left = rect.left() + 34.0 + title_w + 14.0;
+        if tag_left + page_lw + 10.0 < close_left - 8.0 {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(tag_left, rect.center().y - 5.5), egui::vec2(2.0, 11.0)),
+                Rounding::same(1.0),
+                alpha(ROG_RED, 220),
             );
-            p.rect_filled(chip, Rounding::same(6.0), alpha(CARD2, 230));
-            p.rect(chip, Rounding::same(6.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(BORDER, 210)));
-            p.text(chip.center() + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, page_label, prop(9.8), TEXT2);
+            p.text(
+                Pos2::new(tag_left + 8.0, rect.center().y + 0.5),
+                Align2::LEFT_CENTER,
+                page_label,
+                prop(10.0),
+                TEXT2,
+            );
         }
 
-        // 右上关闭（收起面板到托盘）—— 40×40 触控热区
+        // 右上关闭（收起面板到托盘）—— 36×36 极简方形按钮
         let close = Rect::from_min_size(
-            Pos2::new(close_left, rect.top() + 7.0),
-            egui::vec2(40.0, 40.0),
+            Pos2::new(close_left, rect.top() + 9.0),
+            egui::vec2(36.0, 36.0),
         );
         let resp = ui.interact(close, Id::new(ids::PANEL_HIDE), Sense::click());
         let focused = self.nav.register(ids::PANEL_HIDE, close);
         let hovered = resp.hovered();
         let hover_t = anim_bool(ui.ctx(), Id::new("header_close_hover"), hovered, 0.10);
-        if hover_t > 0.01 {
-            p.rect_filled(close, Rounding::same(12.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
-            p.rect(
-                close,
-                Rounding::same(12.0),
-                Color32::TRANSPARENT,
-                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (160.0 * hover_t) as u8)),
-            );
-        }
+        let cfill = if theme::video_bg_active() { alpha(BG, 130) } else { CARD2 };
+        p.rect(
+            close,
+            Rounding::same(theme::RADIUS_CTRL),
+            mix(cfill, CARD_HOVER, hover_t),
+            Stroke::new(
+                1.0_f32,
+                mix(alpha(BORDER_LIGHT, 200), ROG_RED, 0.85 * hover_t),
+            ),
+        );
         draw_icon(
             &p,
             "close",
             close.center(),
-            7.4,
+            7.2,
             mix(TEXT2, TEXT, hover_t),
             2.0,
         );
@@ -3201,7 +3213,7 @@ impl App {
             self.nav.focus(ids::PANEL_HIDE);
             self.pending_actions.push(ids::PANEL_HIDE);
         }
-        focus_ring(ui, &p, ids::PANEL_HIDE, close, 12.0, focused);
+        focus_ring(ui, &p, ids::PANEL_HIDE, close, theme::RADIUS_CTRL, focused);
 
         // 底部细分隔线
         hairline(&p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 0.5);
@@ -3240,41 +3252,32 @@ impl App {
             let hovered = resp.hovered();
             let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", *id)), active, 0.16);
             let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
-            let bg_t = active_t.max(hover_t * 0.6);
-            if bg_t > 0.01 {
-                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.35) } else { CARD };
-                p.rect_filled(r, Rounding::same(12.0), mix(nav_bg(), target_bg, bg_t));
-                if active_t > 0.01 {
-                    p.rect(
-                        r,
-                        Rounding::same(12.0),
-                        Color32::TRANSPARENT,
-                        Stroke::new(1.0_f32, alpha(ROG_RED, (95.0 * active_t) as u8)),
-                    );
-                }
+            // 极简导航：选中不铺底色，仅顶部红色指示条 + 图标变红 + 文字提亮；悬停只给极淡底
+            if hover_t > 0.01 {
+                p.rect_filled(r, Rounding::same(theme::RADIUS_CTRL), alpha(CARD_HOVER, (120.0 * hover_t * (1.0 - active_t)) as u8));
             }
             if active_t > 0.01 {
-                let bw = 18.0 * (0.4 + 0.6 * active_t);
+                let bw = 20.0 * (0.45 + 0.55 * active_t);
                 let bar = Rect::from_min_size(
-                    Pos2::new(r.center().x - bw / 2.0, r.top() + 1.0),
-                    egui::vec2(bw, 2.6),
+                    Pos2::new(r.center().x - bw / 2.0, r.top() - top_pad + 0.5),
+                    egui::vec2(bw, 2.0),
                 );
-                p.rect_filled(bar, Rounding::same(1.3), alpha(ROG_RED, (255.0 * active_t) as u8));
+                p.rect_filled(bar, Rounding::same(1.0), alpha(ROG_RED, (255.0 * active_t) as u8));
             }
             let focus_t = if focused { 1.0 } else { 0.0 };
-            let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.55);
+            let text_t = active_t.max(hover_t * 0.70).max(focus_t * 0.55);
             let color = mix(TEXT3, TEXT, text_t);
-            let icon_color = mix(color, ROG_RED, active_t);
+            let icon_color = mix(mix(TEXT3, TEXT2, text_t), ROG_RED, active_t);
             draw_icon(
                 &p,
                 icon,
-                Pos2::new(r.center().x, r.top() + item_h * 0.36),
+                Pos2::new(r.center().x, r.top() + item_h * 0.35),
                 9.2,
                 icon_color,
                 1.85,
             );
             p.text(
-                Pos2::new(r.center().x, r.top() + item_h * 0.76),
+                Pos2::new(r.center().x, r.top() + item_h * 0.75),
                 Align2::CENTER_CENTER,
                 label,
                 if active { bold(10.0) } else { prop(10.0) },
@@ -3284,7 +3287,7 @@ impl App {
                 self.nav.focus(*id);
                 self.pending_actions.push(*id);
             }
-            focus_ring(ui, &p, *id, r, 12.0, focused);
+            focus_ring(ui, &p, *id, r, theme::RADIUS_CTRL, focused);
         }
     }
 
@@ -3329,7 +3332,7 @@ impl App {
                 alpha(RED, 200),
             )
         } else {
-            (TEXT, mix(CARD3, BLUE_BG, 0.45), alpha(BLUE, 170))
+            (TEXT, mix(CARD3, CARD2, 0.35), alpha(BORDER_LIGHT, 230))
         };
         let inner_w = (max_w - 58.0).max(80.0);
         let mut galley = p.layout(text.clone(), prop(11.2), fg, inner_w);
@@ -3346,13 +3349,13 @@ impl App {
             Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 12.0 - h + dy),
             egui::vec2(w, h),
         );
-        p.rect(r, Rounding::same(12.0), bg, Stroke::new(1.0_f32, border));
+        p.rect(r, Rounding::same(theme::RADIUS_CTRL + 2.0), bg, Stroke::new(1.0_f32, border));
         draw_icon(
             p,
             if error { "info" } else { "check" },
             Pos2::new(r.left() + 19.0, r.center().y),
             7.0,
-            if error { RED } else { BLUE },
+            if error { RED } else { GREEN },
             2.0,
         );
         p.galley(
