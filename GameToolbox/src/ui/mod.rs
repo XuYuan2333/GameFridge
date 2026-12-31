@@ -513,8 +513,6 @@ pub struct App {
     pub mem_used: u64,
     pub mem_total: u64,
     last_mem: Instant,
-    /// 动态背景视频（设置 → 界面主题选择「动态背景」时启用，收起面板自动停线程）
-    pub bg_video: crate::bgvideo::BgVideo,
     /// 当前主显示器刷新率（Hz）：用于生成锁帧预设挡位与限制最高锁帧值
     pub display_hz: u32,
     last_hz_check: Instant,
@@ -725,7 +723,6 @@ impl App {
             display_hz,
             last_hz_check: Instant::now(),
             last_ppp: ctx.pixels_per_point(),
-            bg_video: crate::bgvideo::BgVideo::new(),
             pending_dpi_reapply: false,
             updater: crate::updater::Updater::new(),
             save_store,
@@ -2953,9 +2950,6 @@ impl App {
                 if self.settings.theme != new_theme {
                     self.settings.theme = new_theme.to_string();
                     self.settings.save();
-                    // 切主题后立即按新状态启动 / 停止背景解码（无需等下一帧轮询）
-                    let want = self.settings.theme_video() && self.visible && !self.closing;
-                    self.bg_video.set_active(want);
                     self.toast(
                         if new_theme == "video" {
                             "已切换为动态背景"
@@ -3041,10 +3035,12 @@ impl App {
         self.freeze_rect = None;
         let full = ui.max_rect();
         let p = ui.painter().clone();
-        let video_bg = self.settings.theme_video() && self.bg_video.has_frame();
+        let video_bg = self.settings.theme_video();
         theme::set_video_bg_active(video_bg);
         if video_bg {
-            theme::panel_background_video(&p, full);
+            // 程序化极光背景：用 egui 时间驱动（面板隐藏时不渲染，自然暂停）
+            let t = ctx.input(|i| i.time) as f32;
+            theme::panel_background_animated(&p, full, t);
         } else {
             theme::panel_background(&p, full);
         }
@@ -3554,15 +3550,6 @@ fn key_to_vk(key: Key) -> Option<u32> {
 }
 
 impl App {
-    /// 当前可交给渲染器铺底的最新背景视频帧（仅动态主题且已出帧时）。
-    pub fn bg_frame(&self) -> Option<std::sync::Arc<crate::bgvideo::Frame>> {
-        if self.settings.theme_video() {
-            self.bg_video.frame()
-        } else {
-            None
-        }
-    }
-
     pub fn update(&mut self, ctx: &Context) {
         // 首次帧：把无边框窗口设成工具窗口；v4.8 起启动动画直接用主窗口渲染，
         // 先在屏外把窗口调成卡片尺寸并等一帧让 winit 处理 WM_SIZE，避免 150% 缩放时首帧错位。
@@ -3589,17 +3576,6 @@ impl App {
             } else {
                 self.splash_mode = false;
             }
-        }
-
-        // 0.5) 动态背景视频：仅面板展开（且不在启动动画 / 收起动画中）时解码；
-        // 收起、切回默认主题或退出启动动画前都会在这里立即停线程并释放帧缓存。
-        let want_bg = self.settings.theme_video()
-            && self.visible
-            && !self.closing
-            && !self.splash_mode;
-        self.bg_video.set_active(want_bg);
-        if let Some(err) = self.bg_video.poll_error() {
-            self.toast(format!("动态背景启动失败，继续使用默认背景：{}", err), true);
         }
 
         // 1) 异步结果 / 热键 / 托盘 / 手柄事件
@@ -3844,9 +3820,13 @@ impl App {
         } else {
             600
         };
-        // 动态背景播放中：按视频帧率（24fps ≈ 41.7ms）节流重绘，不做 60fps 空转
-        let delay = if self.bg_video.is_active() {
-            delay.min(40)
+        // 动态背景（程序化极光）播放中：约 12fps 节流重绘即可保持顺滑流动，CPU 占用极低
+        let delay = if self.settings.theme_video()
+            && self.visible
+            && !self.closing
+            && !self.splash_mode
+        {
+            delay.min(84)
         } else {
             delay
         };

@@ -36,6 +36,8 @@ pub const ACCENT_HI: Color32 = Color32::from_rgb(0x8C, 0xF5, 0xE8);
 pub const ACCENT_BG: Color32 = Color32::from_rgb(0x0B, 0x3A, 0x3B);
 pub const ACCENT2: Color32 = Color32::from_rgb(0x8F, 0x8C, 0xFF);
 pub const ACCENT2_BG: Color32 = Color32::from_rgb(0x1D, 0x1B, 0x4A);
+/// 极光粉：动态背景第三条光带 / 光晕的点缀色。
+pub const AURORA_PINK: Color32 = Color32::from_rgb(0xFF, 0x6F, 0xB5);
 
 pub const BLUE: Color32 = Color32::from_rgb(0x4F, 0xB3, 0xFF);
 pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x14, 0x3A, 0x63);
@@ -109,7 +111,7 @@ pub fn hgrad(p: &Painter, r: Rect, left: Color32, right: Color32) {
     p.add(Shape::mesh(mesh));
 }
 
-/// 动态背景（视频）是否正在显示：卡片 / 导航据此略微半透明，让背景透出来一点。
+/// 动态背景主题是否启用：卡片 / 导航据此略微半透明，让自绘极光背景透出来一点。
 static VIDEO_BG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_video_bg_active(on: bool) {
@@ -120,24 +122,116 @@ pub fn video_bg_active() -> bool {
     VIDEO_BG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 动态背景模式下的底层遮罩：视频已由渲染器铺在最底层，这里叠加半透明暗色 scrim
-/// + 极光色光晕 + 底部压暗，保证文字可读同时还能看到背景的流动。
-pub fn panel_background_video(p: &Painter, rect: Rect) {
+/// 动态主题背景「极光流」：纯程序化自绘，零纹理零帧缓冲，仅在 Painter 层提交十余个图元
+/// （1 条底色渐变 + 3 条起伏光带 + 3 组双层光晕 + 16 颗星点 + 1 条底部渐变压暗），
+/// 不分配任何大块内存、不做逐像素采样；配合约 12fps 节流重绘，CPU / 内存占用都极低。
+pub fn panel_background_animated(p: &Painter, rect: Rect, t: f32) {
     use egui::epaint::{Vertex, WHITE_UV};
-    // 整体暗色蒙版（约 50% 遮罩）：压住视频亮度保证文字可读，同时保留画面的流动感
-    p.rect_filled(rect, Rounding::ZERO, alpha(BG, 126));
-    // 顶部略亮一点，露出更多画面；底部渐变压暗衔接导航
+    let w = rect.width();
+    let h = rect.height();
+
+    // 1) 底色：深海蓝 → 墨夜蓝垂直渐变
+    vgrad(
+        p,
+        rect,
+        Color32::from_rgb(0x08, 0x16, 0x2C),
+        Color32::from_rgb(0x05, 0x08, 0x12),
+    );
+
+    // 2) 极光光带：三条缓慢起伏的半透明曲线，速度 / 相位 / 宽度各不相同
+    let ribbon = |y_base: f32,
+                   amp: f32,
+                   freq: f32,
+                   speed: f32,
+                   phase: f32,
+                   width: f32,
+                   color: Color32,
+                   alpha_v: u8| {
+        let n = 18usize;
+        let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let x = rect.left() - 14.0 + (w + 28.0) * (i as f32 / n as f32);
+            let y = rect.top()
+                + h * y_base
+                + amp * ((x * 0.010 + freq) + t * speed + phase).sin()
+                + amp * 0.45 * ((x * 0.021 - t * speed * 0.7 + phase * 2.0).cos());
+            pts.push(Pos2::new(x, y));
+        }
+        p.add(Shape::line(pts, Stroke::new(width, alpha(color, alpha_v))));
+    };
+    ribbon(0.28, 24.0, 0.30, 0.26, 0.0, 42.0, ACCENT, 13);
+    ribbon(0.40, 32.0, 1.15, 0.20, 1.3, 56.0, ACCENT2, 12);
+    ribbon(0.55, 26.0, 0.65, 0.16, 2.4, 48.0, AURORA_PINK, 7);
+
+    // 3) 三组缓慢漂移的双层光晕（外层大而淡、内层小而亮，纯色圆叠加零模糊）
+    let blob = |cx: f32, cy: f32, r: f32, color: Color32, a_out: u8, a_in: u8| {
+        let c = Pos2::new(rect.left() + w * cx, rect.top() + h * cy);
+        p.circle_filled(c, r, alpha(color, a_out));
+        p.circle_filled(c, r * 0.52, alpha(color, a_in));
+    };
+    blob(
+        0.80 + 0.09 * (t * 0.23).sin(),
+        0.15 + 0.05 * (t * 0.31).cos(),
+        215.0,
+        ACCENT,
+        22,
+        24,
+    );
+    blob(
+        0.04 + 0.08 * (t * 0.19 + 1.7).sin(),
+        0.47 + 0.07 * (t * 0.27 + 0.6).cos(),
+        205.0,
+        ACCENT2,
+        26,
+        24,
+    );
+    blob(
+        0.84 + 0.07 * (t * 0.21 + 3.1).cos(),
+        0.80 + 0.05 * (t * 0.33).sin(),
+        180.0,
+        AURORA_PINK,
+        13,
+        15,
+    );
+
+    // 4) 星点：固定位置 + 各自相位闪烁（16 个极小圆，忽略不计的开销）
+    const STARS: [(f32, f32, f32, f32); 16] = [
+        (0.12, 0.07, 1.1, 0.3),
+        (0.32, 0.12, 0.9, 1.9),
+        (0.55, 0.06, 1.3, 4.1),
+        (0.82, 0.10, 1.0, 2.7),
+        (0.92, 0.22, 1.2, 5.3),
+        (0.20, 0.24, 0.8, 3.4),
+        (0.63, 0.20, 1.0, 0.9),
+        (0.08, 0.38, 1.1, 4.8),
+        (0.90, 0.42, 0.9, 1.2),
+        (0.42, 0.34, 0.8, 5.9),
+        (0.72, 0.48, 1.0, 2.2),
+        (0.16, 0.62, 0.9, 0.1),
+        (0.50, 0.66, 1.1, 3.8),
+        (0.86, 0.68, 0.8, 1.5),
+        (0.30, 0.82, 1.0, 4.4),
+        (0.70, 0.88, 0.9, 2.9),
+    ];
+    for &(sx, sy, r, ph) in STARS.iter() {
+        let tw = 0.5 + 0.5 * (t * 0.9 + ph).sin();
+        let a = (46.0 + 118.0 * tw) as u8;
+        p.circle_filled(
+            Pos2::new(rect.left() + w * sx, rect.top() + h * sy),
+            r,
+            alpha(Color32::from_rgb(0xDC, 0xEE, 0xFF), a),
+        );
+    }
+
+    // 5) 底部渐变压暗，衔接悬浮导航坞
     let mut mesh = egui::Mesh::default();
-    let i0 = mesh.vertices.len() as u32;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: alpha(BG_TOP, 16) });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: alpha(BG_TOP, 16) });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: alpha(BG, 185) });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: alpha(BG, 185) });
-    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    let bh = 170.0_f32.min(h);
+    mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 205) });
+    mesh.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: alpha(BG, 205) });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     p.add(Shape::mesh(mesh));
-    // 顶部极光青 / 紫罗兰淡光，与默认主题保持同一套品牌语言
-    p.circle_filled(Pos2::new(rect.right() - 30.0, rect.top()), 190.0, alpha(ACCENT, 12));
-    p.circle_filled(Pos2::new(rect.left() + 10.0, rect.top() + 360.0), 170.0, alpha(ACCENT2, 12));
 }
 
 /// 提示条停留时长：错误信息更长（方便看清具体报错），成功/普通提示短一些。

@@ -1202,7 +1202,7 @@ impl App {
         // 不画顶部标题行：直接就是主体内容
         let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
 
-        // ---------- 界面主题：默认深色 / 动态背景（内嵌竖屏循环视频） ----------
+        // ---------- 界面主题：极光（静态）/ 动态背景（程序化自绘极光流） ----------
         let theme_card = Rect::from_min_size(body.min, egui::vec2(cw, THEME_H));
         panel_card(&p, theme_card, CARD2, BORDER);
         let gth = Rect::from_min_size(
@@ -1234,7 +1234,7 @@ impl App {
             let current_video = self.settings.theme_video();
             let opts: [(u64, &str, &str, bool, Color32, Color32, bool); 2] = [
                 (ids::SET_THEME_DEFAULT, "极光", "默认深色主题", !current_video, ACCENT, ACCENT_BG, false),
-                (ids::SET_THEME_VIDEO, "动态背景", "竖屏循环视频", current_video, ACCENT2, ACCENT2_BG, true),
+                (ids::SET_THEME_VIDEO, "动态背景", "自绘极光流动", current_video, ACCENT2, ACCENT2_BG, true),
             ];
             for (i, (tid, label, sub, selected, accent, accent_bg, is_video)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -1260,21 +1260,48 @@ impl App {
                 );
                 p.rect_filled(pv, Rounding::same(8.0), BG);
                 if *is_video {
-                    // 竖屏视频预览：紫红→冰蓝渐变 + 播放三角（对应实际视频的暗色霓虹质感）
-                    let top = Color32::from_rgb(0x3A, 0x20, 0x5C);
-                    let bot = Color32::from_rgb(0x12, 0x2A, 0x4C);
+                    // 动态背景缩略图：深蓝底 + 两条流动光带 + 青/紫/粉光晕 + 星点（对应程序化极光背景）
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
+                    let top = Color32::from_rgb(0x08, 0x16, 0x2C);
+                    let bot = Color32::from_rgb(0x05, 0x08, 0x12);
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: top });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    p.circle_filled(Pos2::new(pv.right() - 9.0, pv.top() + 11.0), 9.0, alpha(ACCENT, 70));
+                    p.circle_filled(Pos2::new(pv.right() - 5.0, pv.top() + 8.0), 14.0, alpha(ACCENT, 90));
+                    p.circle_filled(Pos2::new(pv.left() + 3.0, pv.bottom() - 10.0), 13.0, alpha(ACCENT2, 88));
+                    p.circle_filled(Pos2::new(pv.right() - 4.0, pv.bottom() - 4.0), 10.0, alpha(AURORA_PINK, 66));
+                    let pts1: Vec<Pos2> = (0..=5)
+                        .map(|i| {
+                            let f = i as f32 / 5.0;
+                            Pos2::new(
+                                pv.left() + pv.width() * f,
+                                pv.top() + pv.height() * (0.30 + 0.08 * (f * 5.2).sin()),
+                            )
+                        })
+                        .collect();
+                    p.add(egui::Shape::line(pts1, Stroke::new(5.5_f32, alpha(ACCENT, 120))));
+                    let pts2: Vec<Pos2> = (0..=5)
+                        .map(|i| {
+                            let f = i as f32 / 5.0;
+                            Pos2::new(
+                                pv.left() + pv.width() * f,
+                                pv.top() + pv.height() * (0.58 + 0.10 * (f * 4.3 + 1.2).sin()),
+                            )
+                        })
+                        .collect();
+                    p.add(egui::Shape::line(pts2, Stroke::new(6.5_f32, alpha(ACCENT2, 115))));
+                    for &(sx, sy) in &[(0.22f32, 0.14f32), (0.62, 0.10), (0.80, 0.36), (0.34, 0.44), (0.16, 0.72), (0.68, 0.82)] {
+                        p.circle_filled(
+                            Pos2::new(pv.left() + pv.width() * sx, pv.top() + pv.height() * sy),
+                            1.1,
+                            alpha(Color32::from_rgb(0xDC, 0xEE, 0xFF), 175),
+                        );
+                    }
                     p.rect_stroke(pv, Rounding::same(8.0), Stroke::new(1.0_f32, alpha(ACCENT2, 170)));
-                    p.circle_filled(pv.center(), 8.5, alpha(Color32::WHITE, 38));
-                    draw_icon(&p, "play", pv.center(), 5.4, Color32::from_rgb(0xF4, 0xF9, 0xFF), 1.8);
                 } else {
                     // 默认极光主题缩略图：深空渐变 + 青色/紫色光晕 + 卡片线条
                     let mut m = egui::Mesh::default();

@@ -100,13 +100,11 @@ impl Runner {
         let ppp = full_output.pixels_per_point;
         let primitives = self.ctx.tessellate(full_output.shapes, ppp);
         self.renderer.apply_deltas(&full_output.textures_delta);
-        // 动态背景：取最新一帧交给渲染器铺底（Arc 克隆，不长时间持锁）
-        let bg_frame = self.app.as_ref().and_then(|a| a.bg_frame());
         if !primitives.is_empty() {
             let size = window.inner_size();
             if size.width > 0 && size.height > 0 {
                 self.renderer
-                    .paint(self.hwnd, size.width, size.height, &primitives, ppp, bg_frame.as_deref());
+                    .paint(self.hwnd, size.width, size.height, &primitives, ppp);
             }
         }
         self.renderer.free_textures(&full_output.textures_delta.free);
