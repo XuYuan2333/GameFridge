@@ -18,7 +18,7 @@ const ACTION_BAR_H: f32 = 86.0;
 const CARD_H: f32 = 152.0;
 const CARD_GAP: f32 = 8.0;
 const COVER_H: f32 = 96.0;
-const MODAL_RESULTS_EXTRA_H: f32 = 144.0;
+const MODAL_RESULTS_EXTRA_H: f32 = 214.0;
 
 // 原生输入框 ID（全局唯一）：名称 / 游戏安装文件夹 / 本机存档文件夹
 const FIELD_NAME: u64 = 0x5F00_0001;
@@ -76,6 +76,12 @@ pub(crate) enum SaveBgMsg {
     Search {
         gen: u64,
         result: Result<Vec<cover::CoverItem>, String>,
+    },
+    /// 搜索结果预览图：后台下载并解码为 160×90 RGBA 后回传，不写封面缓存文件
+    Preview {
+        gen: u64,
+        index: usize,
+        result: Result<(usize, usize, Vec<u8>), String>,
     },
     Ai {
         gen: u64,
@@ -506,6 +512,7 @@ impl App {
         m.cover_note = "正在搜索封面（SteamGridDB / Steam）…".into();
         m.results_open = false;
         m.results.clear();
+        self.save_preview_tex.clear();
         let gen = m.gen;
         self.spawn_save_job(ctx, move || {
             let result = cover::search_covers(&name);
@@ -516,6 +523,8 @@ impl App {
     pub(super) fn poll_save_bg(&mut self, ctx: &Context) {
         let mut stale_cover: Option<String> = None;
         let mut clear_cover_tex: Vec<String> = Vec::new();
+        let mut new_previews: Option<Vec<(u64, usize, String, String)>> = None;
+        let mut ready_previews: Vec<(u64, usize, (usize, usize, Vec<u8>))> = Vec::new();
         while let Ok(msg) = self.save_bg_rx.try_recv() {
             if self.save_game_modal.is_none() {
                 // 弹窗已关闭：迟到的封面结果直接清理，避免遗留孤立封面文件
@@ -587,13 +596,29 @@ impl App {
                             m.cover_note = "没有搜索到相关游戏，请换个关键词或上传封面".into();
                         }
                         Ok(items) => {
-                            m.results = items.into_iter().take(3).collect();
+                            let chosen: Vec<cover::CoverItem> = items.into_iter().take(3).collect();
+                            new_previews = Some(
+                                chosen
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(j, it)| (gen, j, it.appid.clone(), it.image_url.clone()))
+                                    .collect(),
+                            );
+                            m.results = chosen;
                             m.results_open = true;
                             m.cover_note.clear();
                         }
                         Err(e) => {
                             m.cover_note = e;
                         }
+                    }
+                }
+                SaveBgMsg::Preview { gen, index, result } => {
+                    if gen != m.gen || !m.results_open || index >= m.results.len() {
+                        continue;
+                    }
+                    if let Ok(raw) = result {
+                        ready_previews.push((gen, index, raw));
                     }
                 }
                 SaveBgMsg::Ai { gen, result } => {
@@ -677,6 +702,40 @@ impl App {
         }
         for p in clear_cover_tex {
             self.save_cover_tex.remove(&p);
+        }
+        if let Some(jobs) = new_previews {
+            self.save_preview_tex = (0..jobs.len()).map(|_| None).collect();
+            for (gen, index, appid, url) in jobs {
+                self.spawn_save_job(ctx, move || {
+                    let result = if !appid.trim().is_empty() {
+                        cover::fetch_preview_by_appid(&appid)
+                    } else {
+                        cover::fetch_preview_by_url(&url)
+                    };
+                    SaveBgMsg::Preview { gen, index, result }
+                });
+            }
+        }
+        for (gen, index, (w, h, rgba)) in ready_previews {
+            let still_valid = self
+                .save_game_modal
+                .as_ref()
+                .map(|m| m.gen == gen && m.results_open && index < m.results.len())
+                .unwrap_or(false);
+            if !still_valid || w == 0 || h == 0 || rgba.len() != w * h * 4 {
+                continue;
+            }
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            let tex = ctx.load_texture(
+                format!("save_preview:{gen}:{index}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            if self.save_preview_tex.len() <= index {
+                self.save_preview_tex.resize(index + 1, None);
+            }
+            self.save_preview_tex[index] = Some(tex);
+            ctx.request_repaint();
         }
         if let Some(old) = stale_cover {
             let modal_uses = self
@@ -1144,6 +1203,7 @@ impl App {
     }
 
     pub(super) fn close_save_game_modal(&mut self, ctx: &Context) {
+        self.save_preview_tex.clear();
         self.native_input.blur();
         if let Some(m) = self.save_game_modal.take() {
             if !m.cover.trim().is_empty() {
@@ -1427,6 +1487,7 @@ impl App {
                             m.results_open = false;
                             m.results.clear();
                         }
+                        self.save_preview_tex.clear();
                         self.nav.focus(ids::SAVE_EDIT_COVER_SEARCH);
                         if let Some(mode) = mode {
                             self.launch_cover_job(ctx, mode);
@@ -2692,7 +2753,23 @@ impl App {
     }
 
     pub(super) fn draw_save_game_modal(&mut self, _ui: &mut Ui, ctx: &Context, area: Rect) {
+        if self.save_game_modal.is_none() {
+            if !self.save_preview_tex.is_empty() {
+                self.save_preview_tex.clear();
+            }
+            return;
+        }
+        if let Some(m) = self.save_game_modal.as_ref() {
+            if !m.results_open && !self.save_preview_tex.is_empty() {
+                self.save_preview_tex.clear();
+            }
+        }
         let Some(m) = self.save_game_modal.as_ref() else { return };
+        let preview_texs: Vec<Option<egui::TextureId>> = self
+            .save_preview_tex
+            .iter()
+            .map(|t| t.as_ref().map(|x| x.id()))
+            .collect();
         let gen = m.gen;
         let orig_name = m.name.clone();
         let orig_dir = m.game_dir.clone();
@@ -2999,31 +3076,78 @@ impl App {
                     if button(ui, &p, nav, ids::SAVE_EDIT_COVER_BACK, close_r, true, BtnKind::Ghost, None, "收起") {
                         clicks.push(ids::SAVE_EDIT_COVER_BACK);
                     }
+                    const RES_ROW_H: f32 = 56.0;
+                    const RES_GAP: f32 = 6.0;
                     for (j, item) in results.iter().enumerate() {
                         let rr = Rect::from_min_size(
-                            Pos2::new(inner_x, res_y + 24.0 + j as f32 * 36.0),
-                            egui::vec2(inner_w, 32.0),
+                            Pos2::new(inner_x, res_y + 24.0 + j as f32 * (RES_ROW_H + RES_GAP)),
+                            egui::vec2(inner_w, RES_ROW_H),
                         );
                         let rid = ids::save_cover_result_id(j);
                         let resp = ui.interact(rr, Id::new(rid), Sense::click());
                         let focused = nav.register(rid, rr);
                         let hovered = resp.hovered();
                         let hover_t = anim_bool(ui.ctx(), Id::new(("save_cover_res_hover", rid)), hovered, 0.10);
-                        p.rect(rr, Rounding::same(8.0), mix(CARD2, CARD_HOVER, hover_t), Stroke::new(1.0_f32, BORDER));
+                        let sel_t = anim_bool(ui.ctx(), Id::new(("save_cover_res_focus", rid)), focused, 0.12);
+                        let border = mix(mix(BORDER, BORDER_LIGHT, hover_t), BLUE, 0.8 * sel_t);
+                        p.rect(
+                            rr,
+                            Rounding::same(10.0),
+                            mix(CARD2, CARD_HOVER, hover_t),
+                            Stroke::new(1.0_f32, border),
+                        );
+                        // 16:9 封面预览缩略图（80×45）
+                        let th = Rect::from_min_size(
+                            Pos2::new(rr.left() + 6.0, rr.center().y - 22.5),
+                            egui::vec2(80.0, 45.0),
+                        );
+                        p.rect_filled(th, Rounding::same(6.0), CARD3);
+                        if let Some(Some(tid)) = preview_texs.get(j) {
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            let clipped_p = p.with_clip_rect(th.intersect(rr));
+                            clipped_p.image(*tid, th, uv, Color32::WHITE);
+                        } else {
+                            draw_icon(&p, "image", th.center(), 8.0, alpha(TEXT3, 170), 1.5);
+                        }
+                        p.rect_stroke(th, Rounding::same(6.0), Stroke::new(1.0_f32, alpha(BORDER, 220)));
+                        let tx = th.right() + 10.0;
+                        let max_w = (rr.right() - 24.0 - tx).max(40.0);
                         text_elided(
                             &p,
-                            Pos2::new(rr.left() + 10.0, rr.center().y),
+                            Pos2::new(tx, rr.center().y - 9.0),
                             Align2::LEFT_CENTER,
-                            &item.display_label(),
-                            prop(11.5),
+                            &item.name,
+                            bold(11.2),
                             TEXT,
-                            rr.width() - 20.0,
+                            max_w,
+                        );
+                        let src = if item.source.trim().is_empty() {
+                            "网络"
+                        } else {
+                            item.source.as_str()
+                        };
+                        text_elided(
+                            &p,
+                            Pos2::new(tx, rr.center().y + 10.0),
+                            Align2::LEFT_CENTER,
+                            src,
+                            prop(9.2),
+                            TEXT3,
+                            max_w,
+                        );
+                        draw_icon(
+                            &p,
+                            "chevron_right",
+                            Pos2::new(rr.right() - 13.0, rr.center().y),
+                            4.4,
+                            alpha(TEXT3, 200),
+                            1.5,
                         );
                         if resp.clicked() {
                             nav.focus(rid);
                             clicks.push(rid);
                         }
-                        focus_ring(ui, &p, rid, rr, 8.0, focused);
+                        focus_ring(ui, &p, rid, rr, 10.0, focused);
                     }
                 }
 

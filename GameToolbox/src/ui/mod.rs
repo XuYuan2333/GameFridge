@@ -533,6 +533,8 @@ pub struct App {
     pub save_game_modal: Option<save_page::SaveGameModal>,
     /// 封面纹理缓存（key = 本地 .rgba 缓存路径；None = 解码失败占位）
     pub save_cover_tex: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// 封面搜索结果预览图纹理（与弹窗 results 下标一一对应，160×90 RGBA）
+    pub save_preview_tex: Vec<Option<egui::TextureHandle>>,
     /// 封面 / 搜索 / 自动识别存档位置 后台任务通道
     pub save_bg_tx: mpsc::Sender<save_page::SaveBgMsg>,
     pub save_bg_rx: mpsc::Receiver<save_page::SaveBgMsg>,
@@ -737,6 +739,7 @@ impl App {
             save_selected: None,
             save_game_modal: None,
             save_cover_tex: std::collections::HashMap::new(),
+            save_preview_tex: Vec::new(),
             save_bg_tx,
             save_bg_rx,
             save_bg_seq: 0,
@@ -3827,13 +3830,13 @@ impl App {
         } else {
             600
         };
-        // 动态背景（程序化自绘）播放中：约 12fps 节流重绘即可保持顺滑流动，CPU 占用极低
+        // 动态背景（程序化自绘「赤红流光」）播放中：约 22fps 刷新，动画本身是 12 秒慢速循环且逐帧绘制量很小
         let delay = if self.settings.theme_video()
             && self.visible
             && !self.closing
             && !self.splash_mode
         {
-            delay.min(84)
+            delay.min(45)
         } else {
             delay
         };

@@ -186,14 +186,32 @@ pub fn save_cover_bytes(bytes: &[u8]) -> Result<String, String> {
     decode_bytes_to_cache(bytes)
 }
 
+/// 只解码并缩略为 160×90 RGBA 像素、不写入缓存（用于搜索结果预览图）。
 #[cfg(windows)]
-fn decode_bytes_to_cache(bytes: &[u8]) -> Result<String, String> {
+fn decode_bytes_to_raw(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if bytes.len() < 64 {
+        return Err("图片文件为空或已损坏".into());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("图片文件过大".into());
+    }
     let (w, h, mut buf) = decode_stream_rgba(bytes, 16384)?;
     let out = box_downscale(&buf, w, h);
     buf.clear();
     if !out.iter().any(|&b| b != 0) {
         return Err("图片解码后为空，无法生成封面".into());
     }
+    Ok((COVER_W as usize, COVER_H as usize, out))
+}
+
+#[cfg(not(windows))]
+fn decode_bytes_to_raw(_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    Err("当前系统不支持本地图片解码".into())
+}
+
+#[cfg(windows)]
+fn decode_bytes_to_cache(bytes: &[u8]) -> Result<String, String> {
+    let (_, _, out) = decode_bytes_to_raw(bytes)?;
     let path = write_raw_cache(&out)?;
     // 写完立即回读校验，确保返回给界面的路径一定能被封面纹理加载。
     load_cover_raw(&path)?;
@@ -1317,7 +1335,8 @@ pub fn fetch_cover_by_url(url: &str) -> Result<String, String> {
     save_cover_bytes(&bytes)
 }
 
-fn download_cover_for_appid(appid: &str) -> Result<String, String> {
+/// 按 Steam AppID 拉取封面图片字节（Steam CDN 头图优先，商店 appdetails 兜底）。
+fn download_appid_image_bytes(appid: &str) -> Result<Vec<u8>, String> {
     if appid.is_empty() || !appid.bytes().all(|b| b.is_ascii_digit()) {
         return Err("游戏 ID 无效".into());
     }
@@ -1342,10 +1361,8 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
         ),
     ] {
         match native::http_get_bytes(&url, 3 * 1024 * 1024, 6500) {
-            Ok(bytes) => match save_cover_bytes(&bytes) {
-                Ok(path) => return Ok(path),
-                Err(e) => last = e,
-            },
+            Ok(bytes) if bytes.len() >= 64 => return Ok(bytes),
+            Ok(_) => last = "封面文件为空".to_string(),
             Err(e) => last = e,
         }
     }
@@ -1378,14 +1395,46 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
     }
     for url in &urls {
         match native::http_get_bytes(url, 3 * 1024 * 1024, 6500) {
-            Ok(bytes) => match save_cover_bytes(&bytes) {
-                Ok(path) => return Ok(path),
-                Err(e) => last = e,
-            },
+            Ok(bytes) if bytes.len() >= 64 => return Ok(bytes),
+            Ok(_) => last = "封面文件为空".to_string(),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+fn download_cover_for_appid(appid: &str) -> Result<String, String> {
+    let bytes = download_appid_image_bytes(appid)?;
+    save_cover_bytes(&bytes)
+}
+
+/// 搜索结果预览：按图片直链下载并解码成 160×90 RGBA（不落缓存文件）。
+pub fn fetch_preview_by_url(url: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("封面地址无效".into());
+    }
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "image/jpeg,image/png,image/bmp,image/*;q=0.8,*/*;q=0.5"),
+    ];
+    let (status, bytes) = native::http_get_text_with_headers(
+        u,
+        &headers,
+        MAX_IMAGE_BYTES + 4096,
+        9000,
+    )
+    .map_err(|e| format!("封面预览下载失败：{e}"))?;
+    if status != 200 {
+        return Err(format!("封面预览下载失败（HTTP {}）", status));
+    }
+    decode_bytes_to_raw(&bytes)
+}
+
+/// 搜索结果预览：Steam AppID 来源下载头图并解码成 160×90 RGBA（不落缓存文件）。
+pub fn fetch_preview_by_appid(appid: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let bytes = download_appid_image_bytes(appid.trim())?;
+    decode_bytes_to_raw(&bytes)
 }
 
 fn first_existing_cover(urls: &[String]) -> Result<String, String> {

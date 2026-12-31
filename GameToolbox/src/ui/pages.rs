@@ -1205,7 +1205,7 @@ impl App {
             let current_video = self.settings.theme_video();
             let opts: [(u64, &str, &str, bool, Color32, Color32, bool); 2] = [
                 (ids::SET_THEME_DEFAULT, "默认", "经典红黑", !current_video, BLUE, BLUE_BG, false),
-                (ids::SET_THEME_VIDEO, "动态背景", "轨道能量环", current_video, ROG_RED, ROG_RED_BG, true),
+                (ids::SET_THEME_VIDEO, "动态背景", "赤红流光", current_video, ROG_RED, ROG_RED_BG, true),
             ];
             for (i, (tid, label, sub, selected, accent, accent_bg, is_video)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -1231,9 +1231,9 @@ impl App {
                 );
                 p.rect_filled(pv, Rounding::same(7.0), BG);
                 if *is_video {
-                    // 动态背景预览：深空底 + 蓝紫椭圆轨道 + 橙红能量核（对应「轨道能量环」）
-                    let top = Color32::from_rgb(0x0C, 0x09, 0x18);
-                    let bot = Color32::from_rgb(0x03, 0x03, 0x08);
+                    // 动态背景预览：深黑底 + 红色斜向光带 + 细线红色 HUD 轨道（对应「赤红流光」）
+                    let top = Color32::from_rgb(0x0C, 0x0D, 0x14);
+                    let bot = Color32::from_rgb(0x05, 0x06, 0x0A);
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
@@ -1242,27 +1242,37 @@ impl App {
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    let pc = Pos2::new(pv.center().x, pv.top() + pv.height() * 0.58);
+                    // 红色柔光带（斜向）
+                    let clip_p = p.with_clip_rect(pv);
+                    let c = pv.center();
+                    let aw = pv.width() * 0.55;
+                    clip_p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(c.x - aw, c.y + 18.0),
+                            Pos2::new(c.x - aw + 12.0, c.y + 18.0),
+                            Pos2::new(c.x + aw + 12.0, c.y - 18.0),
+                            Pos2::new(c.x + aw, c.y - 18.0),
+                        ],
+                        alpha(ROG_RED, 34),
+                        Stroke::NONE,
+                    ));
+                    // 细线 HUD 轨道 + 亮弧点
+                    let rc = Pos2::new(pv.center().x, pv.top() + pv.height() * 0.46);
                     let ring = |a: f32, b: f32, rot: f32, col: Color32, w: f32| -> egui::Shape {
-                        let mut pts = Vec::with_capacity(25);
-                        for j in 0..=24 {
-                            let phi = j as f32 / 24.0 * std::f32::consts::TAU;
+                        let mut pts = Vec::with_capacity(21);
+                        for j in 0..=20 {
+                            let phi = j as f32 / 20.0 * std::f32::consts::TAU;
                             let (cp, sp) = phi.sin_cos();
                             let (x, y) = (a * cp, b * sp);
                             let (cr, sr) = rot.sin_cos();
-                            pts.push(Pos2::new(pc.x + x * cr - y * sr, pc.y + x * sr + y * cr));
+                            pts.push(Pos2::new(rc.x + x * cr - y * sr, rc.y + x * sr + y * cr));
                         }
                         egui::Shape::line(pts, Stroke::new(w, col))
                     };
-                    p.add(ring(17.0, 7.0, -0.45, alpha(Color32::from_rgb(0x8E, 0x7B, 0xFF), 215), 1.2));
-                    p.add(ring(14.0, 4.6, 0.55, alpha(Color32::from_rgb(0x6F, 0xE8, 0xFF), 225), 1.2));
-                    p.add(ring(11.0, 5.4, -1.0, alpha(Color32::from_rgb(0xFF, 0x7A, 0xD9), 210), 1.1));
-                    p.add(ring(7.0, 2.6, -0.45, alpha(Color32::from_rgb(0xFF, 0x56, 0x34), 220), 2.2));
-                    p.circle_filled(pc, 5.2, alpha(Color32::from_rgb(0xFF, 0x45, 0x28), 110));
-                    p.circle_filled(pc, 2.4, alpha(Color32::from_rgb(0xFF, 0xD8, 0xB0), 245));
-                    p.circle_filled(Pos2::new(pv.left() + 6.0, pv.top() + 7.0), 0.9, alpha(Color32::WHITE, 190));
-                    p.circle_filled(Pos2::new(pv.right() - 7.0, pv.top() + 13.0), 0.8, alpha(Color32::WHITE, 150));
-                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.bottom() - 8.0), 0.7, alpha(Color32::WHITE, 130));
+                    clip_p.add(ring(16.0, 5.8, -0.42, alpha(Color32::from_rgb(0xFF, 0x4D, 0x5E), 165), 1.0));
+                    clip_p.add(ring(10.5, 4.2, 0.55, alpha(Color32::from_rgb(0x5E, 0xA8, 0xFF), 130), 0.9));
+                    clip_p.circle_filled(Pos2::new(rc.x + 11.0, rc.y - 3.0), 1.7, alpha(Color32::from_rgb(0xFF, 0xE4, 0xDC), 235));
+                    clip_p.circle_filled(Pos2::new(rc.x - 7.0, rc.y + 3.4), 1.2, alpha(Color32::from_rgb(0xC6, 0xE4, 0xFF), 210));
                     p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(ROG_RED, 150)));
                 } else {
                     let top = mix(BG_TOP, BLUE, 0.10);

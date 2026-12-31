@@ -1,9 +1,9 @@
 {
-  "version": "0.29.0",
+  "version": "0.30.0",
   "asset": "GameToolbox.exe",
-  "sha256": "80234414dd831c8a8e8340977b3d44a1cd5cbeb3036a4f3da05e93941a9fa3ec",
-  "size": 4940288,
-  "tag": "v0.29.0",
-  "notes": "云存档压缩包传输 + 进度显示：上传前自动把存档打包成单个 ZIP（deflate 压缩，清单 v2），只传一个文件大幅减少 API 调用；下载时拉取 ZIP、校验 SHA-256 后自动解压恢复文件并逐文件校验，兼容旧版逐文件快照；存档卡片与底部操作栏新增实时进度条（阶段 + 百分比 + 已传输/总大小）。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.29.0"
+  "sha256": "9959ddfe543413ab33c8df670fb5289b61f1701c570bc58c7a61856fad4b3478",
+  "size": 4951552,
+  "tag": "v0.30.0",
+  "notes": "封面搜索预览图：搜索封面结果改为带 16:9 缩略预览图的卡片列表（80×45 预览 + 名称 + 来源），后台下载解码为 160×90 RGBA，不落缓存文件。动态背景重做为红黑科技极简「赤红流光」：深黑渐变 + 极淡网格 + 红/蓝斜向柔光带 + 窄亮扫光 + 两圈细线 HUD 轨道与运行亮弧 + 余烬上浮，12 秒无缝循环，逐帧绘制量大幅减少，刷新间隔 84ms→45ms 更顺滑。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.30.0"
 }
