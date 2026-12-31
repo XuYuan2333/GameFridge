@@ -513,6 +513,7 @@ pub struct App {
     pub mem_used: u64,
     pub mem_total: u64,
     last_mem: Instant,
+    /// 动态背景视频（设置 → 界面主题选择「动态背景」时启用，收起面板自动停线程）
     /// 当前主显示器刷新率（Hz）：用于生成锁帧预设挡位与限制最高锁帧值
     pub display_hz: u32,
     last_hz_check: Instant,
@@ -1126,7 +1127,7 @@ impl App {
             self.splash_window_ready = true;
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(0x07, 0x0B, 0x14)))
+            .frame(egui::Frame::none().fill(Color32::from_rgb(0x0A, 0x0B, 0x0E)))
             .show(ctx, |ui| {
                 splash_view::draw(ui, t_ms);
             });
@@ -3038,45 +3039,42 @@ impl App {
         let video_bg = self.settings.theme_video();
         theme::set_video_bg_active(video_bg);
         if video_bg {
-            // 程序化极光背景：用 egui 时间驱动（面板隐藏时不渲染，自然暂停）
+            // 程序化自绘动态背景：用 egui 时间驱动（面板隐藏时不渲染，自然暂停）
             let t = ctx.input(|i| i.time) as f32;
             theme::panel_background_animated(&p, full, t);
         } else {
             theme::panel_background(&p, full);
         }
 
-        let header_h = 58.0;
-        // 7 个标签单排等宽：比两排省高度，把空间让给内容区（底部为悬浮玻璃导航坞，视觉留白靠内缩）
-        let nav_h = 66.0;
+        let header_h = 54.0;
+        // 7 个标签单排等宽：比两排省 38px 高度，把空间让给内容区
+        let nav_h = 62.0;
         let header = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + header_h));
         let nav_rect = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - nav_h), full.max);
         let content = Rect::from_min_max(
-            Pos2::new(full.left() + 14.0, header.bottom() + 6.0),
-            Pos2::new(full.right() - 14.0, nav_rect.top() - 6.0),
+            Pos2::new(full.left() + 14.0, header.bottom() + 10.0),
+            Pos2::new(full.right() - 14.0, nav_rect.top() - 8.0),
         );
 
         self.draw_header(ui, ctx, header);
 
         // 页面切换：轻量横向滑入（约 0.16s，纯坐标偏移，不额外分配纹理）
         let mut page_dx = 0.0;
-        let mut page_dy = 0.0;
         if let Some((start, dir)) = self.page_slide {
-            let t = (start.elapsed().as_secs_f32() / 0.18).min(1.0);
+            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.0);
             if t >= 1.0 {
                 self.page_slide = None;
             } else {
-                let k = 1.0 - ease_out_cubic(t);
-                page_dx = dir * k * 10.0;
-                page_dy = k * 14.0;
+                page_dx = dir * (1.0 - ease_out_cubic(t)) * 18.0;
                 ctx.request_repaint_after(Duration::from_millis(15));
             }
         }
-        let page_area = if page_dx.abs() > 0.05 || page_dy.abs() > 0.05 {
-            content.translate(egui::vec2(page_dx, page_dy))
+        let page_area = if page_dx.abs() > 0.05 {
+            content.translate(egui::vec2(page_dx, 0.0))
         } else {
             content
         };
-        if page_dx.abs() > 0.05 || page_dy.abs() > 0.05 {
+        if page_dx.abs() > 0.05 {
             ui.set_clip_rect(content);
         }
         match self.page {
@@ -3133,92 +3131,92 @@ impl App {
             || self.vk_modal.is_some()
     }
 
-    fn draw_header(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
+    fn draw_header(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
         if theme::video_bg_active() {
-            // 动态背景：标题区留一点半透明压暗，背景在标题后若隐若现
-            p.rect_filled(rect, Rounding::ZERO, alpha(BG, 88));
+            // 动态背景：标题栏留一点半透明压暗，背景在标题后若隐若现
+            p.rect_filled(rect, Rounding::ZERO, alpha(BG, 96));
         }
-        // 左侧品牌徽标：极光青圆角方块 + 深色闪电，右上角一枚紫罗兰小点
-        let mark = Rect::from_min_size(
-            Pos2::new(rect.left() + 14.0, rect.center().y - 17.0),
-            egui::vec2(34.0, 34.0),
-        );
-        p.rect_filled(mark, Rounding::same(11.0), ACCENT);
-        p.line_segment(
-            [Pos2::new(mark.left() + 10.0, mark.top() + 1.0), Pos2::new(mark.right() - 10.0, mark.top() + 1.0)],
-            Stroke::new(1.0_f32, alpha(Color32::WHITE, 90)),
-        );
-        draw_icon(&p, "bolt", mark.center(), 9.6, Color32::from_rgb(0x04, 0x14, 0x13), 1.7);
-        p.circle_filled(Pos2::new(mark.right() - 2.0, mark.top() + 2.0), 4.2, ACCENT2);
-        p.circle_filled(Pos2::new(mark.right() - 2.0, mark.top() + 2.0), 2.2, ACCENT2);
-        p.circle_stroke(Pos2::new(mark.right() - 2.0, mark.top() + 2.0), 4.2, Stroke::new(1.4_f32, BG));
-
-        // 标题（两行）：主标题 + 当前页面（极光青小圆点 + 页面名）
-        let tx = mark.right() + 10.0;
+        // 左侧 ROG 红竖条 + 标题 + 当前页面标签
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), egui::vec2(4.0, 22.0));
+        p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
+        let title = "掌机拓展工具箱";
         p.text(
-            Pos2::new(tx, rect.center().y - 9.0),
+            Pos2::new(rect.left() + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
-            "掌机拓展工具箱",
-            bold(14.0),
+            title,
+            bold(15.5),
             TEXT,
         );
+        let title_w = p
+            .layout_no_wrap(title.to_string(), bold(15.5), TEXT)
+            .size()
+            .x;
         let page_label = self.page.label();
-        p.circle_filled(Pos2::new(tx + 3.5, rect.center().y + 10.0), 2.6, ACCENT);
-        p.text(
-            Pos2::new(tx + 11.0, rect.center().y + 10.0),
-            Align2::LEFT_CENTER,
-            page_label,
-            bold(9.6),
-            ACCENT_HI,
-        );
+        let page_lw = p
+            .layout_no_wrap(page_label.to_string(), prop(9.8), TEXT2)
+            .size()
+            .x;
+        let chip_w = page_lw + 18.0;
+        let chip_h = 22.0;
+        let chip_left = rect.left() + 26.0 + title_w + 10.0;
+        let close_left = rect.right() - 14.0 - 40.0;
+        if chip_left + chip_w < close_left - 8.0 {
+            let chip = Rect::from_min_size(
+                Pos2::new(chip_left, rect.center().y - chip_h * 0.5),
+                egui::vec2(chip_w, chip_h),
+            );
+            p.rect_filled(chip, Rounding::same(6.0), alpha(CARD2, 230));
+            p.rect(chip, Rounding::same(6.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(BORDER, 210)));
+            p.text(chip.center() + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, page_label, prop(9.8), TEXT2);
+        }
 
-        // 右上关闭（收起面板到托盘）—— 圆形玻璃按钮 36×36，热区 40×40
-        let close_btn = Rect::from_center_size(
-            Pos2::new(rect.right() - 30.0, rect.center().y),
-            egui::vec2(36.0, 36.0),
+        // 右上关闭（收起面板到托盘）—— 40×40 触控热区
+        let close = Rect::from_min_size(
+            Pos2::new(close_left, rect.top() + 7.0),
+            egui::vec2(40.0, 40.0),
         );
-        let close = close_btn.expand(2.0);
         let resp = ui.interact(close, Id::new(ids::PANEL_HIDE), Sense::click());
         let focused = self.nav.register(ids::PANEL_HIDE, close);
         let hovered = resp.hovered();
         let hover_t = anim_bool(ui.ctx(), Id::new("header_close_hover"), hovered, 0.10);
-        let btn_fill = mix(alpha(CARD2, 210), alpha(ACCENT_BG, 235), hover_t);
-        let btn_border = mix(alpha(BORDER_LIGHT, 130), alpha(ACCENT, 190), hover_t);
-        p.rect(close_btn, Rounding::same(18.0), btn_fill, Stroke::new(1.0_f32, btn_border));
+        if hover_t > 0.01 {
+            p.rect_filled(close, Rounding::same(12.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
+            p.rect(
+                close,
+                Rounding::same(12.0),
+                Color32::TRANSPARENT,
+                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (160.0 * hover_t) as u8)),
+            );
+        }
         draw_icon(
             &p,
             "close",
-            close_btn.center(),
-            6.6,
-            mix(TEXT2, ACCENT_HI, hover_t),
+            close.center(),
+            7.4,
+            mix(TEXT2, TEXT, hover_t),
             2.0,
         );
         if resp.clicked() {
             self.nav.focus(ids::PANEL_HIDE);
             self.pending_actions.push(ids::PANEL_HIDE);
         }
-        focus_ring(ui, &p, ids::PANEL_HIDE, close, 18.0, focused);
+        focus_ring(ui, &p, ids::PANEL_HIDE, close, 12.0, focused);
+
+        // 底部细分隔线
+        hairline(&p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 0.5);
+        let _ = ctx;
     }
 
-    fn draw_bottom_nav(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
+    fn draw_bottom_nav(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
         let video = theme::video_bg_active();
-        // 悬浮式玻璃导航坞：两侧与底部内缩，大圆角胶囊；上方留出背景透气的空隙
-        let dock = rect.shrink2(egui::vec2(10.0, 8.0));
-        let dock_r = dock.height() * 0.5;
-        // 1px 底部投影 + 玻璃底 + 描边
-        p.rect_filled(dock.translate(egui::vec2(0.0, 1.6)), Rounding::same(dock_r), alpha(Color32::from_rgb(1, 3, 8), 150));
-        let fill = if video { alpha(nav_bg(), 224) } else { alpha(nav_bg(), 246) };
-        p.rect(dock, Rounding::same(dock_r), fill, Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 120)));
-        p.line_segment(
-            [
-                Pos2::new(dock.left() + dock_r, dock.top() + 0.8),
-                Pos2::new(dock.right() - dock_r, dock.top() + 0.8),
-            ],
-            Stroke::new(1.0_f32, alpha(Color32::WHITE, 12)),
+        p.rect_filled(
+            rect,
+            Rounding::ZERO,
+            if video { alpha(nav_bg(), 214) } else { nav_bg() },
         );
-
+        hairline(&p, rect.left(), rect.right(), rect.top());
         let items: [(u64, &str, &str, Page); 7] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
@@ -3228,27 +3226,12 @@ impl App {
             (ids::NAV_SAVE, "sync", "存档", Page::SaveSync),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let inner = dock.shrink2(egui::vec2(4.0, 4.0));
-        let cell_w = inner.width() / items.len() as f32;
-        let item_h = inner.height();
-
-        // 滑动高亮胶囊：页面切换时在标签间平滑滑动（0.18s），比逐项淡入淡出更有「系统级」质感
-        let idx_now = self.page.index() as f32;
-        let slide_x = if animations_enabled() {
-            ctx.animate_value_with_time(Id::new("nav_dock_slide"), idx_now, 0.18)
-        } else {
-            idx_now
-        };
-        let pill = Rect::from_min_size(
-            Pos2::new(inner.left() + slide_x * cell_w + 2.0, inner.top()),
-            egui::vec2(cell_w - 4.0, item_h),
-        );
-        p.rect_filled(pill, Rounding::same(18.0), alpha(ACCENT, 30));
-        p.rect(pill, Rounding::same(18.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(ACCENT, 120)));
-
+        let cell_w = rect.width() / items.len() as f32;
+        let top_pad = 5.0_f32;
+        let item_h = rect.height() - top_pad * 2.0;
         for (i, (id, icon, label, page)) in items.iter().enumerate() {
             let r = Rect::from_min_size(
-                Pos2::new(inner.left() + i as f32 * cell_w + 2.0, inner.top()),
+                Pos2::new(rect.left() + i as f32 * cell_w + 2.0, rect.top() + top_pad),
                 egui::vec2(cell_w - 4.0, item_h),
             );
             let resp = ui.interact(r, Id::new(*id), Sense::click());
@@ -3257,24 +3240,41 @@ impl App {
             let hovered = resp.hovered();
             let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", *id)), active, 0.16);
             let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
+            let bg_t = active_t.max(hover_t * 0.6);
+            if bg_t > 0.01 {
+                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.35) } else { CARD };
+                p.rect_filled(r, Rounding::same(12.0), mix(nav_bg(), target_bg, bg_t));
+                if active_t > 0.01 {
+                    p.rect(
+                        r,
+                        Rounding::same(12.0),
+                        Color32::TRANSPARENT,
+                        Stroke::new(1.0_f32, alpha(ROG_RED, (95.0 * active_t) as u8)),
+                    );
+                }
+            }
+            if active_t > 0.01 {
+                let bw = 18.0 * (0.4 + 0.6 * active_t);
+                let bar = Rect::from_min_size(
+                    Pos2::new(r.center().x - bw / 2.0, r.top() + 1.0),
+                    egui::vec2(bw, 2.6),
+                );
+                p.rect_filled(bar, Rounding::same(1.3), alpha(ROG_RED, (255.0 * active_t) as u8));
+            }
             let focus_t = if focused { 1.0 } else { 0.0 };
             let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.55);
-            let color = mix(mix(TEXT3, TEXT2, text_t), ACCENT_HI, active_t);
-            let icon_color = mix(color, ACCENT_HI, active_t * 0.6);
-            let icon_c = Pos2::new(r.center().x, r.top() + item_h * 0.36);
-            if active_t > 0.01 {
-                p.circle_filled(icon_c, 12.5, alpha(ACCENT, (34.0 * active_t) as u8));
-            }
+            let color = mix(TEXT3, TEXT, text_t);
+            let icon_color = mix(color, ROG_RED, active_t);
             draw_icon(
                 &p,
                 icon,
-                icon_c,
-                if active { 9.4 } else { 9.0 },
+                Pos2::new(r.center().x, r.top() + item_h * 0.36),
+                9.2,
                 icon_color,
-                if active { 2.05 } else { 1.8 },
+                1.85,
             );
             p.text(
-                Pos2::new(r.center().x, r.top() + item_h * 0.77),
+                Pos2::new(r.center().x, r.top() + item_h * 0.76),
                 Align2::CENTER_CENTER,
                 label,
                 if active { bold(10.0) } else { prop(10.0) },
@@ -3284,7 +3284,7 @@ impl App {
                 self.nav.focus(*id);
                 self.pending_actions.push(*id);
             }
-            focus_ring(ui, &p, *id, r, 18.0, focused);
+            focus_ring(ui, &p, *id, r, 12.0, focused);
         }
     }
 
@@ -3329,7 +3329,7 @@ impl App {
                 alpha(RED, 200),
             )
         } else {
-            (TEXT, mix(CARD2, ACCENT_BG, 0.62), alpha(ACCENT, 175))
+            (TEXT, mix(CARD3, BLUE_BG, 0.45), alpha(BLUE, 170))
         };
         let inner_w = (max_w - 58.0).max(80.0);
         let mut galley = p.layout(text.clone(), prop(11.2), fg, inner_w);
@@ -3346,15 +3346,13 @@ impl App {
             Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 12.0 - h + dy),
             egui::vec2(w, h),
         );
-        p.rect(r, Rounding::same(18.0), bg, Stroke::new(1.0_f32, border));
-        let badge = Pos2::new(r.left() + 21.0, r.center().y);
-        p.circle_filled(badge, 10.0, alpha(if error { RED } else { ACCENT }, 42));
+        p.rect(r, Rounding::same(12.0), bg, Stroke::new(1.0_f32, border));
         draw_icon(
             p,
             if error { "info" } else { "check" },
-            badge,
-            6.2,
-            if error { RED } else { ACCENT },
+            Pos2::new(r.left() + 19.0, r.center().y),
+            7.0,
+            if error { RED } else { BLUE },
             2.0,
         );
         p.galley(
@@ -3381,7 +3379,7 @@ impl App {
 
         let cw = (full.width() - 28.0).max(280.0);
         let card = Rect::from_center_size(full.center(), egui::vec2(cw, 228.0));
-        p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ACCENT, 200)));
+        p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(ROG_RED, 200)));
 
         let (title, combo, hint1, hint2): (String, String, &str, &str) = match target {
             RecordTarget::PanelKey => (
@@ -3425,7 +3423,7 @@ impl App {
         p.circle_filled(
             Pos2::new(card.right() - 26.0, card.top() + 32.0),
             5.0,
-            alpha(ACCENT, (255.0 * pulse) as u8),
+            alpha(ROG_RED, (255.0 * pulse) as u8),
         );
         p.text(
             Pos2::new(card.left() + 20.0, card.top() + 60.0),
@@ -3820,7 +3818,7 @@ impl App {
         } else {
             600
         };
-        // 动态背景（程序化极光）播放中：约 12fps 节流重绘即可保持顺滑流动，CPU 占用极低
+        // 动态背景（程序化自绘）播放中：约 12fps 节流重绘即可保持顺滑流动，CPU 占用极低
         let delay = if self.settings.theme_video()
             && self.visible
             && !self.closing

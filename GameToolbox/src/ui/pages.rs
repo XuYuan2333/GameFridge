@@ -14,8 +14,9 @@ fn fmt_mb(bytes: u64) -> String {
     }
 }
 
-/// 内存监控环：进度弧 + 中央百分比 + 下方 已用/总量 GB（居中于 center，紧凑版半径 r）。
-fn draw_memory_ring(p: &egui::Painter, center: Pos2, r: f32, used: u64, total: u64) {
+/// 内存监控环：进度弧 + 中央百分比 + 下方 已用/总量 GB。
+fn draw_memory_ring(p: &egui::Painter, card: Rect, used: u64, total: u64) {
+    let center = card.center();
     let has = total > 0;
     let frac = if has {
         (used as f32 / total as f32).clamp(0.0, 1.0)
@@ -28,13 +29,14 @@ fn draw_memory_ring(p: &egui::Painter, center: Pos2, r: f32, used: u64, total: u
     } else if pct >= 70 {
         AMBER
     } else {
-        ACCENT
+        BLUE
     };
-    let w = 5.0_f32;
+    let r = 39.0_f32;
+    let w = 6.0_f32;
 
-    // 内圈略暗底盘 + 轨道
-    p.circle_filled(center, r - w * 0.5, alpha(mix(CARD2, BG, 0.35), 200));
-    p.circle_stroke(center, r, Stroke::new(w, alpha(BORDER_LIGHT, 150)));
+    // 内圈略暗的底盘 + 轨道
+    p.circle_filled(center, r - w * 0.5, mix(CARD2, CARD, 0.55));
+    p.circle_stroke(center, r, Stroke::new(w, alpha(BORDER_LIGHT, 175)));
 
     if has && frac > 0.002 {
         if frac >= 0.995 {
@@ -58,10 +60,10 @@ fn draw_memory_ring(p: &egui::Painter, center: Pos2, r: f32, used: u64, total: u
 
     let pct_text = if has { format!("{}%", pct) } else { "--".to_string() };
     p.text(
-        Pos2::new(center.x, center.y - 6.5),
+        Pos2::new(center.x, center.y - 8.0),
         Align2::CENTER_CENTER,
         pct_text,
-        bold(13.6),
+        bold(15.0),
         TEXT,
     );
     let gb_text = if has {
@@ -72,15 +74,15 @@ fn draw_memory_ring(p: &egui::Painter, center: Pos2, r: f32, used: u64, total: u
         } else {
             format!("{:.0}", used_gb)
         };
-        format!("{}/{}G", used_s, format!("{:.0}", to_gb(total)))
+        format!("{}/{} GB", used_s, format!("{:.0}", to_gb(total)))
     } else {
         "内存".to_string()
     };
     p.text(
-        Pos2::new(center.x, center.y + 11.5),
+        Pos2::new(center.x, center.y + 13.0),
         Align2::CENTER_CENTER,
         &gb_text,
-        prop(8.2),
+        prop(8.9),
         TEXT2,
     );
 }
@@ -104,42 +106,14 @@ pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Colo
     // 动态背景主题下卡片略微半透明（约 89% 不透明），背景画面从卡片后透出一点层次，文字仍清晰
     let fill = if theme::video_bg_active() { alpha(fill, 228) } else { fill };
     p.rect(r, Rounding::same(radius), fill, Stroke::new(1.0_f32, stroke));
-    // 顶部 1px 内高光 + 底部 1px 内阴影：纯线条，给深色卡片一点玻璃质感（几乎零开销）
+    // 顶部 1px 内高光：纯线条，给深色卡片一点层次（几乎零开销）
     p.line_segment(
         [
             Pos2::new(r.left() + radius, r.top() + 0.8),
             Pos2::new(r.right() - radius, r.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 11)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 7)),
     );
-    p.line_segment(
-        [
-            Pos2::new(r.left() + radius, r.bottom() - 0.8),
-            Pos2::new(r.right() - radius, r.bottom() - 0.8),
-        ],
-        Stroke::new(1.0_f32, alpha(Color32::from_rgb(0, 0, 0), 70)),
-    );
-}
-
-/// 区块标题：左侧极光青短竖条 + 标题 + 右侧细线延伸。
-pub(super) fn section_title(p: &egui::Painter, left: f32, right: f32, y: f32, title: &str) {
-    let bar = Rect::from_min_size(Pos2::new(left, y - 6.0), egui::vec2(3.0, 12.0));
-    p.rect_filled(bar, Rounding::same(1.5), ACCENT);
-    p.text(
-        Pos2::new(left + 9.0, y),
-        Align2::LEFT_CENTER,
-        title,
-        bold(11.6),
-        TEXT,
-    );
-    let tw = p.layout_no_wrap(title.to_string(), bold(11.6), TEXT).size().x;
-    let x0 = left + 9.0 + tw + 10.0;
-    if right > x0 + 8.0 {
-        p.line_segment(
-            [Pos2::new(x0, y), Pos2::new(right, y)],
-            Stroke::new(1.0_f32, alpha(BORDER, 150)),
-        );
-    }
 }
 
 fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, label: &str, selected: bool) -> bool {
@@ -152,25 +126,24 @@ fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, l
     }
     let hover_t = anim_bool(ui.ctx(), Id::new(("preset_hover", id)), hovered, 0.10);
     let sel_t = anim_bool(ui.ctx(), Id::new(("preset_sel", id)), selected, 0.14);
-    let base = mix(CARD2, CARD3, 0.55);
-    let fill = mix(mix(base, CARD_HOVER, hover_t), ACCENT, 0.20 * sel_t);
+    let fill = mix(mix(CARD3, CARD_HOVER, hover_t), BLUE, 0.20 * sel_t);
     let border = alpha(
         mix(
             mix(BORDER, FOCUS_BORDER, if focused { 1.0 } else { hover_t * 0.7 }),
-            ACCENT,
+            BLUE,
             sel_t,
         ),
         235,
     );
-    p.rect(rect, Rounding::same(11.0), fill, Stroke::new(1.0_f32, border));
+    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
     p.text(
         Pos2::new(rect.center().x, rect.center().y + 0.5),
         Align2::CENTER_CENTER,
         label,
-        if selected { bold(12.2) } else { prop(12.2) },
-        mix(TEXT2, TEXT, sel_t),
+        if selected { bold(12.5) } else { prop(12.5) },
+        mix(TEXT2, Color32::WHITE, sel_t),
     );
-    focus_ring(ui, p, id, rect, 11.0, focused);
+    focus_ring(ui, p, id, rect, 9.0, focused);
     clicked
 }
 
@@ -195,7 +168,7 @@ pub(super) fn choice_tile(
     }
     let hover_t = anim_bool(ui.ctx(), Id::new(("choice_hover", id)), hovered, 0.10);
     let sel_t = anim_bool(ui.ctx(), Id::new(("choice_sel", id)), selected, 0.14);
-    let base = if enabled { mix(CARD2, CARD3, 0.55) } else { CARD };
+    let base = if enabled { CARD3 } else { CARD };
     let fill = mix(mix(base, CARD_HOVER, hover_t), accent, 0.22 * sel_t);
     let border = alpha(
         mix(
@@ -209,13 +182,13 @@ pub(super) fn choice_tile(
         ),
         if enabled { 235 } else { 130 },
     );
-    p.rect(rect, Rounding::same(11.0), fill, Stroke::new(1.0_f32, border));
+    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, border));
     text_elided(
         p,
         Pos2::new(rect.center().x, rect.center().y + 0.5),
         Align2::CENTER_CENTER,
         label,
-        if selected { bold(12.2) } else { prop(12.2) },
+        if selected { bold(12.5) } else { prop(12.5) },
         if !enabled {
             alpha(TEXT3, 140)
         } else {
@@ -223,7 +196,7 @@ pub(super) fn choice_tile(
         },
         rect.width() - 6.0,
     );
-    focus_ring(ui, p, id, rect, 11.0, focused && enabled);
+    focus_ring(ui, p, id, rect, 9.0, focused && enabled);
     clicked
 }
 
@@ -242,7 +215,7 @@ fn modal_confirm_button(
     let dr = rect.shrink(if pressed { 1.2 } else { 0.0 });
     let (fill, border, fg) = if danger {
         (
-            mix(ACCENT, Color32::WHITE, 0.14 * hover),
+            mix(ROG_RED, Color32::WHITE, 0.14 * hover),
             Color32::TRANSPARENT,
             Color32::from_rgb(0xFF, 0xF6, 0xF7),
         )
@@ -345,27 +318,30 @@ impl App {
         let target_pid = target.as_ref().map(|t| t.pid).unwrap_or(0);
         let muted = self.muted_on && self.muted_pid == target_pid && target_pid != 0;
 
-        // ---------- 顶部 Hero 卡：当前目标信息 + 内存监控环（一体式） ----------
-        let top_h = 118.0;
-        let hero = Rect::from_min_size(body.min, egui::vec2(cw, top_h));
+        // ---------- 顶部：当前目标卡片 + 内存监控环 ----------
+        let top_h = 112.0;
+        let mem_w = (cw * 0.34).clamp(92.0, 112.0);
+        let game_w = (cw - mem_w - 10.0).max(150.0);
+        let card = Rect::from_min_size(body.min, egui::vec2(game_w, top_h));
+        let mem_card = Rect::from_min_size(
+            Pos2::new(card.right() + 10.0, body.top()),
+            egui::vec2(mem_w, top_h),
+        );
         let is_frozen = frozen.is_some();
-        let accent = if is_frozen { AMBER } else { ACCENT };
-        if is_frozen {
-            panel_card(&p, hero, mix(CARD2, AMBER_BG, 0.38), alpha(AMBER, 150));
-        } else {
-            panel_card(&p, hero, mix(CARD2, ACCENT_BG, 0.26), alpha(ACCENT, 78));
-        }
-        // 卡片左侧强调光条
-        let bar = Rect::from_min_size(Pos2::new(hero.left() + 1.5, hero.top() + 18.0), egui::vec2(3.0, top_h - 36.0));
-        p.rect_filled(bar, Rounding::same(1.5), alpha(accent, 210));
-
-        let tile_rect = Rect::from_min_size(Pos2::new(hero.left() + 14.0, hero.top() + 14.0), egui::vec2(40.0, 40.0));
-        p.rect_filled(tile_rect, Rounding::same(12.0), alpha(accent, 32));
+        let accent = if is_frozen { AMBER } else { BLUE };
+        panel_card(
+            &p,
+            card,
+            if is_frozen { mix(CARD2, AMBER_BG, 0.45) } else { CARD2 },
+            if is_frozen { alpha(AMBER, 150) } else { BORDER },
+        );
+        let tile_rect = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 12.0), egui::vec2(38.0, 38.0));
+        p.rect_filled(tile_rect, Rounding::same(10.0), alpha(accent, 30));
         draw_icon(
             &p,
             if is_frozen { "snow" } else { "gamepad" },
             tile_rect.center(),
-            10.2,
+            9.8,
             accent,
             1.9,
         );
@@ -378,7 +354,7 @@ impl App {
             )
         } else if let Some(t) = &target {
             let tag = if limiter_active && limiter_pid == t.pid {
-                Some(("锁帧中", RED_BG, RED))
+                Some(("锁帧中", ROG_RED_BG, RED))
             } else if muted {
                 Some(("已静音", BLUE_BG, BLUE))
             } else {
@@ -388,34 +364,30 @@ impl App {
         } else {
             ("未检测到游戏".to_string(), String::new(), None)
         };
-
-        // 右侧内存环（与目标信息合在一张卡里，形成仪表盘式主视觉）
-        let ring_r = 30.0_f32;
-        let ring_cx = hero.right() - 16.0 - ring_r - 4.0;
-        let text_left = tile_rect.right() + 12.0;
-        let text_w = (ring_cx - ring_r - 14.0 - text_left).max(60.0);
-        let has_sub = !sub.is_empty();
-        let title_y = match (has_sub, state_tag.is_some()) {
-            (true, true) => hero.top() + 40.0,
-            (true, false) => hero.top() + 46.0,
-            (false, true) => hero.top() + 50.0,
-            (false, false) => hero.center().y,
-        };
-        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(15.0), TEXT, text_w);
-        if has_sub {
-            text_elided(&p, Pos2::new(text_left, hero.top() + 65.0), Align2::LEFT_CENTER, &sub, prop(9.7), TEXT2, text_w);
+        let text_left = card.left() + 12.0;
+        let text_w = (game_w - 24.0).max(40.0);
+        let title_y = if sub.is_empty() { card.top() + 68.0 } else { card.top() + 64.0 };
+        text_elided(&p, Pos2::new(text_left, title_y), Align2::LEFT_CENTER, &title, bold(13.5), TEXT, text_w);
+        if !sub.is_empty() {
+            text_elided(&p, Pos2::new(text_left, card.top() + 87.0), Align2::LEFT_CENTER, &sub, prop(10.2), TEXT2, text_w);
         }
         if let Some((tag, bg, fg)) = state_tag {
-            let pill_y = if has_sub { hero.top() + 92.0 } else { hero.top() + 76.0 };
-            pill(&p, Pos2::new(text_left, pill_y), Align2::LEFT_CENTER, tag, bg, fg, 9.4);
+            pill(&p, Pos2::new(card.right() - 12.0, card.top() + 31.0), Align2::RIGHT_CENTER, tag, bg, fg, 9.8);
         }
-        draw_memory_ring(&p, Pos2::new(ring_cx, hero.center().y), ring_r, self.mem_used, self.mem_total);
 
-        // ---------- 快捷操作 2×2 卡片 ----------
-        let sec_y = hero.bottom() + 19.0;
-        section_title(&p, body.left() + 1.0, body.right(), sec_y, "快捷操作");
+        // 内存监控环：中间显示使用率，下方显示 已用/总量 GB
+        panel_card(&p, mem_card, CARD2, BORDER);
+        draw_memory_ring(&p, mem_card, self.mem_used, self.mem_total);
 
-        let tiles_top = sec_y + 17.0;
+        // ---------- 快捷操作 2×2 磁贴 ----------
+        let sec_y = card.bottom() + 16.0;
+        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "快捷操作", bold(12.0), TEXT2);
+        p.line_segment(
+            [Pos2::new(body.left() + 76.0, sec_y), Pos2::new(body.right(), sec_y)],
+            Stroke::new(1.0_f32, alpha(BORDER, 170)),
+        );
+
+        let tiles_top = sec_y + 19.0;
         let btn_y = body.bottom() - 42.0;
         let th = (((btn_y - 12.0 - tiles_top) - 10.0) / 2.0).clamp(96.0, 188.0);
         let tw = (cw - 10.0) / 2.0;
@@ -487,7 +459,7 @@ impl App {
             "gauge",
             "帧率锁定",
             limit_sub.as_deref(),
-            ACCENT,
+            ROG_RED,
             limiter_active || limiter_busy,
         ) {
             self.pending_actions.push(ids::HOME_LIMIT);
@@ -505,7 +477,7 @@ impl App {
             "tune",
             "帧率设置",
             Some(&fps_sub),
-            ACCENT2,
+            BLUE,
             false,
         ) {
             self.pending_actions.push(ids::HOME_FPS);
@@ -632,8 +604,7 @@ impl App {
 
         // 列表标题 + 刷新 / 恢复自动
         let sec_y = card.bottom() + 19.0;
-        let sec_line_right = body.right() - if manual { 112.0 } else { 84.0 };
-        section_title(&p, body.left() + 1.0, sec_line_right, sec_y, "选择目标");
+        p.text(Pos2::new(body.left() + 2.0, sec_y), Align2::LEFT_CENTER, "选择目标", bold(12.0), TEXT2);
         if manual {
             let auto_btn = Rect::from_min_size(Pos2::new(body.right() - 106.0, sec_y - 17.0), egui::vec2(106.0, 32.0));
             if button(ui, &p, &mut self.nav, ids::FRIDGE_AUTO, auto_btn, true, BtnKind::Ghost, None, "恢复自动") {
@@ -944,7 +915,7 @@ impl App {
             &p,
             fps_card,
             CARD2,
-            if active { alpha(ACCENT, 160) } else { BORDER },
+            if active { alpha(ROG_RED, 160) } else { BORDER },
         );
         p.text(Pos2::new(fps_card.left() + 16.0, fps_card.top() + 23.0), Align2::LEFT_CENTER, "目标帧率", prop(10.2), TEXT3);
 
@@ -1202,15 +1173,15 @@ impl App {
         // 不画顶部标题行：直接就是主体内容
         let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
 
-        // ---------- 界面主题：极光（静态）/ 动态背景（程序化自绘极光流） ----------
+        // ---------- 界面主题：默认（红黑 ROG 风格）/ 动态背景（程序化自绘红黑光效） ----------
         let theme_card = Rect::from_min_size(body.min, egui::vec2(cw, THEME_H));
         panel_card(&p, theme_card, CARD2, BORDER);
         let gth = Rect::from_min_size(
             Pos2::new(theme_card.left() + 10.0, theme_card.top() + 7.0),
             egui::vec2(28.0, 28.0),
         );
-        p.rect_filled(gth, Rounding::same(9.0), alpha(ACCENT, 30));
-        draw_icon(&p, "image", gth.center(), 7.0, ACCENT, 1.9);
+        p.rect_filled(gth, Rounding::same(8.0), ROG_RED_BG);
+        draw_icon(&p, "image", gth.center(), 6.8, ROG_RED, 1.8);
         p.text(
             Pos2::new(theme_card.left() + 46.0, theme_card.top() + 16.0),
             Align2::LEFT_CENTER,
@@ -1233,8 +1204,8 @@ impl App {
             let tiles_top = theme_card.top() + 38.0;
             let current_video = self.settings.theme_video();
             let opts: [(u64, &str, &str, bool, Color32, Color32, bool); 2] = [
-                (ids::SET_THEME_DEFAULT, "极光", "默认深色主题", !current_video, ACCENT, ACCENT_BG, false),
-                (ids::SET_THEME_VIDEO, "动态背景", "自绘极光流动", current_video, ACCENT2, ACCENT2_BG, true),
+                (ids::SET_THEME_DEFAULT, "默认", "ROG 深色", !current_video, BLUE, BLUE_BG, false),
+                (ids::SET_THEME_VIDEO, "动态背景", "自绘红黑光效", current_video, ROG_RED, ROG_RED_BG, true),
             ];
             for (i, (tid, label, sub, selected, accent, accent_bg, is_video)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -1258,68 +1229,55 @@ impl App {
                     Pos2::new(r.left() + 8.0, r.center().y - 21.0),
                     egui::vec2(34.0, 42.0),
                 );
-                p.rect_filled(pv, Rounding::same(8.0), BG);
+                p.rect_filled(pv, Rounding::same(7.0), BG);
                 if *is_video {
-                    // 动态背景缩略图：深蓝底 + 两条流动光带 + 青/紫/粉光晕 + 星点（对应程序化极光背景）
+                    // 动态背景预览：暗红黑底 + 红/蓝流动光带（对应程序化自绘红黑光效）
+                    let top = Color32::from_rgb(0x30, 0x14, 0x22);
+                    let bot = Color32::from_rgb(0x0A, 0x10, 0x26);
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
-                    let top = Color32::from_rgb(0x08, 0x16, 0x2C);
-                    let bot = Color32::from_rgb(0x05, 0x08, 0x12);
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: top });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    p.circle_filled(Pos2::new(pv.right() - 5.0, pv.top() + 8.0), 14.0, alpha(ACCENT, 90));
-                    p.circle_filled(Pos2::new(pv.left() + 3.0, pv.bottom() - 10.0), 13.0, alpha(ACCENT2, 88));
-                    p.circle_filled(Pos2::new(pv.right() - 4.0, pv.bottom() - 4.0), 10.0, alpha(AURORA_PINK, 66));
+                    p.circle_filled(Pos2::new(pv.right() - 4.0, pv.top() + 7.0), 12.0, alpha(ROG_RED, 105));
+                    p.circle_filled(Pos2::new(pv.left() + 3.0, pv.bottom() - 9.0), 11.0, alpha(Color32::from_rgb(0x3B, 0x6B, 0xFF), 95));
                     let pts1: Vec<Pos2> = (0..=5)
                         .map(|i| {
                             let f = i as f32 / 5.0;
-                            Pos2::new(
-                                pv.left() + pv.width() * f,
-                                pv.top() + pv.height() * (0.30 + 0.08 * (f * 5.2).sin()),
-                            )
+                            Pos2::new(pv.left() + pv.width() * f, pv.top() + pv.height() * (0.32 + 0.08 * (f * 5.2).sin()))
                         })
                         .collect();
-                    p.add(egui::Shape::line(pts1, Stroke::new(5.5_f32, alpha(ACCENT, 120))));
+                    p.add(egui::Shape::line(pts1, Stroke::new(4.5_f32, alpha(ROG_RED, 165))));
                     let pts2: Vec<Pos2> = (0..=5)
                         .map(|i| {
                             let f = i as f32 / 5.0;
-                            Pos2::new(
-                                pv.left() + pv.width() * f,
-                                pv.top() + pv.height() * (0.58 + 0.10 * (f * 4.3 + 1.2).sin()),
-                            )
+                            Pos2::new(pv.left() + pv.width() * f, pv.top() + pv.height() * (0.60 + 0.09 * (f * 4.3 + 1.2).sin()))
                         })
                         .collect();
-                    p.add(egui::Shape::line(pts2, Stroke::new(6.5_f32, alpha(ACCENT2, 115))));
-                    for &(sx, sy) in &[(0.22f32, 0.14f32), (0.62, 0.10), (0.80, 0.36), (0.34, 0.44), (0.16, 0.72), (0.68, 0.82)] {
-                        p.circle_filled(
-                            Pos2::new(pv.left() + pv.width() * sx, pv.top() + pv.height() * sy),
-                            1.1,
-                            alpha(Color32::from_rgb(0xDC, 0xEE, 0xFF), 175),
-                        );
-                    }
-                    p.rect_stroke(pv, Rounding::same(8.0), Stroke::new(1.0_f32, alpha(ACCENT2, 170)));
+                    p.add(egui::Shape::line(pts2, Stroke::new(5.0_f32, alpha(Color32::from_rgb(0x3B, 0x6B, 0xFF), 140))));
+                    p.circle_filled(Pos2::new(pv.left() + 10.0, pv.top() + 8.0), 1.2, alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), 200));
+                    p.circle_filled(Pos2::new(pv.left() + 23.0, pv.top() + 12.0), 1.0, alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), 170));
+                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(ROG_RED, 150)));
                 } else {
-                    // 默认极光主题缩略图：深空渐变 + 青色/紫色光晕 + 卡片线条
+                    let top = mix(BG_TOP, BLUE, 0.10);
+                    let bot = BG;
                     let mut m = egui::Mesh::default();
                     let k = m.vertices.len() as u32;
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: BG_TOP });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: BG_TOP });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: BG });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: BG });
+                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
+                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: top });
+                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
+                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
                     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
                     p.add(egui::Shape::mesh(m));
-                    p.circle_filled(Pos2::new(pv.right() - 4.0, pv.top() + 4.0), 17.0, alpha(ACCENT, 110));
-                    p.circle_filled(Pos2::new(pv.left() + 2.0, pv.bottom() - 4.0), 14.0, alpha(ACCENT2, 105));
-                    p.rect_stroke(pv, Rounding::same(8.0), Stroke::new(1.0_f32, alpha(ACCENT, 160)));
-                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 10.0), 3.2, ACCENT);
-                    let l1 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 20.0), egui::vec2(20.0, 3.0));
-                    let l2 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 27.0), egui::vec2(13.0, 3.0));
-                    p.rect_filled(l1, Rounding::same(1.5), alpha(TEXT, 190));
-                    p.rect_filled(l2, Rounding::same(1.5), alpha(TEXT2, 130));
+                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(BLUE, 140)));
+                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 9.0), 3.0, alpha(ROG_RED, 220));
+                    let l1 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 19.0), egui::vec2(20.0, 3.0));
+                    let l2 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 26.0), egui::vec2(14.0, 3.0));
+                    p.rect_filled(l1, Rounding::same(1.5), alpha(TEXT2, 150));
+                    p.rect_filled(l2, Rounding::same(1.5), alpha(TEXT3, 170));
                 }
                 // 文字
                 p.text(
@@ -1342,7 +1300,7 @@ impl App {
                     let a = (sel_t * 255.0) as u8;
                     let badge = Pos2::new(r.right() - 13.0, r.center().y);
                     p.circle_filled(badge, 7.0, alpha(*accent, a));
-                    draw_icon(&p, "check", badge, 3.0, alpha(Color32::from_rgb(0x05, 0x12, 0x16), a), 2.0);
+                    draw_icon(&p, "check", badge, 3.0, alpha(Color32::WHITE, a), 1.6);
                 }
                 let _ = accent_bg;
                 if resp.clicked() && !blocked {
@@ -1387,8 +1345,8 @@ impl App {
             &mut self.nav,
             r2,
             "gamepad",
-            ACCENT,
-            ACCENT_BG,
+            ROG_RED,
+            ROG_RED_BG,
             "呼出面板 · 手柄",
             &self.settings.panel_pad_text(),
             ids::SET_HOTKEY_PANEL_PAD,

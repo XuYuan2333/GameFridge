@@ -38,20 +38,19 @@ pub fn button(
         nav.focus(id);
     }
 
-    let (base_fill, base_fg, mut border) = match kind {
-        BtnKind::Primary => (ACCENT, Color32::from_rgb(0x04, 0x16, 0x14), Color32::TRANSPARENT),
-        BtnKind::Success => (GREEN, Color32::from_rgb(0x04, 0x18, 0x0F), Color32::TRANSPARENT),
-        BtnKind::Purple => (ACCENT2, Color32::from_rgb(0x0B, 0x0A, 0x28), Color32::TRANSPARENT),
+    let (base_fill, fg, border) = match kind {
+        BtnKind::Primary => (ROG_RED, Color32::from_rgb(0xFF, 0xF6, 0xF7), Color32::TRANSPARENT),
+        BtnKind::Success => (GREEN, Color32::from_rgb(0x05, 0x14, 0x0E), Color32::TRANSPARENT),
+        BtnKind::Purple => (PURPLE, Color32::from_rgb(0x0D, 0x0A, 0x1F), Color32::TRANSPARENT),
         BtnKind::Soft => (CARD3, TEXT, BORDER_LIGHT),
-        BtnKind::Ghost => (CARD2, TEXT, alpha(BORDER_LIGHT, 170)),
-        BtnKind::Amber => (AMBER, Color32::from_rgb(0x1C, 0x12, 0x02), Color32::TRANSPARENT),
+        BtnKind::Ghost => (CARD2, TEXT, BORDER),
+        BtnKind::Amber => (AMBER, Color32::from_rgb(0x1B, 0x12, 0x02), Color32::TRANSPARENT),
         BtnKind::Danger => (
-            mix(CARD2, RED, 0.22),
-            Color32::from_rgb(0xFF, 0xE6, 0xEB),
-            alpha(RED, 175),
+            mix(CARD2, ROG_RED, 0.28),
+            Color32::from_rgb(0xFF, 0xF1, 0xF2),
+            alpha(ROG_RED, 175),
         ),
     };
-    let fg = base_fg;
     let hover_t = anim_bool(ui.ctx(), Id::new(("btn_hover", id)), hovered, 0.10);
     let press_t = anim_bool(
         ui.ctx(),
@@ -59,33 +58,27 @@ pub fn button(
         enabled && resp.is_pointer_button_down_on(),
         0.07,
     );
-    // 按下时轻微内缩 + 悬停颜色变化：纯几何 / 混色，开销忽略不计
-    let dr = rect.shrink(press_t * 1.4);
+    // 按下时轻微内缩 + 悬停颜色渐变：纯几何 / 混色，开销忽略不计
+    let dr = rect.shrink(press_t * 1.1);
     let fill = match kind {
-        BtnKind::Soft => mix(base_fill, CARD_HOVER, hover_t),
-        BtnKind::Ghost => mix(base_fill, ACCENT_BG, 0.55 * hover_t),
-        BtnKind::Danger => mix(base_fill, RED, 0.16 * hover_t),
-        _ => mix(base_fill, Color32::WHITE, 0.16 * hover_t),
+        BtnKind::Soft | BtnKind::Ghost => mix(base_fill, CARD_HOVER, hover_t),
+        _ => mix(base_fill, Color32::WHITE, 0.14 * hover_t),
     };
-    if matches!(kind, BtnKind::Ghost | BtnKind::Soft | BtnKind::Danger) && hover_t > 0.01 {
-        border = mix(border, ACCENT, 0.55 * hover_t);
-    }
     let (fill, fg, border) = if enabled {
         (fill, fg, border)
     } else {
         (alpha(fill, 70), alpha(fg, 110), alpha(border, 90))
     };
-    // 胶囊圆角：高度一半（上限 14），比旧版 10px 更圆润现代
-    let radius = (dr.height() * 0.5).min(14.0);
+    let radius = RADIUS_CTRL;
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
-    // 实心按钮顶部一条极淡高光，增加一点微立体感
-    if matches!(kind, BtnKind::Primary | BtnKind::Success | BtnKind::Purple | BtnKind::Amber) && enabled {
+    if matches!(kind, BtnKind::Soft | BtnKind::Ghost) && hover_t > 0.01 {
+        // 描边按钮悬停时给顶部一条极淡高光，反馈更细腻
         p.line_segment(
             [
-                Pos2::new(dr.left() + radius, dr.top() + 1.0),
-                Pos2::new(dr.right() - radius, dr.top() + 1.0),
+                Pos2::new(dr.left() + radius, dr.top() + 0.8),
+                Pos2::new(dr.right() - radius, dr.top() + 0.8),
             ],
-            Stroke::new(1.0_f32, alpha(Color32::WHITE, 70)),
+            Stroke::new(1.0_f32, alpha(Color32::WHITE, (14.0 * hover_t) as u8)),
         );
     }
 
@@ -126,8 +119,8 @@ pub fn button(
     clicked
 }
 
-/// 功能卡片（控制台快捷操作）：横向布局 —— 左侧圆角图标块 + 标题/副标题 + 右侧状态点/箭头；
-/// active 时用 accent 色描边与图标块高亮。返回是否被点击。
+/// Command Center 风格功能磁贴：图标居中 + 标题 +（可选）副标题；active 时用 accent 色描边高亮。
+/// 返回是否被点击。
 #[allow(clippy::too_many_arguments)]
 pub fn tile(
     ui: &Ui,
@@ -163,79 +156,61 @@ pub fn tile(
         0.07,
     );
     let dr = rect.shrink(press_t * 1.4);
-    let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.09 * active_t);
+    let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.10 * active_t);
     let (fill, border) = if enabled {
-        let b = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
+        let b_hover = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
         let fill = if video_bg_active() { alpha(base, 230) } else { base };
-        (fill, alpha(mix(b, accent, active_t * 0.85), 200))
+        (fill, alpha(mix(b_hover, accent, active_t), 190))
     } else {
-        (alpha(CARD2, 110), alpha(BORDER, 110))
+        (alpha(CARD2, 120), alpha(BORDER, 120))
     };
     let radius = RADIUS_CARD;
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
-    // 顶部内高光
+    // 顶部内高光：随悬停 / 激活略微增强，增加卡片质感
     p.line_segment(
         [
             Pos2::new(dr.left() + radius, dr.top() + 0.8),
             Pos2::new(dr.right() - radius, dr.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, (8.0 + 10.0 * hover_t.max(active_t)) as u8)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, (7.0 + 11.0 * hover_t.max(active_t)) as u8)),
     );
     if active_t > 0.01 {
-        // 左侧强调竖条（随激活展开）
-        let bh = (dr.height() - 26.0).max(8.0) * (0.45 + 0.55 * active_t);
+        // 底部强调条（随激活状态展开）
+        let bw = (dr.width() - 28.0) * (0.35 + 0.65 * active_t);
         let bar = Rect::from_min_size(
-            Pos2::new(dr.left() + 1.5, dr.center().y - bh / 2.0),
-            egui::vec2(3.0, bh),
+            Pos2::new(dr.center().x - bw / 2.0, dr.bottom() - 3.0),
+            egui::vec2(bw, 3.0),
         );
         p.rect_filled(bar, Rounding::same(1.5), alpha(accent, (255.0 * active_t) as u8));
     }
 
-    // 左侧图标块
-    let plate_h = (dr.height() - 40.0).clamp(28.0, 34.0);
-    let plate = Rect::from_min_size(
-        Pos2::new(dr.left() + 12.0, dr.center().y - plate_h / 2.0),
-        egui::vec2(plate_h, plate_h),
-    );
-    let plate_fill = if enabled {
-        alpha(mix(mix(accent, accent, 0.0), Color32::BLACK, 0.15), (26.0 + 26.0 * active_t + 12.0 * hover_t) as u8)
-    } else {
-        alpha(CARD3, 130)
-    };
-    p.rect_filled(plate, Rounding::same(10.0), plate_fill);
     let ic_color = if !enabled {
-        alpha(TEXT3, 150)
+        alpha(TEXT3, 140)
     } else {
-        mix(mix(accent, TEXT, 0.28 * hover_t), accent, 0.55 * active_t)
+        mix(mix(TEXT2, TEXT, hover_t), accent, active_t)
     };
-    draw_icon(p, icon, plate.center(), 8.6, ic_color, 1.9);
-
-    // 文案（左对齐）
-    let text_left = plate.right() + 9.0;
-    let right_reserve = 22.0;
-    let text_w = (dr.right() - right_reserve - text_left).max(24.0);
     let label_color = if enabled { TEXT } else { alpha(TEXT2, 120) };
-    let sub_color = if enabled { TEXT3 } else { alpha(TEXT3, 110) };
+    let sub_color = if enabled { TEXT3 } else { alpha(TEXT3, 120) };
+    let icon_size = if dr.height() >= 88.0 { 16.5 } else { 13.5 };
+    let cx = dr.center().x;
     let has_sub = sub.is_some();
-    let label_y = if has_sub { dr.center().y - 8.5 } else { dr.center().y };
-    text_elided(p, Pos2::new(text_left, label_y), Align2::LEFT_CENTER, label, bold(12.5), label_color, text_w);
+    let icon_cy = if has_sub {
+        dr.top() + dr.height() * 0.34
+    } else {
+        dr.top() + dr.height() * 0.40
+    };
+    draw_icon(p, icon, Pos2::new(cx, icon_cy), icon_size, ic_color, 2.1);
+    let label_y = dr.top() + dr.height() * if has_sub { 0.64 } else { 0.72 };
+    p.text(Pos2::new(cx, label_y), Align2::CENTER_CENTER, label, bold(13.5), label_color);
     if let Some(s) = sub {
-        text_elided(p, Pos2::new(text_left, dr.center().y + 10.0), Align2::LEFT_CENTER, s, prop(9.2), sub_color, text_w);
-    }
-
-    // 右侧状态：激活时发光圆点，否则淡箭头（表示可进入）
-    if active_t > 0.01 {
-        let dot = Pos2::new(dr.right() - 14.0, dr.center().y);
-        p.circle_filled(dot, 7.0, alpha(accent, (46.0 * active_t) as u8));
-        p.circle_filled(dot, 3.2, alpha(accent, (255.0 * active_t) as u8));
-    } else if enabled {
-        draw_icon(
+        text_elided(
             p,
-            "chevron_right",
-            Pos2::new(dr.right() - 13.0, dr.center().y),
-            4.4,
-            alpha(TEXT3, 190),
-            1.8,
+            Pos2::new(cx, label_y + 23.0),
+            Align2::CENTER_CENTER,
+            s,
+            prop(10.5),
+            sub_color,
+            rect.width() - 14.0,
         );
     }
     focus_ring(ui, p, id, rect, radius, focused);
@@ -252,18 +227,23 @@ pub fn slider(ui: &Ui, p: &Painter, rect: Rect, value: f32, accent: Color32, ena
     let t = value.clamp(0.0, 1.0);
     let cy = rect.center().y;
     let track = Rect::from_min_max(
-        Pos2::new(rect.left() + 2.0, cy - 2.5),
-        Pos2::new(rect.right() - 2.0, cy + 2.5),
+        Pos2::new(rect.left() + 2.0, cy - 3.0),
+        Pos2::new(rect.right() - 2.0, cy + 3.0),
     );
-    p.rect_filled(track, Rounding::same(2.5), alpha(CARD3, 230));
+    p.rect_filled(track, Rounding::same(3.0), CARD3);
     let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * t, track.bottom()));
-    p.rect_filled(fill, Rounding::same(2.5), if enabled { accent } else { alpha(accent, 110) });
+    p.rect_filled(fill, Rounding::same(3.0), if enabled { accent } else { alpha(accent, 110) });
+    // 刻度点
+    for i in 0..=10 {
+        let x = rect.left() + 2.0 + (rect.width() - 4.0) * i as f32 / 10.0;
+        p.circle_filled(Pos2::new(x, cy), 1.2, alpha(TEXT3, 110));
+    }
     let kx = rect.left() + 2.0 + (rect.width() - 4.0) * t;
     let hovered = enabled && (resp.hovered() || resp.dragged());
-    let r = if hovered { 10.5 } else { 8.5 };
-    p.circle_filled(Pos2::new(kx, cy), r + 5.0, alpha(accent, if hovered { 64 } else { 40 }));
-    p.circle_filled(Pos2::new(kx, cy), r, Color32::from_rgb(0xF6, 0xFA, 0xFF));
-    p.circle_filled(Pos2::new(kx, cy), r * 0.42, accent);
+    let r = if hovered { 11.0 } else { 9.0 };
+    p.circle_filled(Pos2::new(kx, cy), r + 3.0, alpha(accent, 70));
+    p.circle_filled(Pos2::new(kx, cy), r, Color32::from_rgb(0xF5, 0xF8, 0xFC));
+    p.circle_stroke(Pos2::new(kx, cy), r, Stroke::new(1.5_f32, accent));
 
     if !enabled {
         return None;
@@ -328,12 +308,11 @@ pub fn toggle(
     let track_w = 48.0;
     let track_h = 26.0;
     let track = Rect::from_center_size(rect.center(), egui::vec2(track_w, track_h));
-    let track_fill = mix(CARD3, ACCENT, t);
-    let track_fill = mix(track_fill, Color32::WHITE, 0.10 * hover_t);
-    let track_fill = if enabled { track_fill } else { alpha(track_fill, 100) };
+    let track_fill = mix(CARD3, ROG_RED, t);
+    let track_fill = mix(track_fill, Color32::WHITE, 0.08 * hover_t);
+    let track_fill = if enabled { track_fill } else { alpha(track_fill, 110) };
     p.rect_filled(track, Rounding::same(track_h / 2.0), track_fill);
-    p.rect(track, Rounding::same(track_h / 2.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(mix(BORDER_LIGHT, ACCENT, t), 130)));
-    let knob_r = 9.5;
+    let knob_r = 10.0;
     let kx = track.left() + track_h / 2.0 + t * (track_w - track_h);
     p.circle_filled(Pos2::new(kx, track.center().y), knob_r, Color32::from_rgb(0xF4, 0xF8, 0xFF));
     focus_ring(ui, p, id, rect, 8.0, focused);
@@ -688,6 +667,6 @@ pub fn scroll_draw(
     p.rect_filled(
         thumb,
         Rounding::same(w / 2.0),
-        if active { ACCENT } else { alpha(ACCENT, 150) },
+        if active { FOCUS_BORDER } else { alpha(FOCUS_BORDER, 170) },
     );
 }

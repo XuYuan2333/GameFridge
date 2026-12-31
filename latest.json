@@ -1,9 +1,9 @@
 {
-  "version": "0.24.0",
+  "version": "0.25.0",
   "asset": "GameToolbox.exe",
-  "sha256": "ccfd3529ce088f7912be5b44fcdb21ff6303688c894445d7b87f73221441e4e3",
-  "size": 4785664,
-  "tag": "v0.24.0",
-  "notes": "动态背景改为纯程序化自绘「极光流」：移除内嵌 MP4 视频与 Media Foundation 解码线程/帧缓冲，改用 Painter 直接绘制三条缓慢起伏的半透明光带 + 三组漂移双层光晕 + 16 颗闪星，零纹理、零帧缓冲、零线程、无逐像素采样；仅面板展开且主题为动态背景时约 12fps 节流重绘，CPU/内存占用极低，exe 体积缩小约 2.1MB。默认极光主题与全部功能不变。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.24.0"
+  "sha256": "8468620ec4869fe844f667872b5ba57983f34741682931a721480e0e2e1344b2",
+  "size": 4781056,
+  "tag": "v0.25.0",
+  "notes": "默认主题恢复经典红黑 ROG 风格（撤销极光青/绿改版：红竖条标题栏、单排底部导航、居中磁贴、10px 圆角按钮、12px 圆角卡片、红黑配色）；动态背景保留零成本程序化自绘方案并改为红黑「熔岩极光」配色（暗红黑底 + 红/蓝/玫红光带与光晕 + 星点，约 12fps 节流重绘）。功能与交互不变。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.25.0"
 }

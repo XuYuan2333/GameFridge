@@ -7,52 +7,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-// ---------------- 配色（v0.23「极光 Aurora」设计语言：深空靛蓝底 + 极光青主色 + 紫罗兰辅色） ----------------
-pub const BG: Color32 = Color32::from_rgb(0x07, 0x0B, 0x14);
-pub const BG_TOP: Color32 = Color32::from_rgb(0x0D, 0x16, 0x2A);
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x08, 0x0D, 0x18);
-pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x08, 0x0C, 0x16);
-pub const CARD: Color32 = Color32::from_rgb(0x0E, 0x17, 0x29);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1A, 0x2A, 0x45);
-pub const CARD2: Color32 = Color32::from_rgb(0x12, 0x1C, 0x31);
-pub const CARD3: Color32 = Color32::from_rgb(0x1B, 0x29, 0x42);
-pub const BORDER: Color32 = Color32::from_rgb(0x22, 0x33, 0x50);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x38, 0x50, 0x78);
-pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0xA8, 0xF4, 0xFF);
+// ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
+pub const BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0D);
+pub const BG_TOP: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
+pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
+// 全部使用不透明配色（v4.8 移除了毛玻璃 / 透明度功能，界面保持稳定清晰）。
+pub const CARD: Color32 = Color32::from_rgb(0x12, 0x16, 0x1C);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1E, 0x24, 0x31);
+pub const CARD2: Color32 = Color32::from_rgb(0x17, 0x1C, 0x24);
+pub const CARD3: Color32 = Color32::from_rgb(0x22, 0x29, 0x36);
+pub const BORDER: Color32 = Color32::from_rgb(0x25, 0x2C, 0x39);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x3A, 0x44, 0x56);
+pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF6, 0xFF);
-pub const TEXT2: Color32 = Color32::from_rgb(0xA6, 0xB7, 0xD6);
-pub const TEXT3: Color32 = Color32::from_rgb(0x6B, 0x7F, 0xA3);
+pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
+pub const TEXT2: Color32 = Color32::from_rgb(0xA8, 0xB0, 0xBE);
+pub const TEXT3: Color32 = Color32::from_rgb(0x70, 0x7A, 0x8A);
 
-/// 统一圆角 / 间距：控件 12，卡片 18，弹窗 22；页面常规间距 10。
-pub const RADIUS_CTRL: f32 = 12.0;
-pub const RADIUS_CARD: f32 = 18.0;
-pub const RADIUS_MODAL: f32 = 22.0;
+/// 统一圆角 / 间距：控件 10，卡片 12，弹窗 16；页面常规间距 10。
+pub const RADIUS_CTRL: f32 = 10.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_MODAL: f32 = 16.0;
 pub const GAP: f32 = 10.0;
 
-/// 主强调色：极光青（状态高亮 / 选中 / 主按钮），辅色紫罗兰用于渐变与次级强调。
-pub const ACCENT: Color32 = Color32::from_rgb(0x45, 0xE6, 0xD0);
-pub const ACCENT_HI: Color32 = Color32::from_rgb(0x8C, 0xF5, 0xE8);
-pub const ACCENT_BG: Color32 = Color32::from_rgb(0x0B, 0x3A, 0x3B);
-pub const ACCENT2: Color32 = Color32::from_rgb(0x8F, 0x8C, 0xFF);
-pub const ACCENT2_BG: Color32 = Color32::from_rgb(0x1D, 0x1B, 0x4A);
-/// 极光粉：动态背景第三条光带 / 光晕的点缀色。
-pub const AURORA_PINK: Color32 = Color32::from_rgb(0xFF, 0x6F, 0xB5);
-
-pub const BLUE: Color32 = Color32::from_rgb(0x4F, 0xB3, 0xFF);
-pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x14, 0x3A, 0x63);
-pub const BLUE_BG: Color32 = Color32::from_rgb(0x0E, 0x2A, 0x4A);
-pub const GREEN: Color32 = Color32::from_rgb(0x3E, 0xE0, 0x8F);
-pub const GREEN_BG: Color32 = Color32::from_rgb(0x0B, 0x3A, 0x2A);
-pub const PURPLE: Color32 = Color32::from_rgb(0x9B, 0x8C, 0xFF);
-pub const PURPLE_BG: Color32 = Color32::from_rgb(0x1D, 0x1B, 0x4A);
-pub const AMBER: Color32 = Color32::from_rgb(0xFF, 0xC2, 0x4D);
-pub const AMBER_BG: Color32 = Color32::from_rgb(0x3A, 0x2A, 0x0C);
-pub const RED: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x78);
-pub const RED_BG: Color32 = Color32::from_rgb(0x3D, 0x12, 0x24);
-/// 兼容旧命名：旧 ROG 红已并入新的极光青主色。
-pub const ROG_RED: Color32 = ACCENT;
-pub const ROG_RED_BG: Color32 = ACCENT_BG;
+pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
+pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
+pub const BLUE_BG: Color32 = Color32::from_rgb(0x10, 0x2B, 0x3A);
+pub const GREEN: Color32 = Color32::from_rgb(0x35, 0xD0, 0x7F);
+pub const GREEN_BG: Color32 = Color32::from_rgb(0x0F, 0x33, 0x24);
+pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+pub const PURPLE_BG: Color32 = Color32::from_rgb(0x25, 0x1C, 0x45);
+pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
+pub const AMBER_BG: Color32 = Color32::from_rgb(0x38, 0x2A, 0x10);
+pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
+pub const RED_BG: Color32 = Color32::from_rgb(0x3B, 0x13, 0x1A);
+pub const ROG_RED: Color32 = Color32::from_rgb(0xE6, 0x24, 0x3C);
+pub const ROG_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x10, 0x18);
 
 /// 调整透明度（保持原色）。Color32 内部是预乘 sRGBA，半透明色需先反预乘再重新预乘。
 pub fn alpha(c: Color32, a: u8) -> Color32 {
@@ -82,33 +73,9 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(l(ar, br), l(ag, bg), l(ab, bb), l(aa, ba))
 }
 
-/// 底部导航条底色（悬浮玻璃坞）。
+/// 底部导航条底色。
 pub fn nav_bg() -> Color32 {
-    Color32::from_rgb(0x0A, 0x11, 0x20)
-}
-
-/// 垂直渐变矩形（2 个三角形，极低开销），用于卡片 / 预览等需要一点光泽的面。
-pub fn vgrad(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
-    use egui::epaint::{Vertex, WHITE_UV};
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(Vertex { pos: r.left_top(), uv: WHITE_UV, color: top });
-    mesh.vertices.push(Vertex { pos: r.right_top(), uv: WHITE_UV, color: top });
-    mesh.vertices.push(Vertex { pos: r.left_bottom(), uv: WHITE_UV, color: bottom });
-    mesh.vertices.push(Vertex { pos: r.right_bottom(), uv: WHITE_UV, color: bottom });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-    p.add(Shape::mesh(mesh));
-}
-
-/// 水平渐变矩形（左→右），用于品牌徽标等小面积元素。
-pub fn hgrad(p: &Painter, r: Rect, left: Color32, right: Color32) {
-    use egui::epaint::{Vertex, WHITE_UV};
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(Vertex { pos: r.left_top(), uv: WHITE_UV, color: left });
-    mesh.vertices.push(Vertex { pos: r.right_top(), uv: WHITE_UV, color: right });
-    mesh.vertices.push(Vertex { pos: r.left_bottom(), uv: WHITE_UV, color: left });
-    mesh.vertices.push(Vertex { pos: r.right_bottom(), uv: WHITE_UV, color: right });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-    p.add(Shape::mesh(mesh));
+    Color32::from_rgb(0x09, 0x0B, 0x0F)
 }
 
 /// 动态背景主题是否启用：卡片 / 导航据此略微半透明，让自绘极光背景透出来一点。
@@ -122,23 +89,50 @@ pub fn video_bg_active() -> bool {
     VIDEO_BG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 动态主题背景「极光流」：纯程序化自绘，零纹理零帧缓冲，仅在 Painter 层提交十余个图元
-/// （1 条底色渐变 + 3 条起伏光带 + 3 组双层光晕 + 16 颗星点 + 1 条底部渐变压暗），
-/// 不分配任何大块内存、不做逐像素采样；配合约 12fps 节流重绘，CPU / 内存占用都极低。
+/// 动态背景模式下的底层遮罩：视频已由渲染器铺在最底层，这里叠加半透明暗色 scrim
+/// + 左上 ROG 红光晕 + 底部压暗，保证文字可读同时还能看到背景的流动。
+pub fn panel_background_video(p: &Painter, rect: Rect) {
+    use egui::epaint::{Vertex, WHITE_UV};
+    // 整体暗色蒙版（约 52% 遮罩）：压住视频亮度保证文字可读，同时保留画面的流动感
+    p.rect_filled(rect, Rounding::ZERO, alpha(BG, 132));
+    // 顶部略亮一点，露出更多画面；底部渐变压暗衔接导航
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: alpha(BG_TOP, 18) });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: alpha(BG_TOP, 18) });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: alpha(BG, 178) });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: alpha(BG, 178) });
+    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    p.add(Shape::mesh(mesh));
+    // 左上 ROG 红光晕，延续默认主题的视觉标志
+    let c = Pos2::new(rect.left() + 30.0, rect.top() + 2.0);
+    p.circle_filled(c, 170.0, alpha(ROG_RED, 20));
+    p.circle_filled(c, 84.0, alpha(ROG_RED, 26));
+    // 左侧细分隔线
+    p.line_segment(
+        [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
+        Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 110)),
+    );
+}
+
+/// 动态主题背景「熔岩极光」：纯程序化自绘，零纹理零帧缓冲，仅在 Painter 层提交十余个图元
+/// （1 条底色渐变 + 3 条起伏光带 + 3 组双层光晕 + 16 颗星点 + 底部渐变压暗），
+/// 配色延续默认主题的红黑 ROG 风格（ROG 红为主、蓝紫为辅），配合约 12fps 节流重绘，CPU / 内存占用极低。
 pub fn panel_background_animated(p: &Painter, rect: Rect, t: f32) {
     use egui::epaint::{Vertex, WHITE_UV};
     let w = rect.width();
     let h = rect.height();
 
-    // 1) 底色：深海蓝 → 墨夜蓝垂直渐变
-    vgrad(
-        p,
-        rect,
-        Color32::from_rgb(0x08, 0x16, 0x2C),
-        Color32::from_rgb(0x05, 0x08, 0x12),
-    );
+    // 1) 底色：暗酒红黑 → 墨夜黑垂直渐变
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: Color32::from_rgb(0x1A, 0x0C, 0x14) });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: Color32::from_rgb(0x1A, 0x0C, 0x14) });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x0A) });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x0A) });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+    p.add(Shape::mesh(mesh));
 
-    // 2) 极光光带：三条缓慢起伏的半透明曲线，速度 / 相位 / 宽度各不相同
+    // 2) 光带：三条缓慢起伏的半透明曲线（ROG 红主带 + 深蓝辅带 + 玫红细带）
     let ribbon = |y_base: f32,
                    amp: f32,
                    freq: f32,
@@ -159,42 +153,21 @@ pub fn panel_background_animated(p: &Painter, rect: Rect, t: f32) {
         }
         p.add(Shape::line(pts, Stroke::new(width, alpha(color, alpha_v))));
     };
-    ribbon(0.28, 24.0, 0.30, 0.26, 0.0, 42.0, ACCENT, 13);
-    ribbon(0.40, 32.0, 1.15, 0.20, 1.3, 56.0, ACCENT2, 12);
-    ribbon(0.55, 26.0, 0.65, 0.16, 2.4, 48.0, AURORA_PINK, 7);
+    ribbon(0.28, 24.0, 0.30, 0.26, 0.0, 42.0, ROG_RED, 18);
+    ribbon(0.41, 32.0, 1.15, 0.20, 1.3, 56.0, Color32::from_rgb(0x3B, 0x6B, 0xFF), 12);
+    ribbon(0.55, 26.0, 0.65, 0.16, 2.4, 48.0, Color32::from_rgb(0xFF, 0x4D, 0x8A), 8);
 
-    // 3) 三组缓慢漂移的双层光晕（外层大而淡、内层小而亮，纯色圆叠加零模糊）
+    // 3) 三组缓慢漂移的双层光晕（红 / 蓝 / 玫红）
     let blob = |cx: f32, cy: f32, r: f32, color: Color32, a_out: u8, a_in: u8| {
         let c = Pos2::new(rect.left() + w * cx, rect.top() + h * cy);
         p.circle_filled(c, r, alpha(color, a_out));
         p.circle_filled(c, r * 0.52, alpha(color, a_in));
     };
-    blob(
-        0.80 + 0.09 * (t * 0.23).sin(),
-        0.15 + 0.05 * (t * 0.31).cos(),
-        215.0,
-        ACCENT,
-        22,
-        24,
-    );
-    blob(
-        0.04 + 0.08 * (t * 0.19 + 1.7).sin(),
-        0.47 + 0.07 * (t * 0.27 + 0.6).cos(),
-        205.0,
-        ACCENT2,
-        26,
-        24,
-    );
-    blob(
-        0.84 + 0.07 * (t * 0.21 + 3.1).cos(),
-        0.80 + 0.05 * (t * 0.33).sin(),
-        180.0,
-        AURORA_PINK,
-        13,
-        15,
-    );
+    blob(0.80 + 0.09 * (t * 0.23).sin(), 0.15 + 0.05 * (t * 0.31).cos(), 215.0, ROG_RED, 30, 30);
+    blob(0.04 + 0.08 * (t * 0.19 + 1.7).sin(), 0.47 + 0.07 * (t * 0.27 + 0.6).cos(), 205.0, Color32::from_rgb(0x3B, 0x6B, 0xFF), 22, 20);
+    blob(0.84 + 0.07 * (t * 0.21 + 3.1).cos(), 0.80 + 0.05 * (t * 0.33).sin(), 180.0, Color32::from_rgb(0xFF, 0x4D, 0x8A), 16, 16);
 
-    // 4) 星点：固定位置 + 各自相位闪烁（16 个极小圆，忽略不计的开销）
+    // 4) 星点
     const STARS: [(f32, f32, f32, f32); 16] = [
         (0.12, 0.07, 1.1, 0.3),
         (0.32, 0.12, 0.9, 1.9),
@@ -219,11 +192,11 @@ pub fn panel_background_animated(p: &Painter, rect: Rect, t: f32) {
         p.circle_filled(
             Pos2::new(rect.left() + w * sx, rect.top() + h * sy),
             r,
-            alpha(Color32::from_rgb(0xDC, 0xEE, 0xFF), a),
+            alpha(Color32::from_rgb(0xFF, 0xE4, 0xEA), a),
         );
     }
 
-    // 5) 底部渐变压暗，衔接悬浮导航坞
+    // 5) 底部渐变压暗，衔接底部导航条
     let mut mesh = egui::Mesh::default();
     let bh = 170.0_f32.min(h);
     mesh.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
@@ -239,41 +212,41 @@ pub fn toast_lifetime(error: bool) -> Duration {
     Duration::from_millis(if error { 6200 } else { 2800 })
 }
 
-/// 面板背景（默认主题）：深空靛蓝渐变 + 三处极光光晕（右上极光青、左中紫罗兰、右下冰蓝），
-/// 纯色块叠加无模糊，成本极低；底部压暗衔接悬浮导航坞。
+/// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕（不透明）。
 pub fn panel_background(p: &Painter, rect: Rect) {
     use egui::epaint::{Vertex, WHITE_UV};
+    let top = BG_TOP;
+    let bottom = BG;
     let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: BG_TOP });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: BG_TOP });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: BG });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: BG });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: top });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: top });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: bottom });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: bottom });
+    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
     p.add(Shape::mesh(mesh));
-    // 右上极光青光团
-    let c1 = Pos2::new(rect.right() - 36.0, rect.top() + 6.0);
-    p.circle_filled(c1, 230.0, alpha(ACCENT, 13));
-    p.circle_filled(c1, 124.0, alpha(ACCENT, 16));
-    // 左中紫罗兰光团
-    let c2 = Pos2::new(rect.left() + 6.0, rect.top() + 392.0);
-    p.circle_filled(c2, 205.0, alpha(ACCENT2, 15));
-    p.circle_filled(c2, 96.0, alpha(ACCENT2, 14));
-    // 右下冰蓝光团
-    let c3 = Pos2::new(rect.right() - 10.0, rect.bottom() - 210.0);
-    p.circle_filled(c3, 175.0, alpha(BLUE, 10));
-    // 底部渐变压暗，让内容与悬浮导航坞之间更有层次
+    // 顶部 ROG 红色光晕（两层同心低透明度圆叠出柔和过渡，无模糊特效，比三层更省）
+    let c = Pos2::new(rect.left() + 30.0, rect.top() + 2.0);
+    p.circle_filled(c, 170.0, alpha(ROG_RED, 8));
+    p.circle_filled(c, 84.0, alpha(ROG_RED, 11));
+    // 底部轻微冷色压暗，让内容区与底部导航有层次
     let mut mesh2 = egui::Mesh::default();
     let j0 = mesh2.vertices.len() as u32;
     let bh = 150.0_f32.min(rect.height());
     mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
     mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
-    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x04, 0x07, 0x0F) });
-    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x04, 0x07, 0x0F) });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
     mesh2.indices.extend_from_slice(&[j0, j0 + 1, j0 + 2, j0 + 1, j0 + 3, j0 + 2]);
     p.add(Shape::mesh(mesh2));
+    // 左侧细分隔线
+    p.line_segment(
+        [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
+        Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 110)),
+    );
 }
 
-/// 顶部细分隔线。
+/// 顶部细分隔线（ROG 控制中心卡片分隔）。
 pub fn hairline(p: &Painter, x0: f32, x1: f32, y: f32) {
     p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, alpha(BORDER, 200)));
 }
@@ -504,7 +477,7 @@ pub fn setup(ctx: &egui::Context) {
         v.panel_fill = BG;
         v.window_fill = CARD;
         v.extreme_bg_color = Color32::TRANSPARENT;
-        v.selection.bg_fill = alpha(ACCENT, 110);
+        v.selection.bg_fill = alpha(BLUE, 110);
         v.selection.stroke = Stroke::new(1.0_f32, FOCUS_BORDER);
         v.widgets.noninteractive.bg_stroke = Stroke::NONE;
         v.widgets.inactive.bg_stroke = Stroke::NONE;
@@ -591,7 +564,7 @@ pub fn focus_ring(ui: &egui::Ui, p: &Painter, id: u64, rect: Rect, radius: f32, 
     p.rect_stroke(
         rect.expand(2.5),
         Rounding::same(radius + 2.5),
-        Stroke::new(3.0_f32, alpha(ACCENT, (a as f32 * 0.30) as u8)),
+        Stroke::new(3.0_f32, alpha(BLUE, (a as f32 * 0.28) as u8)),
     );
     p.rect_stroke(
         rect,

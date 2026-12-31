@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.24.0";
+pub const APP_VERSION: &str = "0.25.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -123,7 +123,7 @@ pub struct Settings {
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
-    /// 界面主题："default"（极光静态）/ "video"（程序化自绘动态背景；键名保留兼容旧配置）
+    /// 界面主题："default"（红黑 ROG 默认主题）/ "video"（程序化自绘红黑动态背景；键名保留兼容旧配置）
     pub theme: String,
     /// 开机自启（Windows 当前用户 Run 注册表项）
     pub autostart: bool,
