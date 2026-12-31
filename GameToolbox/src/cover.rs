@@ -1,5 +1,5 @@
 //! 存档同步用游戏封面：Steam 商店搜索 / 封面下载 + 本地图片（WIC 解码）统一缩略成
-//! 160×90 RGBA 缓存文件（`%LOCALAPPDATA%\GameToolbox\covers\c_<hash>.rgba`，8 字节宽高头 + 像素）。
+//! 160×90 RGBA 缓存文件（`%LOCALAPPDATA%\GameToolbox\covers\c_<hash>.rgba`，4 字节宽高头（u16 LE 宽 + u16 LE 高）+ 像素）。
 //! 界面只读很小尺寸的原始像素上传纹理，内存占用极低；网络与解码都在后台线程执行。
 use crate::native;
 use crate::store::data_dir;
@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub const COVER_W: u32 = 160;
 pub const COVER_H: u32 = 90;
+/// 缓存文件头：2 字节宽 + 2 字节高（均为 u16 LE），紧跟 160×90×4 的 RGBA 像素，总长 57604 字节。
+/// 注意：写端一直只写 4 字节头，读端曾误按 8 字节跳过，导致「封面像素长度不符」——读写必须统一用此常量。
+const COVER_HEADER: usize = 4;
 const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -154,7 +157,7 @@ pub fn load_cover_raw(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
         return Err("封面文件无效".into());
     }
     let data = fs::read(path).map_err(|e| format!("读取封面失败：{e}"))?;
-    if data.len() < 8 {
+    if data.len() < COVER_HEADER {
         return Err("封面缓存损坏".into());
     }
     let w = u16::from_le_bytes([data[0], data[1]]) as usize;
@@ -162,7 +165,7 @@ pub fn load_cover_raw(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
     if w == 0 || h == 0 || w > 240 || h > 160 {
         return Err("封面尺寸无效".into());
     }
-    let pixels = &data[8..];
+    let pixels = &data[COVER_HEADER..];
     if pixels.len() != w * h * 4 {
         return Err("封面像素长度不符".into());
     }
@@ -265,7 +268,7 @@ fn box_downscale(src: &[u8], sw: u32, sh: u32) -> Vec<u8> {
 
 fn raw_cache_complete(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path) else { return false };
-    let mut hdr = [0u8; 8];
+    let mut hdr = [0u8; COVER_HEADER];
     if f.read_exact(&mut hdr).is_err() {
         return false;
     }
@@ -275,7 +278,7 @@ fn raw_cache_complete(path: &Path) -> bool {
         return false;
     }
     let Ok(md) = f.metadata() else { return false };
-    md.len() == (8 + COVER_W as u64 * COVER_H as u64 * 4)
+    md.len() == (COVER_HEADER as u64 + COVER_W as u64 * COVER_H as u64 * 4)
 }
 
 fn write_raw_cache(out: &[u8]) -> Result<String, String> {

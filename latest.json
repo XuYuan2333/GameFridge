@@ -1,9 +1,9 @@
 {
-  "version": "0.20.11",
+  "version": "0.20.12",
   "asset": "GameToolbox.exe",
-  "sha256": "60772a7bb5fc0413b7f08dbce01abd6fe8942a06939ac18225c450ba54611911",
+  "sha256": "8a202fb8df2f99c5b4e7c656e2485c32530b245441fd97c6898820ba463c9225",
   "size": 4754944,
-  "tag": "v0.20.11",
-  "notes": "修复上传本地封面报「写入封面缓存失败：系统找不到指定的文件」：取消 temp+rename 改为持锁直接写入，读写互斥；目录缺失自动重建重试；错误带完整缓存路径。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.11"
+  "tag": "v0.20.12",
+  "notes": "真正修复封面不显示/像素长度不符/文件校验不完整：缓存头为4字节而读端按8字节跳过，统一为4字节（总长57604），已有缓存无需重下即可显示。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.12"
 }
