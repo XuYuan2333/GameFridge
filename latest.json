@@ -1,9 +1,9 @@
 {
-  "version": "0.20.10",
+  "version": "0.20.11",
   "asset": "GameToolbox.exe",
-  "sha256": "97aee1375f82a8c2fae494958190d393aa48d02b3b5cb6d0a86fae4540aeff7d",
-  "size": 4754432,
-  "tag": "v0.20.10",
-  "notes": "修复上传本地封面提示「路径不存在」：文件对话框固定有效初始目录，不再依赖可能失效的进程当前目录；读取封面路径兜底去空白/引号。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.10"
+  "sha256": "60772a7bb5fc0413b7f08dbce01abd6fe8942a06939ac18225c450ba54611911",
+  "size": 4754944,
+  "tag": "v0.20.11",
+  "notes": "修复上传本地封面报「写入封面缓存失败：系统找不到指定的文件」：取消 temp+rename 改为持锁直接写入，读写互斥；目录缺失自动重建重试；错误带完整缓存路径。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.11"
 }

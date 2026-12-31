@@ -6,10 +6,9 @@ use crate::store::data_dir;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const COVER_W: u32 = 160;
@@ -76,9 +75,22 @@ fn cover_file_for(bytes: &[u8]) -> PathBuf {
     covers_dir().join(format!("c_{:016x}.rgba", fnv1a64(bytes)))
 }
 
+/// 封面缓存的读写在进程内互斥：写入时直接覆盖目标文件，读线程不会读到写了一半的
+/// 缓存（历史上「封面像素长度不符」就是边写边读导致的）。后台线程与界面线程共用此锁。
+static COVER_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_cache() -> MutexGuard<'static, ()> {
+    COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 存档里记录的封面路径必须位于工具箱自己的 covers 目录内。
 /// 路径比较按字符串忽略大小写（Windows 盘符 / 用户目录大小写可能不同），不强制依赖 canonicalize。
 pub fn is_valid_cover_path(path: &str) -> bool {
+    let _g = lock_cache();
+    is_valid_cover_path_locked(path)
+}
+
+fn is_valid_cover_path_locked(path: &str) -> bool {
     if path.trim().is_empty() {
         return false;
     }
@@ -107,6 +119,7 @@ pub fn is_valid_cover_path(path: &str) -> bool {
 
 /// 清理不再被任何存档条目引用的封面缓存 / 残留临时文件（启动时调用一次，低内存占用）。
 pub fn gc_unreferenced(keep_paths: &[String]) {
+    let _g = lock_cache();
     let dir = covers_dir();
     let Ok(rd) = fs::read_dir(&dir) else { return };
     let keep: Vec<String> = keep_paths
@@ -136,7 +149,8 @@ pub fn gc_unreferenced(keep_paths: &[String]) {
 
 /// 读取缓存好的 RGBA 封面；返回 (宽, 高, 像素)。
 pub fn load_cover_raw(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
-    if !is_valid_cover_path(path) {
+    let _g = lock_cache();
+    if !is_valid_cover_path_locked(path) {
         return Err("封面文件无效".into());
     }
     let data = fs::read(path).map_err(|e| format!("读取封面失败：{e}"))?;
@@ -265,6 +279,7 @@ fn raw_cache_complete(path: &Path) -> bool {
 }
 
 fn write_raw_cache(out: &[u8]) -> Result<String, String> {
+    let _g = lock_cache();
     let mut data = Vec::with_capacity(8 + out.len());
     data.extend_from_slice(&(COVER_W as u16).to_le_bytes());
     data.extend_from_slice(&(COVER_H as u16).to_le_bytes());
@@ -272,45 +287,42 @@ fn write_raw_cache(out: &[u8]) -> Result<String, String> {
     let target = cover_file_for(&data);
     let dir = covers_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建封面目录失败：{e}"))?;
-    // 已存在且完整（文件头 + 尺寸 + 长度都正确）就直接复用，绝不截断正在被界面读取的文件。
+    // 已存在且完整（文件头 + 尺寸 + 长度都正确）就直接复用。
     if raw_cache_complete(&target) {
         return Ok(target.to_string_lossy().into_owned());
     }
-    // 先写唯一临时文件，再原子替换目标文件：多线程同时刮削同一封面时不会出现读到半截文件的
-    // 「封面像素长度不符」，也不会留下写了一半的损坏缓存。
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        "tmpraw_{}_{}.bin",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&tmp, &data).map_err(|e| format!("写入封面缓存失败：{e}"))?;
-    for attempt in 0..3 {
-        match fs::rename(&tmp, &target) {
+    // 直接覆盖写入（持锁期间不会有读线程看到半截文件）；失败时重建目录重试一次，
+    // 兼容 covers 目录被外部清理 / 杀软短暂占用的情况。不再使用 temp + rename：
+    // 之前 Windows 下 rename 会莫名报 os error 2（系统找不到指定的文件）。
+    let mut last_err: Option<String> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            let _ = fs::create_dir_all(&dir);
+        }
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .and_then(|mut f| {
+                f.write_all(&data)?;
+                f.flush()
+            });
+        match write_res {
             Ok(()) => {
                 if raw_cache_complete(&target) {
                     return Ok(target.to_string_lossy().into_owned());
                 }
-                let _ = fs::remove_file(&target);
+                last_err = Some("写入封面缓存失败：文件校验不完整".to_string());
             }
             Err(e) => {
-                // 其它线程已经写好完整文件：直接复用并删除自己的临时文件。
-                if raw_cache_complete(&target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Ok(target.to_string_lossy().into_owned());
-                }
-                // 目标是损坏旧缓存或 Windows 下 replace 失败：删掉旧目标后重试 rename。
-                if attempt < 2 {
-                    let _ = fs::remove_file(&target);
-                } else {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("写入封面缓存失败：{e}"));
-                }
+                last_err = Some(format!("写入封面缓存失败（{}）：{e}", target.display()));
+                // 临时文件 / 旧损坏目标占用时先删掉再重试一次
+                let _ = fs::remove_file(&target);
             }
         }
     }
-    let _ = fs::remove_file(&tmp);
-    Err("写入封面缓存失败，请重试".into())
+    Err(last_err.unwrap_or_else(|| "写入封面缓存失败".to_string()))
 }
 
 /// 用 WIC 内存流按文件内容（不依赖扩展名）解码图片成 RGBA 像素。
