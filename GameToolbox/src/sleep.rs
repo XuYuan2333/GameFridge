@@ -525,18 +525,18 @@ fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32,
     let r = 132.0 * s;
 
     // 2) 圆形底板 + 外圈
-    fill_circle(pixels, w, h, cx, cy, r, (0x16, 0x18, 0x1F), 246);
+    fill_circle(pixels, w, h, cx, cy, r, (0x0E, 0x17, 0x29), 246);
     // 轻微外发光边
-    stroke_ring(pixels, w, h, cx, cy, r + 1.5 * s, 1.5 * s, (0x4A, 0x52, 0x63), 130, None);
+    stroke_ring(pixels, w, h, cx, cy, r + 1.5 * s, 1.5 * s, (0x38, 0x50, 0x78), 130, None);
 
     // 3) 进度环
     let ring_r = r - 10.5 * s;
     let ring_w = 12.0 * s;
-    stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0x2B, 0x30, 0x3B), 255, None);
+    stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0x1B, 0x29, 0x42), 255, None);
     let frac = (remaining / countdown_secs.max(1.0)).clamp(0.0, 1.0);
     if frac > 0.0 {
         let arc = std::f32::consts::PI * 2.0 * frac;
-        stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0xFF, 0x2D, 0x3A), 255, Some(arc));
+        stroke_ring(pixels, w, h, cx, cy, ring_r, ring_w, (0x45, 0xE6, 0xD0), 255, Some(arc));
     }
 
     // 4) 中央剩余秒数
@@ -551,7 +551,7 @@ fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32,
         122.0 * s,
         cx,
         cy - 2.0 * s,
-        (0xF4, 0xF6, 0xFA),
+        (0xF2, 0xF6, 0xFF),
         255,
     );
 
@@ -565,7 +565,7 @@ fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32,
         18.0 * s,
         cx,
         cy + r + 34.0 * s,
-        (0xD2, 0xD7, 0xE2),
+        (0xA6, 0xB7, 0xD6),
         235,
     );
 
@@ -574,8 +574,8 @@ fn draw_frame(pixels: &mut [u32], w: i32, h: i32, fonts: &Fonts, remaining: f32,
     let btn_hw = 112.0 * s;
     let btn_hh = 30.0 * s;
     let btn_r = 15.0 * s;
-    round_rect(pixels, w, h, cx, btn_cy, btn_hw + 1.5 * s, btn_hh + 1.5 * s, btn_r + 1.5 * s, (0x5E, 0x67, 0x7A), 230, 0.0);
-    round_rect(pixels, w, h, cx, btn_cy, btn_hw, btn_hh, btn_r, (0x27, 0x2D, 0x39), 250, 0.0);
+    round_rect(pixels, w, h, cx, btn_cy, btn_hw + 1.5 * s, btn_hh + 1.5 * s, btn_r + 1.5 * s, (0x38, 0x50, 0x78), 230, 0.0);
+    round_rect(pixels, w, h, cx, btn_cy, btn_hw, btn_hh, btn_r, (0x1B, 0x29, 0x42), 250, 0.0);
     draw_centered_text(
         pixels,
         w,

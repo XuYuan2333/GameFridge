@@ -1,9 +1,9 @@
 {
-  "version": "0.22.0",
+  "version": "0.23.0",
   "asset": "GameToolbox.exe",
-  "sha256": "2b003ff0a0799cbaf832a731758a49a0d15924b713cce73588723c77fa56bfd0",
-  "size": 6956032,
-  "tag": "v0.22.0",
-  "notes": "设置页新增「界面主题」切换：默认（ROG 深色）/ 动态背景（内嵌 720×1280 · 24fps · 10s 竖屏循环视频，单 exe 内嵌，首次启用释放到 %LOCALAPPDATA%\\GameToolbox\\backgrounds）。动态背景仅在面板展开且主题选中时启动 Media Foundation CPU 解码线程（NV12→RGB32），收起或切回默认立即停线程释放帧缓存；cover 等比铺满居中裁切 + 双线性缩放，叠暗色渐变遮罩与半透明卡片/标题栏/导航；24fps 节流重绘、帧缓冲复用；解码失败自动回退默认主题并提示。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.22.0"
+  "sha256": "8d42fc3de3ff3777605284e424faf26d727832f5b9ee77f25c474535df641e24",
+  "size": 6961152,
+  "tag": "v0.23.0",
+  "notes": "前端视觉大改版「极光 Aurora」（功能与逻辑不变）：深空靛蓝底 + 极光青主色 + 紫罗兰辅色；极光光晕背景；悬浮品牌顶栏（徽标 + 主标题 + 当前页）；底部悬浮玻璃导航坞 + 0.18s 滑动选中胶囊；18px 大圆角卡片（顶部高光/底部内阴影）；胶囊按钮与统一芯片/滑条/开关/提示条；控制台重构为 Hero 一体卡（目标 + 内存环）+ 横向快捷卡片；0.18s 上浮切页动画；启动卡片与休眠倒计时遮罩同步换新；设置页主题卡更新为「极光 / 动态背景」。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.23.0"
 }
