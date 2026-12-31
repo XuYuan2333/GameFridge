@@ -190,11 +190,17 @@ fn decode_bytes_to_cache(_bytes: &[u8]) -> Result<String, String> {
 
 /// 上传本地图片作为封面。
 pub fn save_cover_from_file(path: &str) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("读取图片失败：{e}"))?;
+    // 对话框返回的路径一般干净，但兜底去掉首尾空白 / 成对引号，避免个别环境带引号导致找不到文件。
+    let clean = path.trim().trim_matches('"').trim();
+    if clean.is_empty() {
+        return Err("未选择图片文件".into());
+    }
+    let meta = fs::metadata(clean)
+        .map_err(|e| format!("读取图片失败（{}）：{e}", clean))?;
     if meta.len() as usize > MAX_IMAGE_BYTES {
         return Err("图片文件过大（上限 12MB）".into());
     }
-    let bytes = fs::read(path).map_err(|e| format!("读取图片失败：{e}"))?;
+    let bytes = fs::read(clean).map_err(|e| format!("读取图片失败（{}）：{e}", clean))?;
     save_cover_bytes(&bytes)
 }
 

@@ -1540,12 +1540,84 @@ pub fn pick_image_dialog(owner: HWND) -> Option<String> {
     )
 }
 
+/// 给系统文件对话框一个确定存在的初始目录。
+/// 不能留空（lpstrInitialDir=NULL）：那样 Windows 会退回进程当前目录，一旦当前目录失效
+/// （exe 从已被移动/删除的目录启动、自动更新后旧目录被清理等），带 OFN_PATHMUSTEXIST 的
+/// 对话框会直接弹「路径不存在」并拒绝选择。这里按 图片→下载→exe 所在目录→数据目录→系统盘 兜底。
+fn dialog_initial_dir() -> Option<Vec<u16>> {
+    let known = |guid: KnownFolderGuid| -> Option<String> {
+        let sh = dynamic_fn("shell32.dll", "SHGetKnownFolderPath").map(|p| p as usize)?;
+        let free = dynamic_fn("ole32.dll", "CoTaskMemFree").map(|p| p as usize);
+        let f: unsafe extern "system" fn(
+            *const KnownFolderGuid,
+            u32,
+            HANDLE,
+            *mut *mut u16,
+        ) -> i32 = unsafe { std::mem::transmute(sh) };
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe { f(&guid, 0, std::ptr::null_mut(), &mut ptr) };
+        let mut got = None;
+        if hr >= 0 && !ptr.is_null() {
+            let mut len = 0usize;
+            unsafe {
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                    if len > 32768 {
+                        break;
+                    }
+                }
+            }
+            if len > 0 {
+                let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+                if !s.trim().is_empty() {
+                    got = Some(s);
+                }
+            }
+            if let Some(fr) = free {
+                let ff: unsafe extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(fr) };
+                unsafe { ff(ptr as *mut c_void) };
+            }
+        }
+        got
+    };
+    let g = |d1: u32, d2: u16, d3: u16, d4: [u8; 8]| KnownFolderGuid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: d4,
+    };
+    let mut cands: Vec<String> = Vec::new();
+    if let Some(p) = known(g(0x33E28130, 0x4E1E, 0x4676, [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB])) {
+        cands.push(p); // Pictures
+    }
+    if let Some(p) = known(g(0x374DE290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B])) {
+        cands.push(p); // Downloads
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.to_string_lossy().into_owned());
+        }
+    }
+    cands.push(crate::store::data_dir().to_string_lossy().into_owned());
+    if let Ok(sd) = std::env::var("SystemDrive") {
+        cands.push(format!("{}\\", sd));
+    }
+    for c in cands {
+        let t = c.trim().trim_end_matches(['\\', '/']);
+        if t.len() >= 2 && std::path::Path::new(t).is_dir() {
+            return Some(wide(t));
+        }
+    }
+    None
+}
+
 fn pick_file_dialog_with_filter(owner: HWND, title_text: &str, filter_text: &str) -> Option<String> {
     static FN: OnceLock<Option<usize>> = OnceLock::new();
     let f = FN.get_or_init(|| dynamic_fn("comdlg32.dll", "GetOpenFileNameW").map(|p| p as usize));
     let Some(p) = *f else { return None };
     let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let title = wide(title_text);
+    let initial_dir = dialog_initial_dir();
     let mut file_buf = vec![0u16; 32768];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.l_struct_size = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -1555,6 +1627,9 @@ fn pick_file_dialog_with_filter(owner: HWND, title_text: &str, filter_text: &str
     ofn.lpstr_file = file_buf.as_mut_ptr();
     ofn.n_max_file = file_buf.len() as u32;
     ofn.lpstr_title = title.as_ptr();
+    if let Some(dir) = &initial_dir {
+        ofn.lpstr_initial_dir = dir.as_ptr();
+    }
     // OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER
     ofn.flags = 0x0000_0008 | 0x0000_0800 | 0x0000_1000 | 0x0008_0000;
     let func: unsafe extern "system" fn(*mut OPENFILENAMEW) -> BOOL =

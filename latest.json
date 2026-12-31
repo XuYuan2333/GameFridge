@@ -1,9 +1,9 @@
 {
-  "version": "0.20.9",
+  "version": "0.20.10",
   "asset": "GameToolbox.exe",
-  "sha256": "1b44a516edd2e7241f84efc23246c5e75b913a068a4c50ae7ab409979f3b26f0",
-  "size": 4751360,
-  "tag": "v0.20.9",
-  "notes": "修复封面像素长度不符：封面缓存原子写入，避免并发读写导致半截缓存；不完整旧缓存自动重下；编辑弹窗打开时暂停后台刮削。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.9"
+  "sha256": "97aee1375f82a8c2fae494958190d393aa48d02b3b5cb6d0a86fae4540aeff7d",
+  "size": 4754432,
+  "tag": "v0.20.10",
+  "notes": "修复上传本地封面提示「路径不存在」：文件对话框固定有效初始目录，不再依赖可能失效的进程当前目录；读取封面路径兜底去空白/引号。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.10"
 }
