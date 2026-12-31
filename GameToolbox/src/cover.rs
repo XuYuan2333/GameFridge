@@ -692,6 +692,238 @@ fn extract_html_title(html: &str) -> String {
         .collect()
 }
 
+// ---------------- SteamGridDB 公共接口（社区方案：无需 API Key，公开检索 + 封面资源） ----------------
+// 参考 NonSteamLaunchers-On-Steam-Deck 等社区项目的做法：
+//   搜索游戏：GET  /api/public/search/autocomplete?term=...
+//   取封面：  POST /api/public/search/assets  （asset_type=grid，维度 460x215 / 920x430）
+// 返回资源直链位于 cdn2.steamgriddb.com，可直接下载解码；比 Steam 商店接口稳定（后者在国内常超时）。
+
+const SGDB_BASE: &str = "https://www.steamgriddb.com/api/public";
+
+#[derive(Clone, Debug)]
+struct SgdbGame {
+    id: u64,
+    name: String,
+    verified: bool,
+    kinds: Vec<String>,
+}
+
+/// 清理搜索词：去掉商标符号 / 多余空白 / 常见导购词，避免把「封面」「游戏」等词带进接口。
+fn clean_cover_query(q: &str) -> String {
+    let s: String = q
+        .chars()
+        .filter(|c| !matches!(c, '™' | '®' | '©' | '\u{200b}' | '\u{feff}'))
+        .collect();
+    // 只去掉首尾的「游戏封面 / 封面 / cover」等搜索修饰词，避免破坏游戏名本身（如“游戏王”“Undercover”）
+    let mut t = s.trim();
+    loop {
+        let low = t.to_lowercase();
+        let mut changed = false;
+        for junk in ["游戏封面", "封面", "cover art", "box art"] {
+            if low.ends_with(junk) {
+                let cut = t.len() - junk.len();
+                t = t[..cut].trim_end_matches([' ', '-', '_', ':', '：', '·', '|']);
+                changed = true;
+                break;
+            }
+            if low.starts_with(junk) {
+                t = t[junk.len()..].trim_start_matches([' ', '-', '_', ':', '：', '·', '|']);
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sgdb_autocomplete(query: &str) -> Vec<SgdbGame> {
+    let q = clean_cover_query(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{}/search/autocomplete?term={}", SGDB_BASE, url_encode(&q));
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "application/json"),
+        ("Origin", "https://www.steamgriddb.com"),
+        ("Referer", "https://www.steamgriddb.com/"),
+    ];
+    let Ok((200, bytes)) = native::http_get_text_with_headers(&url, &headers, 512 * 1024, 6000) else {
+        return Vec::new();
+    };
+    parse_sgdb_autocomplete(&bytes)
+}
+
+fn parse_sgdb_autocomplete(bytes: &[u8]) -> Vec<SgdbGame> {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    if v.get("success").and_then(|x| x.as_bool()) != Some(true) {
+        return Vec::new();
+    }
+    let Some(arr) = v.get("data").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for it in arr {
+        let Some(id) = it.get("id").and_then(|x| x.as_u64()) else {
+            continue;
+        };
+        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let verified = it.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+        let kinds = it
+            .get("types")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        out.push(SgdbGame { id, name, verified, kinds });
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// 取某个 SteamGridDB 游戏的前若干张横版封面（grid）直链。
+fn sgdb_grid_urls(game_id: u64, limit: usize) -> Vec<String> {
+    let payload = json!({
+        "styles": ["all"],
+        "languages": ["en"],
+        "dimensions": ["460x215", "920x430"],
+        "formats": ["all"],
+        "order": "score_desc",
+        "game_id": [game_id],
+        "static": true,
+        "animated": false,
+        "nsfw": false,
+        "epilepsy": false,
+        "humor": false,
+        "untagged": true,
+        "asset_type": "grid",
+        "page": 0,
+        "limit": limit,
+        "user_steam64": null,
+        "user_steam64_likes": null
+    });
+    let body = payload.to_string();
+    let headers = [
+        ("User-Agent", BROWSER_UA),
+        ("Accept", "application/json"),
+        ("Content-Type", "application/json"),
+        ("Origin", "https://www.steamgriddb.com"),
+        ("Referer", "https://www.steamgriddb.com/"),
+    ];
+    let Ok((200, bytes)) = native::http_post_json(
+        &format!("{}/search/assets", SGDB_BASE),
+        &headers,
+        body.as_bytes(),
+        512 * 1024,
+        6500,
+    ) else {
+        return Vec::new();
+    };
+    parse_sgdb_assets(&bytes, limit)
+}
+
+fn parse_sgdb_assets(bytes: &[u8], limit: usize) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(assets) = v
+        .get("data")
+        .and_then(|x| x.get("assets"))
+        .and_then(|x| x.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in assets {
+        if a.get("is_deleted").and_then(|x| x.as_bool()) == Some(true)
+            || a.get("is_animated").and_then(|x| x.as_bool()) == Some(true)
+            || a.get("nsfw").and_then(|x| x.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let url = a.get("url").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        let low = url.to_lowercase();
+        if low.ends_with(".webp") || low.ends_with(".avif") || low.ends_with(".gif") {
+            continue;
+        }
+        if out.iter().any(|x: &String| x.eq_ignore_ascii_case(url)) {
+            continue;
+        }
+        out.push(url.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// 用游戏名在 SteamGridDB 搜索并返回成套封面候选（名称去重 + 相关度排序）。
+fn sgdb_cover_items(query: &str, max_items: usize) -> Vec<CoverItem> {
+    let q = clean_cover_query(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut games = sgdb_autocomplete(&q);
+    if games.is_empty() {
+        // 某些查询带副标题/版本号（例如「游戏名：副标题」）：尝试用冒号前的主标题再搜一次
+        if let Some((head, _)) = q.split_once([':', '：']) {
+            let head = head.trim();
+            if !head.is_empty() && head != q {
+                games = sgdb_autocomplete(head);
+            }
+        }
+    }
+    if games.is_empty() {
+        return Vec::new();
+    }
+    let rank_key = |g: &SgdbGame| -> (u8, u8, u8) {
+        let score = match_score(&g.name, &q);
+        let rel = if relevant_name(&g.name, &q) { 0 } else { 1 };
+        let kind = if g.kinds.iter().any(|k| k == "steam" || k == "egs") { 0 } else { 1 };
+        (score, rel, kind + if g.verified { 0 } else { 2 })
+    };
+    games.retain(|g| match_score(&g.name, &q) <= 3 || relevant_name(&g.name, &q));
+    if games.is_empty() {
+        return Vec::new();
+    }
+    games.sort_by_key(rank_key);
+    games.truncate(3);
+    let mut out: Vec<CoverItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (gi, g) in games.iter().enumerate() {
+        let want = if gi == 0 { 6.min(max_items) } else { 2 };
+        let urls = sgdb_grid_urls(g.id, want);
+        for u in urls {
+            if !seen.insert(u.to_lowercase()) {
+                continue;
+            }
+            let n = out.len() + 1;
+            let source = if n == 1 {
+                "SteamGridDB".to_string()
+            } else {
+                format!("SteamGridDB #{}", n)
+            };
+            out.push(CoverItem::network(g.name.clone(), u, &source));
+            if out.len() >= max_items {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn search_steam_covers(query: &str) -> Result<Vec<CoverItem>, String> {
     let url = format!(
         "https://store.steampowered.com/api/storesearch/?term={}&l=schinese&cc=CN",
@@ -799,7 +1031,7 @@ fn wikipedia_cover_items(lang: &str, query: &str) -> Vec<CoverItem> {
 fn bing_image_cover_items(query: &str) -> Vec<CoverItem> {
     let q = format!("{} 游戏封面", query);
     let url = format!(
-        "https://www.bing.com/images/search?q={}&form=HDRSC2&first=1",
+        "https://cn.bing.com/images/search?q={}&form=HDRSC2&first=1",
         url_encode(&q)
     );
     let headers = [
@@ -1030,12 +1262,17 @@ pub fn web_cover_candidates(query: &str) -> Vec<CoverItem> {
     ranked
 }
 
-/// 用游戏名搜索封面：Steam 商店 + 通用联网来源（非 Steam / 主机游戏也能找到封面）。
+/// 用游戏名搜索封面：优先 SteamGridDB 公共接口（社区通用、无需密钥、国内可直连），
+/// 搜不到再退回 Steam 商店 + 通用联网来源（Bangumi / 维基百科 / 必应图片 / 网页 OG）。
 /// 阻塞网络调用，由后台线程调用。
 pub fn search_covers(query: &str) -> Result<Vec<CoverItem>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("请先输入游戏名称".into());
+    }
+    let sgdb = sgdb_cover_items(q, 12);
+    if !sgdb.is_empty() {
+        return Ok(rank_items(sgdb, q));
     }
     let steam = search_steam_covers(q);
     let mut items = match &steam {
@@ -1048,7 +1285,7 @@ pub fn search_covers(query: &str) -> Result<Vec<CoverItem>, String> {
     let ranked = rank_items(items, q);
     if ranked.is_empty() {
         return Err(if steam.is_err() && !has_web {
-            "无法连接 Steam，联网搜索也未找到相关封面，请换关键词或上传封面".into()
+            "未找到相关游戏封面（SteamGridDB / Steam / 联网搜索均无结果），请换关键词或上传封面".into()
         } else {
             "未找到相关游戏封面，请换关键词、上传封面或检查网络".into()
         });
@@ -1084,15 +1321,42 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
     if appid.is_empty() || !appid.bytes().all(|b| b.is_ascii_digit()) {
         return Err("游戏 ID 无效".into());
     }
-    // Steam 新版游戏封面已经改成带哈希的 store_item_assets 路径，旧的固定 header.jpg 会 404：
-    // 先查 appdetails 拿官方 header_image（中文商店优先），再用旧静态地址兜底。
+    let mut last = "封面下载失败".to_string();
+    // 1) 先走 Steam CDN 官方横版头图（不依赖商店 API，国内通常可直连且最快）
+    for url in [
+        format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
+            appid
+        ),
+        format!(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
+            appid
+        ),
+        format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
+            appid
+        ),
+        format!(
+            "https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg",
+            appid
+        ),
+    ] {
+        match native::http_get_bytes(&url, 3 * 1024 * 1024, 6500) {
+            Ok(bytes) => match save_cover_bytes(&bytes) {
+                Ok(path) => return Ok(path),
+                Err(e) => last = e,
+            },
+            Err(e) => last = e,
+        }
+    }
+    // 2) 再用商店 appdetails 的 header_image / capsule_image 兜底
     let mut urls: Vec<String> = Vec::new();
     for lang in ["schinese", "english"] {
         let api = format!(
             "https://store.steampowered.com/api/appdetails?appids={}&l={}&cc=CN",
             appid, lang
         );
-        let Ok(bytes) = native::http_get_bytes(&api, 3 * 1024 * 1024, 8000) else {
+        let Ok(bytes) = native::http_get_bytes(&api, 3 * 1024 * 1024, 6000) else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1112,31 +1376,8 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
             break;
         }
     }
-    for url in [
-        format!(
-            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
-            appid
-        ),
-        format!(
-            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
-            appid
-        ),
-        format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
-            appid
-        ),
-        format!(
-            "https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg",
-            appid
-        ),
-    ] {
-        if !urls.iter().any(|x| x == &url) {
-            urls.push(url);
-        }
-    }
-    let mut last = "封面下载失败".to_string();
     for url in &urls {
-        match native::http_get_bytes(url, 3 * 1024 * 1024, 8000) {
+        match native::http_get_bytes(url, 3 * 1024 * 1024, 6500) {
             Ok(bytes) => match save_cover_bytes(&bytes) {
                 Ok(path) => return Ok(path),
                 Err(e) => last = e,
@@ -1147,18 +1388,45 @@ fn download_cover_for_appid(appid: &str) -> Result<String, String> {
     Err(last)
 }
 
-/// 按游戏名（可带 Steam AppID 提示）自动刮削封面，返回本地缓存路径。
-/// 顺序：Steam AppID 提示 → Steam 商店搜索 → 通用联网封面（Bangumi / 维基百科 / 必应图片 / 网页 OG）。
-pub fn scrape_cover(name: &str, appid_hint: Option<&str>) -> Result<String, String> {
-    let mut tried: HashSet<String> = HashSet::new();
-    let mut last_err: Option<String> = None;
-    if let Some(id) = appid_hint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        tried.insert(id.to_string());
-        match download_cover_for_appid(id) {
+fn first_existing_cover(urls: &[String]) -> Result<String, String> {
+    let mut last = "封面下载失败".to_string();
+    for u in urls {
+        match fetch_cover_by_url(u) {
             Ok(p) => return Ok(p),
-            Err(e) => last_err = Some(e),
+            Err(e) => last = e,
         }
     }
+    Err(last)
+}
+
+/// 按游戏名（可带 Steam AppID 与 AI 给出的英文/常用发行名）自动刮削封面，返回本地缓存路径。
+/// 顺序：Steam AppID 提示 → SteamGridDB（别名/主标题）→ Steam 商店搜索 → 通用联网来源。
+pub fn scrape_cover(name: &str, appid_hint: Option<&str>, alias: Option<&str>) -> Result<String, String> {
+    let mut last_err: Option<String> = None;
+    if let Some(id) = appid_hint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Ok(p) = download_cover_for_appid(id) {
+            return Ok(p);
+        }
+    }
+    // SteamGridDB：先试 AI 识别出的英文/发行名，再试游戏名本身
+    let mut queries: Vec<String> = Vec::new();
+    for raw in [alias.unwrap_or(""), name] {
+        let q = clean_cover_query(raw);
+        if !q.is_empty() && !queries.iter().any(|x| x.eq_ignore_ascii_case(&q)) {
+            queries.push(q);
+        }
+    }
+    for q in &queries {
+        let items = sgdb_cover_items(q, 3);
+        if !items.is_empty() {
+            let urls: Vec<String> = items.iter().map(|it| it.image_url.clone()).collect();
+            match first_existing_cover(&urls) {
+                Ok(p) => return Ok(p),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    // Steam 商店搜索 + 官方 CDN
     let steam_items = match search_steam_covers(name.trim()) {
         Ok(v) => v,
         Err(e) => {
@@ -1168,6 +1436,7 @@ pub fn scrape_cover(name: &str, appid_hint: Option<&str>) -> Result<String, Stri
             Vec::new()
         }
     };
+    let mut tried: HashSet<String> = HashSet::new();
     let mut tried_dl = 0usize;
     for it in &steam_items {
         if it.appid.is_empty() || !tried.insert(it.appid.clone()) {
@@ -1277,6 +1546,33 @@ mod tests {
         assert!(relevant_name("Ace Combat Zero box art - IGN", "Ace Combat Zero"));
         assert!(!relevant_name("关于腾讯 ACE 暴力扫盘的那些说法", "Ace Combat Zero"));
         assert!(relevant_name("影之刃零 官方海报", "影之刃零"));
+    }
+
+    #[test]
+    fn sgdb_autocomplete_parsing_works() {
+        let raw = br#"{"success":true,"data":[{"id":4997889,"name":"Hades","verified":true,"types":["steam","egs"]},{"id":5376530,"name":"Hades II","verified":true,"types":["steam"]}]}"#;
+        let games = parse_sgdb_autocomplete(raw);
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].id, 4997889);
+        assert_eq!(games[0].name, "Hades");
+        assert!(games[0].verified);
+        assert_eq!(games[0].kinds, vec!["steam".to_string(), "egs".to_string()]);
+    }
+
+    #[test]
+    fn sgdb_assets_parsing_filters_animated_and_webp() {
+        let raw = br#"{"success":true,"data":{"assets":[{"url":"https://cdn2.steamgriddb.com/grid/a.png","nsfw":false,"is_animated":false,"is_deleted":false},{"url":"https://cdn2.steamgriddb.com/grid/b.webp","nsfw":false,"is_animated":false,"is_deleted":false},{"url":"https://cdn2.steamgriddb.com/grid/c.mp4","nsfw":false,"is_animated":true,"is_deleted":false},{"url":"https://cdn2.steamgriddb.com/grid/d.jpg","nsfw":false,"is_animated":false,"is_deleted":false}]}}"#;
+        let urls = parse_sgdb_assets(raw, 5);
+        assert_eq!(urls, vec!["https://cdn2.steamgriddb.com/grid/a.png".to_string(), "https://cdn2.steamgriddb.com/grid/d.jpg".to_string()]);
+    }
+
+    #[test]
+    fn clean_query_strips_junk_words() {
+        assert_eq!(clean_cover_query("黑神话：悟空 游戏封面"), "黑神话：悟空");
+        assert_eq!(clean_cover_query("  Hades™  "), "Hades");
+        assert_eq!(clean_cover_query("游戏王：大师决斗"), "游戏王：大师决斗");
+        assert_eq!(clean_cover_query("Undercover"), "Undercover");
+        assert_eq!(clean_cover_query("Hades II cover art"), "Hades II");
     }
 
     #[test]

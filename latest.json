@@ -1,9 +1,9 @@
 {
-  "version": "0.27.0",
+  "version": "0.28.0",
   "asset": "GameToolbox.exe",
-  "sha256": "f1c960960a7212ee81e5cf0e22a938f502869fa8454efe7571378a002c25a533",
-  "size": 4785152,
-  "tag": "v0.27.0",
-  "notes": "默认主题恢复最早红黑 ROG 版本（红竖条标题栏、胶囊高亮底部导航、10px/12px 圆角与原版控件）；动态背景保留 v0.26「轨道核心 Orbital Core」程序化自绘（深空星点+橙红能量核与吸积盘+6 条蓝紫粉发光椭圆轨道与沿轨亮弧能量珠，10s 无缝循环，约 12fps）；设置页主题选项为「默认 / 经典红黑」与「动态背景 / 轨道能量环」。功能与交互不变。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.27.0"
+  "sha256": "c08cc3120a7a65186cc3e68ef4e6b81333c8f1d9e31e721cecb242b07a767318",
+  "size": 4817408,
+  "tag": "v0.28.0",
+  "notes": "封面搜索与自动刮削重做：接入社区常用的 SteamGridDB 公共接口（无需 API Key，autocomplete 搜游戏 + assets 取横版 grid 封面），作为搜索/刮削首选；Steam 官方封面改为优先直连 Steam CDN header，再 appdetails 兜底；AI 识别提示词新增 cover_query（英文/常用发行名）并按别名优先检索；搜索词自动清理“游戏封面 / cover art”等修饰词；cn.bing.com / Bangumi / 维基 / 网页 OG 作为兜底。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.28.0"
 }

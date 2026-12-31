@@ -1904,14 +1904,15 @@ fn build_prompt(info: &FolderInfo, search_ctx: &str, known_name: &str) -> String
 {known_line}请根据文件夹信息与搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
 要求：\n\
 1. 只输出一个 JSON 对象，不要输出 Markdown、代码围栏或额外解释。\n\
-2. JSON 结构：{{\"game_name\":\"游戏官方名称\",\"appid\":\"Steam AppID 纯数字，没有就留空\",\"save_paths\":[{{\"path\":\"存档文件夹\",\"confidence\":0.9,\"note\":\"依据\"}}],\"notes\":\"简短中文说明\"}}。\n\
+2. JSON 结构：{{\"game_name\":\"游戏官方名称\",\"cover_query\":\"封面搜索用英文/常用发行名（官方名非英文时必填，例如 Black Myth: Wukong；否则留空）\",\"appid\":\"Steam AppID 纯数字，没有就留空\",\"save_paths\":[{{\"path\":\"存档文件夹\",\"confidence\":0.9,\"note\":\"依据\"}}],\"notes\":\"简短中文说明\"}}。\n\
 3. 游戏名优先采用可执行文件版本信息 / Steam 清单里的产品名（不要用被改过的安装文件夹名，例如 HPKZ8 这种随机目录名）。\n\
 4. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件，如果资料给的是文件请取所在文件夹）。\n\
 5. 如果摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接用 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
 6. path 优先使用这些跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 可写 <steam>\\userdata\\*\\<appid>\\...。\n\
 7. 动态账号目录（SteamID64、用户 ID 等）必须写成 `*` 通配符，例如 `<gamedir>\\PBZ\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*`；绝对不要写成 `<SteamID64>` 这种尖括号占位符，否则程序无法解析。\n\
 8. 只有搜索结果/摘要能支持的路径才放前面；不确定时仍要给出最可能的候选并在 note 说明不确定，不要留空 save_paths。不要虚构游戏名。\n\
-9. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n",
+9. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n\
+10. cover_query 只填游戏本名，不要加「游戏封面 / cover / 下载」等词，不要带版本号；若 game_name 已是英文常用名可留空。\n",
         info.summary,
         if search_ctx.is_empty() { "（未获取到搜索结果，请基于游戏名与安装文件常识判断）\n" } else { "" },
         search_ctx,
@@ -2073,8 +2074,23 @@ pub fn recognize_and_configure(
         }
     }
     let cover_search_name = if !ai_name.is_empty() { ai_name } else { name.clone() };
-    let cover = cover::scrape_cover(&cover_search_name, if appid.is_empty() { None } else { Some(&appid) })
-        .unwrap_or_default();
+    let cover_query = v
+        .get("cover_query")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let alias = if cover_query.is_empty() || cover_query.eq_ignore_ascii_case(&cover_search_name) {
+        None
+    } else {
+        Some(cover_query.as_str())
+    };
+    let cover = cover::scrape_cover(
+        &cover_search_name,
+        if appid.is_empty() { None } else { Some(&appid) },
+        alias,
+    )
+    .unwrap_or_default();
 
     Ok(AiSaveResult {
         game_name: name,

@@ -464,7 +464,7 @@ impl App {
         m.cover_busy = true;
         m.error = None;
         m.cover_note = match &mode {
-            CoverJobMode::Scrape => "正在刮削封面（Steam + 联网搜索）…".into(),
+            CoverJobMode::Scrape => "正在刮削封面（SteamGridDB / Steam）…".into(),
             CoverJobMode::AppId(_) | CoverJobMode::Url(_) => "正在下载封面…".into(),
             CoverJobMode::Local(_) => "正在处理图片…".into(),
         };
@@ -472,7 +472,7 @@ impl App {
         let appid = m.appid.clone();
         self.spawn_save_job(ctx, move || {
             let result = match mode {
-                CoverJobMode::Scrape => cover::scrape_cover(&name, appid.as_deref()),
+                CoverJobMode::Scrape => cover::scrape_cover(&name, appid.as_deref(), None),
                 CoverJobMode::AppId(id) => cover::fetch_cover_by_appid(&id),
                 CoverJobMode::Url(url) => cover::fetch_cover_by_url(&url),
                 CoverJobMode::Local(path) => cover::save_cover_from_file(&path),
@@ -498,7 +498,7 @@ impl App {
         }
         m.search_busy = true;
         m.error = None;
-        m.cover_note = "正在搜索封面（Steam + 联网搜索）…".into();
+        m.cover_note = "正在搜索封面（SteamGridDB / Steam）…".into();
         m.results_open = false;
         m.results.clear();
         let gen = m.gen;
@@ -735,10 +735,10 @@ impl App {
                 let result = if !appid.trim().is_empty() {
                     match cover::fetch_cover_by_appid(&appid) {
                         Ok(p) => Ok(p),
-                        Err(_) => cover::scrape_cover(&name, Some(&appid)),
+                        Err(_) => cover::scrape_cover(&name, Some(&appid), None),
                     }
                 } else {
-                    cover::scrape_cover(&name, None)
+                    cover::scrape_cover(&name, None, None)
                 };
                 SaveAutoMsg::Cover {
                     appid,
@@ -3061,7 +3061,7 @@ impl App {
                 let busy = self.save_game_modal.as_ref().map(|m| m.cover_busy).unwrap_or(false);
                 if busy {
                     self.spawn_save_job(ctx, move || {
-                        let result = cover::scrape_cover(&name, appid.as_deref());
+                        let result = cover::scrape_cover(&name, appid.as_deref(), None);
                         SaveBgMsg::Cover { gen: gen2, result }
                     });
                 }
