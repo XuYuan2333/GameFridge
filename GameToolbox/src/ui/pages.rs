@@ -102,7 +102,16 @@ fn target_meta(e: &crate::native::WindowEntry) -> String {
 }
 
 pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
-    p.rect(r, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
+    let radius = theme::RADIUS_CARD;
+    p.rect(r, Rounding::same(radius), fill, Stroke::new(1.0_f32, stroke));
+    // 顶部 1px 内高光：纯线条，给深色卡片一点层次（几乎零开销）
+    p.line_segment(
+        [
+            Pos2::new(r.left() + radius, r.top() + 0.8),
+            Pos2::new(r.right() - radius, r.top() + 0.8),
+        ],
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 7)),
+    );
 }
 
 fn preset_tile(ui: &Ui, p: &egui::Painter, nav: &mut Nav, id: u64, rect: Rect, label: &str, selected: bool) -> bool {
@@ -1064,7 +1073,6 @@ impl App {
         const BEH_H: f32 = 150.0;
         const DISP_TOP: f32 = BEH_TOP + BEH_H + CARD_GAP;
         const DISP_HEADER: f32 = 40.0;
-        const DISP_CARD_H: f32 = 92.0;
         const DISP_CARD_GAP: f32 = 8.0;
         const DISP_PAD: f32 = 8.0;
         let displays = native::list_displays();
@@ -1081,8 +1089,12 @@ impl App {
             .or_else(|| displays.iter().position(|d| d.primary))
             .unwrap_or(0);
         let disp_n = displays.len().max(1);
-        let disp_rows = (disp_n + 1) / 2;
-        let disp_grid_h = disp_rows as f32 * DISP_CARD_H
+        // 只有一块屏（掌机最常见）：压成单行 48px，不再画一个大示意图卡片白占半屏
+        let disp_single = disp_n <= 1;
+        let disp_cols = if disp_single { 1 } else { 2 };
+        let disp_card_h: f32 = if disp_single { 48.0 } else { 92.0 };
+        let disp_rows = (disp_n + disp_cols - 1) / disp_cols;
+        let disp_grid_h = disp_rows as f32 * disp_card_h
             + (disp_rows as f32 - 1.0).max(0.0) * DISP_CARD_GAP;
         let disp_h = DISP_HEADER + disp_grid_h + DISP_PAD;
         let pause_top = DISP_TOP + disp_h + CARD_GAP;
@@ -1111,9 +1123,9 @@ impl App {
                     ids::SET_AUTOSTART => Some((BEH_TOP + 100.0, 46.0)),
                     _ if ids::display_idx(cur).is_some() => {
                         let i = ids::display_idx(cur).unwrap_or(0).min(disp_n - 1);
-                        let row = i / 2;
-                        let top = DISP_TOP + DISP_HEADER + row as f32 * (DISP_CARD_H + DISP_CARD_GAP);
-                        Some((top, DISP_CARD_H + 8.0))
+                        let row = i / disp_cols;
+                        let top = DISP_TOP + DISP_HEADER + row as f32 * (disp_card_h + DISP_CARD_GAP);
+                        Some((top, disp_card_h + 8.0))
                     }
                     ids::SET_HOLD_MINUS | ids::SET_HOLD_PLUS => Some((pause_top + 4.0, 46.0)),
                     ids::SET_SLEEP_MINUS | ids::SET_SLEEP_PLUS => Some((pause_top + 49.0, 46.0)),
@@ -1271,10 +1283,14 @@ impl App {
         let grid_top = disp_card.top() + DISP_HEADER;
         let inner_left = disp_card.left() + 8.0;
         let inner_w = cw - 16.0;
-        let col_w = ((inner_w - DISP_CARD_GAP) * 0.5).max(120.0);
+        let col_w = if disp_cols == 1 {
+            inner_w
+        } else {
+            ((inner_w - DISP_CARD_GAP) * 0.5).max(120.0)
+        };
         if displays.is_empty() {
             p.text(
-                Pos2::new(disp_card.center().x, grid_top + DISP_CARD_H * 0.5),
+                Pos2::new(disp_card.center().x, grid_top + disp_card_h * 0.5),
                 Align2::CENTER_CENTER,
                 "未检测到显示器",
                 prop(11.5),
@@ -1282,17 +1298,17 @@ impl App {
             );
         }
         for (i, d) in displays.iter().enumerate() {
-            let row = i / 2;
-            let col = i % 2;
-            let row_count = (displays.len() - row * 2).min(2);
+            let row = i / disp_cols;
+            let col = i % disp_cols;
+            let row_count = (displays.len() - row * disp_cols).min(disp_cols);
             let row_w = row_count as f32 * col_w + (row_count as f32 - 1.0) * DISP_CARD_GAP;
             let row_x = inner_left + ((inner_w - row_w) * 0.5).max(0.0);
             let card = Rect::from_min_size(
                 Pos2::new(
                     row_x + col as f32 * (col_w + DISP_CARD_GAP),
-                    grid_top + row as f32 * (DISP_CARD_H + DISP_CARD_GAP),
+                    grid_top + row as f32 * (disp_card_h + DISP_CARD_GAP),
                 ),
-                egui::vec2(col_w, DISP_CARD_H),
+                egui::vec2(col_w, disp_card_h),
             );
             let id = ids::display_card(i);
             let resp = ui.interact(card, Id::new(id), Sense::click());
@@ -1314,6 +1330,42 @@ impl App {
             let stroke = mix(mix(BORDER, BORDER_LIGHT, hover_t), PURPLE, sel_t);
             p.rect(card, Rounding::same(10.0), fill, Stroke::new(1.0 + 0.5 * sel_t, stroke));
 
+            let name = if d.primary {
+                "主屏".to_string()
+            } else {
+                format!("显示器 {}", i + 1)
+            };
+            if disp_single {
+                // 单屏紧凑行：图标 + 主屏 / 分辨率 + 选中勾
+                let ic = Rect::from_min_size(
+                    Pos2::new(card.left() + 12.0, card.center().y - 15.0),
+                    egui::vec2(30.0, 30.0),
+                );
+                p.rect_filled(ic, Rounding::same(8.0), mix(CARD3, PURPLE_BG, 0.25 * sel_t));
+                draw_icon(&p, "window", ic.center(), 6.4, mix(TEXT2, PURPLE, sel_t), 1.75);
+                p.text(
+                    Pos2::new(card.left() + 52.0, card.center().y),
+                    Align2::LEFT_CENTER,
+                    &name,
+                    bold(12.2),
+                    if selected { TEXT } else { TEXT2 },
+                );
+                p.text(
+                    Pos2::new(card.right() - 38.0, card.center().y),
+                    Align2::RIGHT_CENTER,
+                    format!("{}×{}", d.width, d.height),
+                    prop(10.0),
+                    if selected { TEXT2 } else { TEXT3 },
+                );
+                if sel_t > 0.02 {
+                    let a = (sel_t * 255.0) as u8;
+                    let badge = Pos2::new(card.right() - 18.0, card.center().y);
+                    p.circle_filled(badge, 7.5, alpha(PURPLE, a));
+                    draw_icon(&p, "check", badge, 3.2, alpha(Color32::WHITE, a), 1.6);
+                }
+                focus_ring(ui, &p, id, card, 10.0, focused);
+                continue;
+            }
             // 显示器示意图：按真实宽高比画屏幕 + 支架
             let ratio = (d.width as f32 / d.height.max(1) as f32).clamp(1.0, 2.8);
             let max_w = (col_w - 36.0).clamp(40.0, 64.0);
@@ -1356,11 +1408,6 @@ impl App {
             );
             p.rect_filled(base, Rounding::same(1.1), alpha(stand_col, 220));
 
-            let name = if d.primary {
-                "主屏".to_string()
-            } else {
-                format!("显示器 {}", i + 1)
-            };
             p.text(
                 Pos2::new(card.center().x, card.top() + 62.0),
                 Align2::CENTER_CENTER,

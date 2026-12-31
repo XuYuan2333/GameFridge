@@ -331,6 +331,17 @@ pub enum Page {
 }
 
 impl Page {
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Home => "控制台",
+            Page::Fridge => "游戏冰箱",
+            Page::Limiter => "帧率锁定",
+            Page::Process => "进程管理",
+            Page::Macros => "快捷磁贴",
+            Page::SaveSync => "存档同步",
+            Page::Settings => "设置",
+        }
+    }
     pub fn index(self) -> i32 {
         match self {
             Page::Home => 0,
@@ -3008,9 +3019,9 @@ impl App {
         let p = ui.painter().clone();
         theme::panel_background(&p, full);
 
-        let header_h = 52.0;
-        // 7 个标签分两排（上 4 下 3），比左侧栏更适配窄右面板，也不压缩横向内容
-        let nav_h = 100.0;
+        let header_h = 54.0;
+        // 7 个标签单排等宽：比两排省 38px 高度，把空间让给内容区
+        let nav_h = 62.0;
         let header = Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + header_h));
         let nav_rect = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - nav_h), full.max);
         let content = Rect::from_min_max(
@@ -3020,14 +3031,14 @@ impl App {
 
         self.draw_header(ui, ctx, header);
 
-        // 页面切换：轻量横向滑入（约 0.18s，纯坐标偏移，不额外分配纹理）
+        // 页面切换：轻量横向滑入（约 0.16s，纯坐标偏移，不额外分配纹理）
         let mut page_dx = 0.0;
         if let Some((start, dir)) = self.page_slide {
-            let t = (start.elapsed().as_secs_f32() / 0.18).min(1.0);
+            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.0);
             if t >= 1.0 {
                 self.page_slide = None;
             } else {
-                page_dx = dir * (1.0 - ease_out_cubic(t)) * 26.0;
+                page_dx = dir * (1.0 - ease_out_cubic(t)) * 18.0;
                 ctx.request_repaint_after(Duration::from_millis(15));
             }
         }
@@ -3051,6 +3062,10 @@ impl App {
         ui.set_clip_rect(full);
         self.draw_bottom_nav(ui, ctx, nav_rect);
         self.draw_toast(&p, nav_rect, content, ctx);
+        // 弹窗打开时拦截底层点击（注册在导航之后才能盖住导航/标题栏；弹窗都在 Foreground 层不受影响）
+        if self.any_modal_open() {
+            let _ = ui.interact(full, Id::new("modal_input_blocker"), Sense::click());
+        }
 
         if self.recording.is_some() {
             self.draw_recording_overlay(ctx, full);
@@ -3072,47 +3087,93 @@ impl App {
         }
     }
 
+    /// 是否有浮层/弹窗正在最前面（用于屏蔽底层导航与标题栏点击）。
+    fn any_modal_open(&self) -> bool {
+        self.recording.is_some()
+            || self.name_modal.is_some()
+            || self.args_modal.is_some()
+            || self.save_game_modal.is_some()
+            || self.cloud_login.is_some()
+            || self.save_cloud_choice.is_some()
+            || self.fridge_close_confirm.is_some()
+            || self.process_search_modal
+            || self.process_detail.is_some()
+            || self.macro_modal.is_some()
+            || self.macro_delay_modal.is_some()
+            || self.macro_fps_modal.is_some()
+            || self.vk_modal.is_some()
+    }
+
     fn draw_header(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        // 左侧 ROG 红竖条 + 标题
-        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 14.0), egui::vec2(4.0, 24.0));
+        // 左侧 ROG 红竖条 + 标题 + 当前页面标签
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), egui::vec2(4.0, 22.0));
         p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
+        let title = "掌机拓展工具箱";
         p.text(
-            Pos2::new(rect.left() + 27.0, rect.center().y),
+            Pos2::new(rect.left() + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
-            "掌机拓展工具箱",
-            bold(16.0),
+            title,
+            bold(15.5),
             TEXT,
         );
+        let title_w = p
+            .layout_no_wrap(title.to_string(), bold(15.5), TEXT)
+            .size()
+            .x;
+        let page_label = self.page.label();
+        let page_lw = p
+            .layout_no_wrap(page_label.to_string(), prop(9.8), TEXT2)
+            .size()
+            .x;
+        let chip_w = page_lw + 18.0;
+        let chip_h = 22.0;
+        let chip_left = rect.left() + 26.0 + title_w + 10.0;
+        let close_left = rect.right() - 14.0 - 40.0;
+        if chip_left + chip_w < close_left - 8.0 {
+            let chip = Rect::from_min_size(
+                Pos2::new(chip_left, rect.center().y - chip_h * 0.5),
+                egui::vec2(chip_w, chip_h),
+            );
+            p.rect_filled(chip, Rounding::same(6.0), alpha(CARD2, 230));
+            p.rect(chip, Rounding::same(6.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(BORDER, 210)));
+            p.text(chip.center() + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, page_label, prop(9.8), TEXT2);
+        }
 
-        // 右上关闭（收起面板到托盘）
+        // 右上关闭（收起面板到托盘）—— 40×40 触控热区
         let close = Rect::from_min_size(
-            Pos2::new(rect.right() - 14.0 - 36.0, rect.top() + 8.0),
-            egui::vec2(36.0, 36.0),
+            Pos2::new(close_left, rect.top() + 7.0),
+            egui::vec2(40.0, 40.0),
         );
         let resp = ui.interact(close, Id::new(ids::PANEL_HIDE), Sense::click());
         let focused = self.nav.register(ids::PANEL_HIDE, close);
         let hovered = resp.hovered();
-        if hovered {
-            p.rect_filled(close, Rounding::same(8.0), CARD_HOVER);
+        let hover_t = anim_bool(ui.ctx(), Id::new("header_close_hover"), hovered, 0.10);
+        if hover_t > 0.01 {
+            p.rect_filled(close, Rounding::same(12.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
+            p.rect(
+                close,
+                Rounding::same(12.0),
+                Color32::TRANSPARENT,
+                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (160.0 * hover_t) as u8)),
+            );
         }
         draw_icon(
             &p,
             "close",
             close.center(),
-            7.2,
-            if hovered || focused { TEXT } else { TEXT2 },
+            7.4,
+            mix(TEXT2, TEXT, hover_t),
             2.0,
         );
         if resp.clicked() {
             self.nav.focus(ids::PANEL_HIDE);
             self.pending_actions.push(ids::PANEL_HIDE);
         }
-        focus_ring(ui, &p, ids::PANEL_HIDE, close, 8.0, focused);
+        focus_ring(ui, &p, ids::PANEL_HIDE, close, 12.0, focused);
 
         // 底部细分隔线
         hairline(&p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 0.5);
-        // 左下小状态点（联动 / 托盘）
         let _ = ctx;
     }
 
@@ -3120,89 +3181,92 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
-        let row1: [(u64, &str, &str, Page); 4] = [
+        let items: [(u64, &str, &str, Page); 7] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
             (ids::NAV_PROCESS, "cpu", "进程", Page::Process),
-        ];
-        let row2: [(u64, &str, &str, Page); 3] = [
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
             (ids::NAV_SAVE, "sync", "存档", Page::SaveSync),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
-        let row_h = 45.0f32;
-        let gap_y = 2.0f32;
-        let top_pad = 4.0f32;
-        let draw_item = |nav: &mut Nav, pending: &mut Vec<u64>, r: Rect, id: u64, icon: &str, label: &str, page: Page| {
-            let resp = ui.interact(r, Id::new(id), Sense::click());
-            let focused = nav.register(id, r);
-            let active = self.page == page;
+        let cell_w = rect.width() / items.len() as f32;
+        let top_pad = 5.0_f32;
+        let item_h = rect.height() - top_pad * 2.0;
+        for (i, (id, icon, label, page)) in items.iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(rect.left() + i as f32 * cell_w + 2.0, rect.top() + top_pad),
+                egui::vec2(cell_w - 4.0, item_h),
+            );
+            let resp = ui.interact(r, Id::new(*id), Sense::click());
+            let focused = self.nav.register(*id, r);
+            let active = self.page == *page;
             let hovered = resp.hovered();
-            let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", id)), active, 0.16);
-            let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", id)), hovered, 0.10);
-            let bg_t = active_t.max(hover_t * 0.65);
+            let active_t = anim_bool(ui.ctx(), Id::new(("nav_active", *id)), active, 0.16);
+            let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
+            let bg_t = active_t.max(hover_t * 0.6);
             if bg_t > 0.01 {
-                let target_bg = if active { CARD2 } else { CARD };
-                p.rect_filled(r, Rounding::same(9.0), mix(nav_bg(), target_bg, bg_t));
+                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.35) } else { CARD };
+                p.rect_filled(r, Rounding::same(12.0), mix(nav_bg(), target_bg, bg_t));
+                if active_t > 0.01 {
+                    p.rect(
+                        r,
+                        Rounding::same(12.0),
+                        Color32::TRANSPARENT,
+                        Stroke::new(1.0_f32, alpha(ROG_RED, (95.0 * active_t) as u8)),
+                    );
+                }
             }
             if active_t > 0.01 {
-                let bw = 28.0 * (0.35 + 0.65 * active_t);
+                let bw = 18.0 * (0.4 + 0.6 * active_t);
                 let bar = Rect::from_min_size(
-                    Pos2::new(r.center().x - bw / 2.0, r.top() + 2.0),
-                    egui::vec2(bw, 3.0),
+                    Pos2::new(r.center().x - bw / 2.0, r.top() + 1.0),
+                    egui::vec2(bw, 2.6),
                 );
-                p.rect_filled(bar, Rounding::same(1.5), alpha(ROG_RED, (255.0 * active_t) as u8));
+                p.rect_filled(bar, Rounding::same(1.3), alpha(ROG_RED, (255.0 * active_t) as u8));
             }
             let focus_t = if focused { 1.0 } else { 0.0 };
-            let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.6);
+            let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.55);
             let color = mix(TEXT3, TEXT, text_t);
             let icon_color = mix(color, ROG_RED, active_t);
-            draw_icon(&p, icon, Pos2::new(r.center().x, r.top() + 16.0), 9.8, icon_color, 1.85);
+            draw_icon(
+                &p,
+                icon,
+                Pos2::new(r.center().x, r.top() + item_h * 0.36),
+                9.2,
+                icon_color,
+                1.85,
+            );
             p.text(
-                Pos2::new(r.center().x, r.top() + 34.0),
+                Pos2::new(r.center().x, r.top() + item_h * 0.76),
                 Align2::CENTER_CENTER,
                 label,
-                if active { bold(10.6) } else { prop(10.6) },
+                if active { bold(10.0) } else { prop(10.0) },
                 color,
             );
             if resp.clicked() {
-                nav.focus(id);
-                pending.push(id);
+                self.nav.focus(*id);
+                self.pending_actions.push(*id);
             }
-            focus_ring(ui, &p, id, r, 9.0, focused);
-        };
-        let w1 = rect.width() / 4.0;
-        for (i, (id, icon, label, page)) in row1.iter().enumerate() {
-            let r = Rect::from_min_size(
-                Pos2::new(rect.left() + i as f32 * w1 + 3.0, rect.top() + top_pad),
-                egui::vec2(w1 - 6.0, row_h),
-            );
-            draw_item(&mut self.nav, &mut self.pending_actions, r, *id, icon, label, *page);
-        }
-        let w2 = rect.width() / 3.0;
-        let row2_top = rect.top() + top_pad + row_h + gap_y;
-        for (i, (id, icon, label, page)) in row2.iter().enumerate() {
-            let r = Rect::from_min_size(
-                Pos2::new(rect.left() + i as f32 * w2 + 4.0, row2_top),
-                egui::vec2(w2 - 8.0, row_h),
-            );
-            draw_item(&mut self.nav, &mut self.pending_actions, r, *id, icon, label, *page);
+            focus_ring(ui, &p, *id, r, 12.0, focused);
         }
     }
 
-    fn draw_toast(&self, p: &egui::Painter, nav_rect: Rect, content: Rect, ctx: &Context) {
-        let Some((text, error, at)) = &self.status else {
+    fn draw_toast(&mut self, p: &egui::Painter, nav_rect: Rect, content: Rect, ctx: &Context) {
+        let Some((text, error, at)) = self.status.clone() else {
             return;
         };
+        let life = theme::toast_lifetime(error);
         let elapsed = at.elapsed();
-        if elapsed > Duration::from_millis(4200) {
+        if elapsed > life {
+            self.status = None;
             return;
         }
+        let life_s = life.as_secs_f32();
         let (t_in, t_out) = if animations_enabled() {
             let t_in = ease_out_cubic((elapsed.as_secs_f32() / 0.16).min(1.0));
-            let t_out = if elapsed > Duration::from_millis(3980) {
-                (1.0 - ((elapsed.as_secs_f32() - 3.98) / 0.22).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            let t_out = if elapsed.as_secs_f32() > life_s - 0.22 {
+                (1.0 - ((elapsed.as_secs_f32() - (life_s - 0.22)) / 0.22)).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -3212,7 +3276,7 @@ impl App {
         };
         let opacity = (t_in * t_out).clamp(0.0, 1.0);
         if opacity <= 0.01 {
-            if elapsed > Duration::from_millis(150) {
+            if elapsed > Duration::from_millis(150) && elapsed.as_secs_f32() < life_s - 0.26 {
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
             return;
@@ -3222,39 +3286,54 @@ impl App {
         pp.set_opacity(opacity);
         let p = &pp;
         let max_w = content.width() - 8.0;
-        let tw = p
-            .layout_no_wrap(text.clone(), prop(11.5), TEXT)
-            .size()
-            .x
-            .min(max_w - 44.0);
-        let w = (tw + 44.0).clamp(120.0, max_w);
-        let r = Rect::from_min_size(
-            Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 50.0 + dy),
-            egui::vec2(w, 40.0),
-        );
-        let (bg, border, fg) = if *error {
-            (Color32::from_rgb(0x2A, 0x10, 0x14), alpha(RED, 200), Color32::from_rgb(0xFF, 0xD9, 0xDC))
+        let (fg, bg, border) = if error {
+            (
+                Color32::from_rgb(0xFF, 0xDC, 0xDF),
+                Color32::from_rgb(0x2C, 0x11, 0x16),
+                alpha(RED, 200),
+            )
         } else {
-            (mix(CARD3, BLUE_BG, 0.45), alpha(BLUE, 170), TEXT)
+            (TEXT, mix(CARD3, BLUE_BG, 0.45), alpha(BLUE, 170))
         };
-        p.rect(r, Rounding::same(9.0), bg, Stroke::new(1.0_f32, border));
+        let inner_w = (max_w - 58.0).max(80.0);
+        let mut galley = p.layout(text.clone(), prop(11.2), fg, inner_w);
+        // 超长报错最多显示两行，超出用省略号，避免文字溢出提示条
+        if galley.size().y > 58.0 {
+            let cut: String = text.chars().take(64).collect();
+            galley = p.layout(format!("{}…", cut.trim_end()), prop(11.2), fg, inner_w);
+        }
+        let text_h = galley.size().y.min(58.0);
+        let w = (galley.size().x.max(inner_w.min(galley.size().x)) + 58.0)
+            .clamp(132.0, max_w);
+        let h = (text_h + 20.0).clamp(40.0, 76.0);
+        let r = Rect::from_min_size(
+            Pos2::new(content.center().x - w / 2.0, nav_rect.top() - 12.0 - h + dy),
+            egui::vec2(w, h),
+        );
+        p.rect(r, Rounding::same(12.0), bg, Stroke::new(1.0_f32, border));
         draw_icon(
             p,
-            if *error { "info" } else { "check" },
-            Pos2::new(r.left() + 18.0, r.center().y),
+            if error { "info" } else { "check" },
+            Pos2::new(r.left() + 19.0, r.center().y),
             7.0,
-            if *error { RED } else { BLUE },
+            if error { RED } else { BLUE },
             2.0,
         );
-        text_elided(
-            p,
-            Pos2::new(r.left() + 32.0, r.center().y + 0.5),
-            Align2::LEFT_CENTER,
-            text,
-            prop(11.5),
+        p.galley(
+            Pos2::new(r.left() + 34.0, r.center().y - text_h / 2.0),
+            galley,
             fg,
-            w - 42.0,
         );
+        // 点一下提示条即可关闭（长报错不用等自动消失）
+        let resp = ctx.input(|i| i.pointer.any_click()).then(|| ()).is_some()
+            && ctx
+                .pointer_interact_pos()
+                .map(|pos| r.contains(pos))
+                .unwrap_or(false);
+        if resp {
+            self.status = None;
+            ctx.request_repaint();
+        }
     }
 
     pub fn draw_recording_overlay(&mut self, ctx: &Context, full: Rect) {
@@ -3641,10 +3720,11 @@ impl App {
         let toast_anim = self
             .status
             .as_ref()
-            .map(|(_, _, at)| {
+            .map(|(_, err, at)| {
                 let e = at.elapsed();
+                let life = theme::toast_lifetime(*err);
                 e < Duration::from_millis(260)
-                    || (e > Duration::from_millis(3950) && e < Duration::from_millis(4260))
+                    || (e > life.saturating_sub(Duration::from_millis(260)) && e < life)
             })
             .unwrap_or(false);
         let modal_anim = self.modal_kind != 0
@@ -3677,7 +3757,7 @@ impl App {
             || self
                 .status
                 .as_ref()
-                .map(|(_, _, at)| at.elapsed() < Duration::from_millis(4300))
+                .map(|(_, err, at)| at.elapsed() < theme::toast_lifetime(*err))
                 .unwrap_or(false);
         let delay = if self.recording.is_some()
             || animating
@@ -3700,7 +3780,7 @@ impl App {
         } else if hot {
             200
         } else {
-            450
+            600
         };
         ctx.request_repaint_after(Duration::from_millis(delay));
     }

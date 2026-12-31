@@ -1,9 +1,9 @@
 {
-  "version": "0.20.12",
+  "version": "0.21.0",
   "asset": "GameToolbox.exe",
-  "sha256": "8a202fb8df2f99c5b4e7c656e2485c32530b245441fd97c6898820ba463c9225",
-  "size": 4754944,
-  "tag": "v0.20.12",
-  "notes": "真正修复封面不显示/像素长度不符/文件校验不完整：缓存头为4字节而读端按8字节跳过，统一为4字节（总长57604），已有缓存无需重下即可显示。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.20.12"
+  "sha256": "c45c8cd96a2b30e29f6dee1fc59f7a424a8676c483939529d9c5a1baa846f8e0",
+  "size": 4768768,
+  "tag": "v0.21.0",
+  "notes": "前端样式与交互重构：底部导航单排7标签、标题栏页面标签、统一配色/圆角/微高光、单屏设置紧凑行、错误提示折行可点关、弹窗防误触、封面纹理缓存清理、动画0.14-0.16s与空闲重绘600ms。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.21.0"
 }

@@ -5,24 +5,31 @@ use egui::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------- 配色（ROG Ally Command Center 风格：深黑底 + ROG 红点缀 + 冷青高亮） ----------------
-pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0E);
-pub const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x1A, 0x21);
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x13);
-pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
+pub const BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0D);
+pub const BG_TOP: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
+pub const TITLEBAR_BG: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
 // 全部使用不透明配色（v4.8 移除了毛玻璃 / 透明度功能，界面保持稳定清晰）。
-pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x21, 0x29);
-pub const CARD2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
-pub const CARD3: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
-pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2B, 0x35);
-pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x36, 0x3D, 0x4B);
+pub const CARD: Color32 = Color32::from_rgb(0x12, 0x16, 0x1C);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1E, 0x24, 0x31);
+pub const CARD2: Color32 = Color32::from_rgb(0x17, 0x1C, 0x24);
+pub const CARD3: Color32 = Color32::from_rgb(0x22, 0x29, 0x36);
+pub const BORDER: Color32 = Color32::from_rgb(0x25, 0x2C, 0x39);
+pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x3A, 0x44, 0x56);
 pub const FOCUS_BORDER: Color32 = Color32::from_rgb(0x9B, 0xDC, 0xFF);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xF9);
-pub const TEXT2: Color32 = Color32::from_rgb(0xA3, 0xAA, 0xB6);
-pub const TEXT3: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
+pub const TEXT2: Color32 = Color32::from_rgb(0xA8, 0xB0, 0xBE);
+pub const TEXT3: Color32 = Color32::from_rgb(0x70, 0x7A, 0x8A);
+
+/// 统一圆角 / 间距：控件 10，卡片 12，弹窗 16；页面常规间距 10。
+pub const RADIUS_CTRL: f32 = 10.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_MODAL: f32 = 16.0;
+pub const GAP: f32 = 10.0;
 
 pub const BLUE: Color32 = Color32::from_rgb(0x35, 0xB6, 0xFF);
 pub const BLUE_SOFT: Color32 = Color32::from_rgb(0x15, 0x3C, 0x52);
@@ -68,7 +75,12 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// 底部导航条底色。
 pub fn nav_bg() -> Color32 {
-    Color32::from_rgb(0x0B, 0x0D, 0x10)
+    Color32::from_rgb(0x09, 0x0B, 0x0F)
+}
+
+/// 提示条停留时长：错误信息更长（方便看清具体报错），成功/普通提示短一些。
+pub fn toast_lifetime(error: bool) -> Duration {
+    Duration::from_millis(if error { 6200 } else { 2800 })
 }
 
 /// 面板背景：上浅下深的深色渐变 + 左上角极淡的 ROG 红光晕（不透明）。
@@ -84,11 +96,20 @@ pub fn panel_background(p: &Painter, rect: Rect) {
     mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: bottom });
     mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
     p.add(Shape::mesh(mesh));
-    // 顶部 ROG 红色光晕（几层同心低透明度圆叠出柔和过渡，无模糊特效）
-    let c = Pos2::new(rect.left() + 34.0, rect.top() + 2.0);
-    p.circle_filled(c, 210.0, alpha(ROG_RED, 7));
-    p.circle_filled(c, 150.0, alpha(ROG_RED, 8));
-    p.circle_filled(c, 90.0, alpha(ROG_RED, 10));
+    // 顶部 ROG 红色光晕（两层同心低透明度圆叠出柔和过渡，无模糊特效，比三层更省）
+    let c = Pos2::new(rect.left() + 30.0, rect.top() + 2.0);
+    p.circle_filled(c, 170.0, alpha(ROG_RED, 8));
+    p.circle_filled(c, 84.0, alpha(ROG_RED, 11));
+    // 底部轻微冷色压暗，让内容区与底部导航有层次
+    let mut mesh2 = egui::Mesh::default();
+    let j0 = mesh2.vertices.len() as u32;
+    let bh = 150.0_f32.min(rect.height());
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom() - bh), uv: WHITE_UV, color: Color32::TRANSPARENT });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.left(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
+    mesh2.vertices.push(Vertex { pos: Pos2::new(rect.right(), rect.bottom()), uv: WHITE_UV, color: Color32::from_rgb(0x05, 0x06, 0x09) });
+    mesh2.indices.extend_from_slice(&[j0, j0 + 1, j0 + 2, j0 + 1, j0 + 3, j0 + 2]);
+    p.add(Shape::mesh(mesh2));
     // 左侧细分隔线
     p.line_segment(
         [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],

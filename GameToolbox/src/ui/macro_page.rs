@@ -975,11 +975,11 @@ impl App {
         }
         let mut view_dx = 0.0;
         if let Some((start, dir)) = self.macro_view_anim {
-            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.0);
+            let t = (start.elapsed().as_secs_f32() / 0.14).min(1.0);
             if t >= 1.0 {
                 self.macro_view_anim = None;
             } else {
-                view_dx = dir * (1.0 - ease_out_cubic(t)) * 22.0;
+                view_dx = dir * (1.0 - ease_out_cubic(t)) * 16.0;
                 ctx.request_repaint_after(Duration::from_millis(15));
             }
         }

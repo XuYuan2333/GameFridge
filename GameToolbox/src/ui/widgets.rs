@@ -69,15 +69,32 @@ pub fn button(
     } else {
         (alpha(fill, 70), alpha(fg, 110), alpha(border, 90))
     };
-    let radius = 9.0;
+    let radius = RADIUS_CTRL;
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
+    if matches!(kind, BtnKind::Soft | BtnKind::Ghost) && hover_t > 0.01 {
+        // 描边按钮悬停时给顶部一条极淡高光，反馈更细腻
+        p.line_segment(
+            [
+                Pos2::new(dr.left() + radius, dr.top() + 0.8),
+                Pos2::new(dr.right() - radius, dr.top() + 0.8),
+            ],
+            Stroke::new(1.0_f32, alpha(Color32::WHITE, (14.0 * hover_t) as u8)),
+        );
+    }
 
-    let font = theme::bold(14.0);
+    // 窄按钮（如磁贴页三列并排）自动降一档字号，避免文字贴边或溢出
+    let (mut font, mut icon_sz, mut gap) = (theme::bold(14.0), if icon.is_some() { 10.5 } else { 0.0 }, if icon.is_some() { 8.0 } else { 0.0 });
+    let probe = p.layout_no_wrap(label.to_string(), font.clone(), fg).size().x;
+    if icon_sz * 2.0 + gap + probe > dr.width() - 14.0 && !label.is_empty() {
+        font = theme::bold(11.6);
+        if icon.is_some() {
+            icon_sz = 8.8;
+            gap = 6.0;
+        }
+    }
     let label_galley = p.layout_no_wrap(label.to_string(), font.clone(), fg);
     let tw = label_galley.size().x;
     let th = label_galley.size().y;
-    let icon_sz = if icon.is_some() { 10.5 } else { 0.0 };
-    let gap = if icon.is_some() { 8.0 } else { 0.0 };
     let total = icon_sz * 2.0 + gap + tw;
     let start_x = dr.center().x - total / 2.0;
     let cy = dr.center().y;
@@ -146,8 +163,16 @@ pub fn tile(
     } else {
         (alpha(CARD2, 120), alpha(BORDER, 120))
     };
-    let radius = 9.0;
+    let radius = RADIUS_CARD;
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
+    // 顶部内高光：随悬停 / 激活略微增强，增加卡片质感
+    p.line_segment(
+        [
+            Pos2::new(dr.left() + radius, dr.top() + 0.8),
+            Pos2::new(dr.right() - radius, dr.top() + 0.8),
+        ],
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, (7.0 + 11.0 * hover_t.max(active_t)) as u8)),
+    );
     if active_t > 0.01 {
         // 底部强调条（随激活状态展开）
         let bw = (dr.width() - 28.0) * (0.35 + 0.65 * active_t);

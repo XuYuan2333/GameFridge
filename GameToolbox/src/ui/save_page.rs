@@ -1450,6 +1450,12 @@ impl App {
             .map(|e| self.save_cover_texture(&ctx, &e.cover))
             .collect();
         let total_cards = entries.len();
+        // 纹理缓存清理：删除 / 换封面后旧纹理不再常驻显存（弹窗打开时保留弹窗当前封面）
+        if self.save_game_modal.is_none() && self.save_cover_tex.len() > entries.len() + 2 {
+            let live: std::collections::HashSet<&str> =
+                entries.iter().map(|e| e.cover.as_str()).collect();
+            self.save_cover_tex.retain(|k, _| live.contains(k.as_str()));
+        }
 
         let modal_open = self.save_game_modal.is_some()
             || self.cloud_login.is_some()
