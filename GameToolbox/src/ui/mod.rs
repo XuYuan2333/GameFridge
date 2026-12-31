@@ -543,6 +543,12 @@ pub struct App {
     pub save_cloud_busy: bool,
     /// 正在同步的游戏索引（卡片高亮用）
     pub save_cloud_active: Option<usize>,
+    /// 当前云同步阶段文案（打包中 / 上传中 / 下载中 / 解压中 / 完成）
+    pub save_cloud_stage: String,
+    /// 当前云同步进度 0.0~1.0
+    pub save_cloud_fraction: f32,
+    /// 当前进度附加说明（已传输 / 总大小）
+    pub save_cloud_detail: String,
     /// 云端有存档且内容不同时的覆盖确认弹窗
     pub save_cloud_choice: Option<save_page::SaveCloudChoiceModal>,
     /// 阿里云盘扫码登录弹窗 + 后台二维码轮询通道
@@ -738,6 +744,9 @@ impl App {
             save_auto_rx,
             save_cloud_busy: false,
             save_cloud_active: None,
+            save_cloud_stage: String::new(),
+            save_cloud_fraction: 0.0,
+            save_cloud_detail: String::new(),
             save_cloud_choice: None,
             cloud_login: None,
             cloud_login_tx,

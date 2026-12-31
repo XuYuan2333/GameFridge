@@ -1,9 +1,9 @@
 {
-  "version": "0.28.0",
+  "version": "0.29.0",
   "asset": "GameToolbox.exe",
-  "sha256": "c08cc3120a7a65186cc3e68ef4e6b81333c8f1d9e31e721cecb242b07a767318",
-  "size": 4817408,
-  "tag": "v0.28.0",
-  "notes": "封面搜索与自动刮削重做：接入社区常用的 SteamGridDB 公共接口（无需 API Key，autocomplete 搜游戏 + assets 取横版 grid 封面），作为搜索/刮削首选；Steam 官方封面改为优先直连 Steam CDN header，再 appdetails 兜底；AI 识别提示词新增 cover_query（英文/常用发行名）并按别名优先检索；搜索词自动清理“游戏封面 / cover art”等修饰词；cn.bing.com / Bangumi / 维基 / 网页 OG 作为兜底。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.28.0"
+  "sha256": "80234414dd831c8a8e8340977b3d44a1cd5cbeb3036a4f3da05e93941a9fa3ec",
+  "size": 4940288,
+  "tag": "v0.29.0",
+  "notes": "云存档压缩包传输 + 进度显示：上传前自动把存档打包成单个 ZIP（deflate 压缩，清单 v2），只传一个文件大幅减少 API 调用；下载时拉取 ZIP、校验 SHA-256 后自动解压恢复文件并逐文件校验，兼容旧版逐文件快照；存档卡片与底部操作栏新增实时进度条（阶段 + 百分比 + 已传输/总大小）。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.29.0"
 }

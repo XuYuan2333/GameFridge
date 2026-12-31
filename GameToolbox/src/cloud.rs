@@ -13,8 +13,12 @@ use crate::store::Settings;
 use crate::sync::{self, FileMeta, LocalFile, SaveEntry, SaveKind};
 use crate::updater::{sha256_bytes_hex, sha256_file_hex, Sha256};
 use serde::{Deserialize, Serialize};
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,7 +38,8 @@ const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLOUD_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CLOUD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const SNAPSHOT_KEEP: usize = 5;
-const PART_SIZE: usize = 20 * 1024 * 1024;
+/// 上传分片按 1 MB 切分：相比整包 20 MB 一片，可获得更平滑的上传进度反馈（1 GB 上限约 1024 片，远低于接口分片数限制）。
+const PART_SIZE: usize = 1024 * 1024;
 const ACCESS_TOKEN_TTL_MS: u64 = 2 * 3600 * 1000;
 const TOKEN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 
@@ -43,6 +48,55 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+// ============================================================ 同步进度 ============================================================
+
+/// 云同步过程中的可视化进度（后台线程通过回调回传给界面）。
+#[derive(Clone, Debug)]
+pub struct SyncProgress {
+    /// 当前阶段：准备中 / 打包中 / 上传中 / 下载中 / 校验中 / 解压中
+    pub stage: String,
+    /// 0~100
+    pub percent: f32,
+    /// 附加说明，例如 `2.3 MB / 5.1 MB`
+    pub detail: String,
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn emit_progress(on: &mut dyn FnMut(SyncProgress), stage: &str, done: u64, total: u64) {
+    let percent = if total == 0 {
+        100.0
+    } else {
+        ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+    };
+    let detail = if total == 0 {
+        String::new()
+    } else {
+        format!("{} / {}", fmt_size(done.min(total)), fmt_size(total))
+    };
+    on(SyncProgress {
+        stage: stage.to_string(),
+        percent,
+        detail,
+    });
+}
+
+fn emit_stage(on: &mut dyn FnMut(SyncProgress), stage: &str, percent: f32) {
+    on(SyncProgress {
+        stage: stage.to_string(),
+        percent,
+        detail: String::new(),
+    });
 }
 
 // ============================================================ 登录凭据 ============================================================
@@ -615,8 +669,14 @@ impl CloudClient {
             .map_err(|e| format!("下载云端清单失败：{}", e))
     }
 
-    /// 上传单个文件（自动按 20 MB 分片），返回阿里云盘 file_id。
-    fn upload_file(&mut self, parent_id: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+    /// 上传单个文件（自动按 1 MB 分片），返回阿里云盘 file_id；`on_bytes` 回传当前已上传字节数。
+    fn upload_file(
+        &mut self,
+        parent_id: &str,
+        name: &str,
+        bytes: &[u8],
+        mut on_bytes: impl FnMut(u64),
+    ) -> Result<String, String> {
         self.ensure_ready()?;
         let count = bytes.len().div_ceil(PART_SIZE);
         let parts: Vec<Value> = (1..=count).map(|i| json!({ "part_number": i })).collect();
@@ -640,6 +700,9 @@ impl CloudClient {
             .get("rapid_upload")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        if rapid {
+            on_bytes(bytes.len() as u64);
+        }
         if !rapid && count > 0 {
             let upload_parts = created
                 .get("part_info_list")
@@ -674,6 +737,7 @@ impl CloudClient {
                         body_snippet(&resp)
                     ));
                 }
+                on_bytes(end as u64);
             }
         }
         let _ = self.api(
@@ -699,6 +763,16 @@ impl CloudClient {
     }
 
     fn download_file(&mut self, file_id: &str, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+        self.download_file_progress(file_id, dest, max_bytes, |_| {})
+    }
+
+    fn download_file_progress(
+        &mut self,
+        file_id: &str,
+        dest: &Path,
+        max_bytes: u64,
+        mut on_bytes: impl FnMut(u64),
+    ) -> Result<u64, String> {
         let v = self.api(
             "/adrive/v1.0/openFile/getDownloadUrl",
             &json!({
@@ -712,8 +786,14 @@ impl CloudClient {
             return Err("获取云端文件下载地址失败".into());
         }
         let dest_str = dest.to_string_lossy().to_string();
-        let (st, written, err_body) =
-            native::http_download_with_headers(&url, "Accept: */*\r\n", &dest_str, max_bytes, TRANSFER_TIMEOUT_MS)?;
+        let (st, written, err_body) = native::http_download_with_headers_progress(
+            &url,
+            "Accept: */*\r\n",
+            &dest_str,
+            max_bytes,
+            TRANSFER_TIMEOUT_MS,
+            |n| on_bytes(n),
+        )?;
         if (200..300).contains(&st) {
             Ok(written)
         } else {
@@ -749,6 +829,18 @@ pub struct CloudFile {
     pub sha256: String,
 }
 
+/// v2 快照：所有存档文件打包为一个 zip 上传，减少逐文件 API 调用。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct CloudArchive {
+    /// 快照目录下的压缩包文件名（`save.zip`）
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct CloudManifest {
     #[serde(default)]
@@ -771,6 +863,9 @@ pub struct CloudManifest {
     pub device: String,
     #[serde(default)]
     pub files: Vec<CloudFile>,
+    /// 仅 version >= 2 使用：存档 zip 包信息；旧版 v1 快照没有该字段
+    #[serde(default)]
+    pub archive: Option<CloudArchive>,
 }
 
 /// 云端与本机存档均存在但内容不同：返回双方时间，交给界面让用户决定覆盖方向。
@@ -898,8 +993,27 @@ fn content_digest(files: &[CloudFile]) -> String {
 }
 
 fn validate_manifest(m: &CloudManifest) -> Result<(), String> {
-    if m.version != 1 {
+    if m.version != 1 && m.version != 2 {
         return Err("云端清单版本不支持".into());
+    }
+    if m.version == 2 {
+        let Some(a) = &m.archive else {
+            return Err("云端清单缺少压缩包信息".into());
+        };
+        if a.name.is_empty()
+            || a.name.len() > 40
+            || a.name.contains('/')
+            || a.name.contains('\\')
+            || a.name.contains("..")
+        {
+            return Err("云端压缩包名称无效".into());
+        }
+        if a.size == 0 || a.size > MAX_CLOUD_TOTAL_BYTES + 64 * 1024 * 1024 {
+            return Err("云端压缩包大小无效".into());
+        }
+        if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("云端压缩包哈希无效".into());
+        }
     }
     if m.files.is_empty() {
         return Err("云端清单为空".into());
@@ -1098,6 +1212,278 @@ fn cleanup_snapshots(client: &mut CloudClient, key: &str) {
     }
 }
 
+// ============================================================ ZIP 打包 / 解压 ============================================================
+
+const ZIP_LOCAL_SIG: u32 = 0x0403_4b50;
+const ZIP_CENTRAL_SIG: u32 = 0x0201_4b50;
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+
+struct ZipCentralRec {
+    name: String,
+    method: u16,
+    time: u16,
+    date: u16,
+    crc: u32,
+    csize: u32,
+    usize_: u32,
+    offset: u32,
+}
+
+struct ZipBuilder {
+    out: Vec<u8>,
+    central: Vec<ZipCentralRec>,
+}
+
+fn dos_datetime(ms: u64) -> (u16, u16) {
+    let secs = ms / 1000;
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = (rem / 3600) as u16;
+    let min = ((rem % 3600) / 60) as u16;
+    let sec = (rem % 60) as u16;
+    // 以 1980-01-01 为 ZIP 时间基准换算日期
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    if m <= 2 {
+        y += 1;
+    }
+    let (date, time) = if y < 1980 {
+        (0x0021u16, 0u16)
+    } else {
+        let yy = (y - 1980).clamp(0, 127) as u16;
+        let date = (yy << 9) | (m << 5) | d.min(31);
+        let time = (hour << 11) | (min << 5) | (sec / 2);
+        (date, time)
+    };
+    (time, date)
+}
+
+fn zip_name_clean(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+impl ZipBuilder {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            central: Vec::new(),
+        }
+    }
+
+    fn add_file(&mut self, path: &str, data: &[u8], mtime_ms: u64) -> Result<(), String> {
+        let name = zip_name_clean(path);
+        if name.is_empty() || name.len() > 16 * 1024 {
+            return Err("存档文件路径无效".into());
+        }
+        if data.len() > u32::MAX as usize || self.out.len() > u32::MAX as usize {
+            return Err("存档过大，无法打包".into());
+        }
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc = crc.sum();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(data)
+            .map_err(|e| format!("压缩 {} 失败：{}", name, e))?;
+        let comp = enc
+            .finish()
+            .map_err(|e| format!("压缩 {} 失败：{}", name, e))?;
+        let (method, payload): (u16, &[u8]) = if comp.len() < data.len() {
+            (8, &comp)
+        } else {
+            (0, data)
+        };
+        let (time, date) = dos_datetime(mtime_ms);
+        let offset = self.out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let csize = payload.len() as u32;
+        let usize_ = data.len() as u32;
+        self.out.extend_from_slice(&ZIP_LOCAL_SIG.to_le_bytes());
+        self.out.extend_from_slice(&20u16.to_le_bytes());
+        self.out.extend_from_slice(&0x0800u16.to_le_bytes());
+        self.out.extend_from_slice(&method.to_le_bytes());
+        self.out.extend_from_slice(&time.to_le_bytes());
+        self.out.extend_from_slice(&date.to_le_bytes());
+        self.out.extend_from_slice(&crc.to_le_bytes());
+        self.out.extend_from_slice(&csize.to_le_bytes());
+        self.out.extend_from_slice(&usize_.to_le_bytes());
+        self.out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        self.out.extend_from_slice(&0u16.to_le_bytes());
+        self.out.extend_from_slice(name_bytes);
+        self.out.extend_from_slice(payload);
+        self.central.push(ZipCentralRec {
+            name,
+            method,
+            time,
+            date,
+            crc,
+            csize,
+            usize_,
+            offset,
+        });
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        let cd_offset = self.out.len();
+        for c in &self.central {
+            let name_bytes = c.name.as_bytes();
+            self.out.extend_from_slice(&ZIP_CENTRAL_SIG.to_le_bytes());
+            self.out.extend_from_slice(&20u16.to_le_bytes());
+            self.out.extend_from_slice(&20u16.to_le_bytes());
+            self.out.extend_from_slice(&0x0800u16.to_le_bytes());
+            self.out.extend_from_slice(&c.method.to_le_bytes());
+            self.out.extend_from_slice(&c.time.to_le_bytes());
+            self.out.extend_from_slice(&c.date.to_le_bytes());
+            self.out.extend_from_slice(&c.crc.to_le_bytes());
+            self.out.extend_from_slice(&c.csize.to_le_bytes());
+            self.out.extend_from_slice(&c.usize_.to_le_bytes());
+            self.out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            self.out.extend_from_slice(&0u16.to_le_bytes());
+            self.out.extend_from_slice(&0u16.to_le_bytes());
+            self.out.extend_from_slice(&0u16.to_le_bytes());
+            self.out.extend_from_slice(&0u16.to_le_bytes());
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            self.out.extend_from_slice(&c.offset.to_le_bytes());
+            self.out.extend_from_slice(name_bytes);
+        }
+        let cd_size = self.out.len() - cd_offset;
+        if cd_offset > u32::MAX as usize || cd_size > u32::MAX as usize {
+            return Err("存档过大，无法打包".into());
+        }
+        let n = self.central.len();
+        if n > u16::MAX as usize {
+            return Err("存档文件数量过多，无法打包".into());
+        }
+        self.out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        self.out.extend_from_slice(&0u16.to_le_bytes());
+        self.out.extend_from_slice(&0u16.to_le_bytes());
+        self.out.extend_from_slice(&(n as u16).to_le_bytes());
+        self.out.extend_from_slice(&(n as u16).to_le_bytes());
+        self.out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        self.out.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        self.out.extend_from_slice(&0u16.to_le_bytes());
+        Ok(self.out)
+    }
+}
+
+fn rd_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    let s = b.get(off..off + 2).ok_or_else(|| "压缩包格式损坏".to_string())?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    let s = b.get(off..off + 4).ok_or_else(|| "压缩包格式损坏".to_string())?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// 解析本工具生成的 ZIP（支持 store / deflate），返回 路径 -> 文件内容。
+fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    if bytes.len() < 22 {
+        return Err("压缩包损坏".into());
+    }
+    let min_pos = bytes.len().saturating_sub(22 + 65535);
+    let mut eocd = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if rd_u32(bytes, pos)? == ZIP_EOCD_SIG {
+            eocd = Some(pos);
+            break;
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| "压缩包缺少目录信息".to_string())?;
+    let total = rd_u16(bytes, eocd + 10)? as usize;
+    let cd_size = rd_u32(bytes, eocd + 12)? as usize;
+    let cd_offset = rd_u32(bytes, eocd + 16)? as usize;
+    if cd_offset.checked_add(cd_size).map(|x| x > bytes.len()).unwrap_or(true) {
+        return Err("压缩包目录越界".into());
+    }
+    let mut out = HashMap::new();
+    let mut cur = cd_offset;
+    let mut total_out: u64 = 0;
+    for _ in 0..total {
+        if rd_u32(bytes, cur)? != ZIP_CENTRAL_SIG {
+            return Err("压缩包目录损坏".into());
+        }
+        let flags = rd_u16(bytes, cur + 8)?;
+        let method = rd_u16(bytes, cur + 10)?;
+        let crc = rd_u32(bytes, cur + 16)?;
+        let csize = rd_u32(bytes, cur + 20)? as usize;
+        let usize_ = rd_u32(bytes, cur + 24)? as usize;
+        let name_len = rd_u16(bytes, cur + 28)? as usize;
+        let extra_len = rd_u16(bytes, cur + 30)? as usize;
+        let comment_len = rd_u16(bytes, cur + 32)? as usize;
+        let local_off = rd_u32(bytes, cur + 42)? as usize;
+        if flags & 1 != 0 {
+            return Err("压缩包包含加密内容，不支持".into());
+        }
+        let name_bytes = bytes
+            .get(cur + 46..cur + 46 + name_len)
+            .ok_or_else(|| "压缩包目录损坏".to_string())?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "压缩包文件名编码无效".to_string())?
+            .to_string();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains(':')
+        {
+            return Err("压缩包包含不安全路径".into());
+        }
+        if usize_ as u64 > MAX_CLOUD_FILE_BYTES {
+            return Err("压缩包内文件过大".into());
+        }
+        total_out = total_out.saturating_add(usize_ as u64);
+        if total_out > MAX_CLOUD_TOTAL_BYTES {
+            return Err("压缩包解压后超过大小上限".into());
+        }
+        if rd_u32(bytes, local_off)? != ZIP_LOCAL_SIG {
+            return Err("压缩包文件头损坏".into());
+        }
+        let l_name = rd_u16(bytes, local_off + 26)? as usize;
+        let l_extra = rd_u16(bytes, local_off + 28)? as usize;
+        let data_start = local_off + 30 + l_name + l_extra;
+        let comp = bytes
+            .get(data_start..data_start.saturating_add(csize))
+            .ok_or_else(|| "压缩包数据不完整".to_string())?;
+        let data = match method {
+            0 => comp.to_vec(),
+            8 => {
+                let mut dec = DeflateDecoder::new(comp).take(usize_ as u64 + 1);
+                let mut buf = Vec::with_capacity(usize_.min(16 * 1024 * 1024));
+                dec.read_to_end(&mut buf)
+                    .map_err(|e| format!("解压 {} 失败：{}", name, e))?;
+                buf
+            }
+            _ => return Err("压缩包使用了不支持的压缩算法".into()),
+        };
+        if data.len() != usize_ {
+            return Err(format!("解压 {} 后大小不一致", name));
+        }
+        let mut c = Crc::new();
+        c.update(&data);
+        if c.sum() != crc {
+            return Err(format!("解压 {} 校验失败", name));
+        }
+        if out.insert(name.clone(), data).is_some() {
+            return Err("压缩包包含重复文件".into());
+        }
+        cur = cur + 46 + name_len + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
 fn upload_snapshot(
     client: &mut CloudClient,
     entry: &SaveEntry,
@@ -1106,58 +1492,71 @@ fn upload_snapshot(
     device_id: &str,
     device_name: &str,
     appid: &str,
+    on: &mut dyn FnMut(SyncProgress),
 ) -> Result<(), String> {
     let ts = now_ms();
     let snap = format!("{:013}_{}", ts, short_device_id(device_id));
-    let files_id = client.ensure_dir(&[
-        ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap, "files",
-    ])?;
+    let total_uncompressed: u64 = scan.cloud_files.iter().map(|f| f.size).sum();
 
+    // 1) 将全部存档文件打包成一个 zip（deflate 压缩，单文件内按相对路径存放）
+    emit_progress(on, "打包中", 0, total_uncompressed);
+    let mut zip = ZipBuilder::new();
+    let mut packed: u64 = 0;
     for (f, lf) in scan.cloud_files.iter().zip(scan.entries.iter()) {
-        let parts: Vec<&str> = f.path.split('/').collect();
-        if parts.is_empty() {
+        if f.path.trim().is_empty() {
             return Err("存档路径无效".into());
         }
-        let parent_id = if parts.len() > 1 {
-            let mut segs: Vec<&str> = vec![
-                ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap, "files",
-            ];
-            segs.extend_from_slice(&parts[..parts.len() - 1]);
-            client.ensure_dir(&segs)?
-        } else {
-            files_id.clone()
-        };
         let bytes = fs::read(&lf.abs).map_err(|e| format!("读取 {} 失败：{}", f.path, e))?;
         if bytes.len() as u64 != f.size || sha256_bytes_hex(&bytes) != f.sha256 {
             return Err(format!("{} 在同步过程中发生变化，请重试", f.path));
         }
-        client.upload_file(&parent_id, parts[parts.len() - 1], &bytes)?;
+        zip.add_file(&f.path, &bytes, f.mtime_ms)?;
+        packed = packed.saturating_add(f.size);
+        emit_progress(on, "打包中", packed, total_uncompressed);
     }
+    let zip_bytes = zip.finish()?;
+    let zip_size = zip_bytes.len() as u64;
+    let zip_sha = sha256_bytes_hex(&zip_bytes);
+
+    // 2) 只创建一个快照目录 + 上传单个 zip 文件（不再逐文件、逐级建目录）
+    let snap_id = client.ensure_dir(&[ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap])?;
+    emit_progress(on, "上传中", 0, zip_size);
+    let zip_file_id = client.upload_file(&snap_id, "save.zip", &zip_bytes, |done| {
+        emit_progress(on, "上传中", done, zip_size)
+    })?;
+    drop(zip_bytes);
 
     // 上传期间游戏可能仍在写存档：确认文件列表 / 大小 / 修改时间没变再提交清单
     let after = sync::collect_local_files(&entry.path, entry.kind)?;
     if !sync::files_match_snapshot(&scan.entries, &after) {
+        client.trash_file(&zip_file_id);
         return Err("存档在云同步过程中发生变化，请重试".into());
     }
 
+    // 3) 写入 v2 清单（指向 save.zip），提交后旧快照清理
     let manifest = CloudManifest {
-        version: 1,
+        version: 2,
         name: entry.name.clone(),
         appid: appid.to_string(),
         kind: entry.kind,
         latest_mtime_ms: scan.latest_mtime_ms,
         digest: scan.digest.clone(),
-        total_size: scan.cloud_files.iter().map(|f| f.size).sum(),
+        total_size: total_uncompressed,
         updated_at_ms: ts,
         device: device_name.to_string(),
         files: scan.cloud_files.clone(),
+        archive: Some(CloudArchive {
+            name: "save.zip".to_string(),
+            size: zip_size,
+            sha256: zip_sha,
+        }),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("生成清单失败：{}", e))?;
-    let snap_id = client.ensure_dir(&[ROOT_DIR, SAVES_DIR, "games", key, "snapshots", &snap])?;
-    client.upload_file(&snap_id, "manifest.json", &json)?;
+    client.upload_file(&snap_id, "manifest.json", &json, |_| {})?;
 
     // 旧快照清理失败不影响本次同步结果
     cleanup_snapshots(client, key);
+    emit_stage(on, "完成", 100.0);
     Ok(())
 }
 
@@ -1167,6 +1566,7 @@ fn download_snapshot(
     key: &str,
     snap: &str,
     m: &CloudManifest,
+    on: &mut dyn FnMut(SyncProgress),
 ) -> Result<(), String> {
     if m.kind != entry.kind {
         return Err("云端与本机存档类型不一致".into());
@@ -1178,56 +1578,135 @@ fn download_snapshot(
         .ok_or_else(|| "无效的本机存档路径".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{}", e))?;
     let stage = sync::unique_sibling(&target, "gt_cloud");
+    let zip_tmp = sync::unique_sibling(&target, "gt_zip");
     let res = (|| -> Result<(), String> {
         if entry.kind == SaveKind::Folder {
             fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败：{}", e))?;
         }
-        for f in &m.files {
-            let parts: Vec<&str> = f.path.split('/').collect();
-            if parts.is_empty() {
-                return Err("云端文件路径无效".into());
+        match (m.version, &m.archive) {
+            (2, Some(archive)) => {
+                // 先定位云端 save.zip
+                let Some(snap_id) = client.resolve_dir(&[
+                    ROOT_DIR, SAVES_DIR, "games", key, "snapshots", snap,
+                ])?
+                else {
+                    return Err("云端存档快照不存在".into());
+                };
+                let Some(item) = client.resolve_child(&snap_id, &archive.name, false)? else {
+                    return Err(format!("云端压缩包不存在：{}", archive.name));
+                };
+                if item.size != archive.size {
+                    return Err("云端压缩包大小与清单不一致".into());
+                }
+                emit_progress(on, "下载中", 0, archive.size);
+                client.download_file_progress(&item.file_id, &zip_tmp, archive.size.max(1), |done| {
+                    emit_progress(on, "下载中", done, archive.size)
+                })?;
+                let written = fs::metadata(&zip_tmp)
+                    .map(|x| x.len())
+                    .unwrap_or(0);
+                if written != archive.size {
+                    return Err("下载压缩包大小不一致".into());
+                }
+                emit_stage(on, "校验中", 100.0);
+                let actual = sha256_file_hex(&zip_tmp)?;
+                if !actual.eq_ignore_ascii_case(&archive.sha256) {
+                    return Err("压缩包校验失败，云端存档可能已损坏".into());
+                }
+                let zip_bytes = fs::read(&zip_tmp).map_err(|e| format!("读取压缩包失败：{}", e))?;
+                let _ = fs::remove_file(&zip_tmp);
+                let entries = read_zip(&zip_bytes)?;
+                drop(zip_bytes);
+
+                emit_progress(on, "解压中", 0, m.total_size);
+                let mut done = 0u64;
+                for f in &m.files {
+                    let data = entries
+                        .get(&f.path)
+                        .ok_or_else(|| format!("压缩包缺少文件：{}", f.path))?;
+                    if data.len() as u64 != f.size {
+                        return Err(format!("{} 解压后大小不一致", f.path));
+                    }
+                    if !sha256_bytes_hex(data).eq_ignore_ascii_case(&f.sha256) {
+                        return Err(format!("{} 校验失败，云端文件可能已损坏", f.path));
+                    }
+                    let dest = if entry.kind == SaveKind::Folder {
+                        sync::join_rel(&stage, &f.path)
+                    } else {
+                        stage.clone()
+                    };
+                    if let Some(p) = dest.parent() {
+                        fs::create_dir_all(p).map_err(|e| format!("创建临时目录失败：{}", e))?;
+                    }
+                    fs::write(&dest, data).map_err(|e| format!("写入 {} 失败：{}", f.path, e))?;
+                    if f.mtime_ms > 0 {
+                        if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
+                            let t = UNIX_EPOCH + Duration::from_millis(f.mtime_ms);
+                            let _ = file.set_modified(t);
+                        }
+                    }
+                    done = done.saturating_add(f.size);
+                    emit_progress(on, "解压中", done, m.total_size);
+                }
             }
-            let mut dir_segs: Vec<&str> = vec![
-                ROOT_DIR, SAVES_DIR, "games", key, "snapshots", snap, "files",
-            ];
-            dir_segs.extend_from_slice(&parts[..parts.len() - 1]);
-            let Some(parent_id) = client.resolve_dir(&dir_segs)? else {
-                return Err(format!("云端存档文件不存在：{}", f.path));
-            };
-            let Some(item) = client.resolve_child(&parent_id, parts[parts.len() - 1], false)? else {
-                return Err(format!("云端存档文件不存在：{}", f.path));
-            };
-            if item.size != f.size {
-                return Err(format!("{} 云端文件大小与清单不一致", f.path));
-            }
-            let dest = if entry.kind == SaveKind::Folder {
-                sync::join_rel(&stage, &f.path)
-            } else {
-                stage.clone()
-            };
-            if let Some(p) = dest.parent() {
-                fs::create_dir_all(p).map_err(|e| format!("创建临时目录失败：{}", e))?;
-            }
-            let written = client.download_file(&item.file_id, &dest, f.size.max(1))?;
-            if written != f.size {
-                return Err(format!("{} 下载大小不一致", f.path));
-            }
-            let sha = sha256_file_hex(&dest)?;
-            if !sha.eq_ignore_ascii_case(&f.sha256) {
-                return Err(format!("{} 校验失败，云端文件可能已损坏", f.path));
-            }
-            if f.mtime_ms > 0 {
-                if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
-                    let t = UNIX_EPOCH + Duration::from_millis(f.mtime_ms);
-                    let _ = file.set_modified(t);
+            _ => {
+                // 兼容旧版 v1 快照：逐文件下载
+                emit_progress(on, "下载中", 0, m.total_size);
+                let mut done = 0u64;
+                for f in &m.files {
+                    let parts: Vec<&str> = f.path.split('/').collect();
+                    if parts.is_empty() {
+                        return Err("云端文件路径无效".into());
+                    }
+                    let mut dir_segs: Vec<&str> = vec![
+                        ROOT_DIR, SAVES_DIR, "games", key, "snapshots", snap, "files",
+                    ];
+                    dir_segs.extend_from_slice(&parts[..parts.len() - 1]);
+                    let Some(parent_id) = client.resolve_dir(&dir_segs)? else {
+                        return Err(format!("云端存档文件不存在：{}", f.path));
+                    };
+                    let Some(item) = client.resolve_child(&parent_id, parts[parts.len() - 1], false)?
+                    else {
+                        return Err(format!("云端存档文件不存在：{}", f.path));
+                    };
+                    if item.size != f.size {
+                        return Err(format!("{} 云端文件大小与清单不一致", f.path));
+                    }
+                    let dest = if entry.kind == SaveKind::Folder {
+                        sync::join_rel(&stage, &f.path)
+                    } else {
+                        stage.clone()
+                    };
+                    if let Some(p) = dest.parent() {
+                        fs::create_dir_all(p).map_err(|e| format!("创建临时目录失败：{}", e))?;
+                    }
+                    let written = client.download_file(&item.file_id, &dest, f.size.max(1))?;
+                    if written != f.size {
+                        return Err(format!("{} 下载大小不一致", f.path));
+                    }
+                    let sha = sha256_file_hex(&dest)?;
+                    if !sha.eq_ignore_ascii_case(&f.sha256) {
+                        return Err(format!("{} 校验失败，云端文件可能已损坏", f.path));
+                    }
+                    if f.mtime_ms > 0 {
+                        if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
+                            let t = UNIX_EPOCH + Duration::from_millis(f.mtime_ms);
+                            let _ = file.set_modified(t);
+                        }
+                    }
+                    done = done.saturating_add(f.size);
+                    emit_progress(on, "下载中", done, m.total_size);
                 }
             }
         }
         sync::backup_existing(&entry.name, &target, entry.kind)?;
-        sync::replace_target(&target, &stage)
+        sync::replace_target(&target, &stage)?;
+        emit_stage(on, "完成", 100.0);
+        Ok(())
     })();
     if res.is_err() {
         let _ = sync::remove_path(&stage);
+        let _ = fs::remove_file(&zip_tmp);
     }
     res
 }
@@ -1250,6 +1729,7 @@ fn push_snapshot(
     remote_manifest: Option<&CloudManifest>,
     device_id: &str,
     device_name: &str,
+    on: &mut dyn FnMut(SyncProgress),
 ) -> Result<(), String> {
     let local_appid = sync::sanitize_appid(&entry.appid);
     let appid = if local_appid.is_empty() {
@@ -1259,7 +1739,7 @@ fn push_snapshot(
     } else {
         local_appid
     };
-    upload_snapshot(client, entry, scan, key, device_id, device_name, &appid)
+    upload_snapshot(client, entry, scan, key, device_id, device_name, &appid, on)
 }
 
 /// 单个游戏同步：云端没有该游戏的存档 → 自动上传本机存档；云端有存档 → 不自动覆盖，
@@ -1292,7 +1772,16 @@ pub fn sync_single_entry(
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| "game_empty".to_string());
-                push_snapshot(&mut client, entry, &scan, &key, None, device_id, device_name)?;
+                push_snapshot(
+                    &mut client,
+                    entry,
+                    &scan,
+                    &key,
+                    None,
+                    device_id,
+                    device_name,
+                    &mut |_| {},
+                )?;
                 Ok(SingleSyncResult::Uploaded)
             }
             Some((_, _, m)) => {
@@ -1341,12 +1830,27 @@ pub fn sync_entry_direction(
     auth: &CloudAuth,
     direction: SyncDirection,
 ) -> (Result<SingleSyncResult, String>, CloudAuth) {
+    sync_entry_direction_with_progress(entry, device_id, device_name, auth, direction, |_| {})
+}
+
+/// 同 `sync_entry_direction`，但每次进度变化都会回调 `on_progress`（打包 / 上传 / 下载 / 解压百分比）。
+pub fn sync_entry_direction_with_progress<F: FnMut(SyncProgress)>(
+    entry: &SaveEntry,
+    device_id: &str,
+    device_name: &str,
+    auth: &CloudAuth,
+    direction: SyncDirection,
+    mut on_progress: F,
+) -> (Result<SingleSyncResult, String>, CloudAuth) {
     let mut client = CloudClient::new(auth.clone());
+    let on = &mut on_progress;
     let res = (|| -> Result<SingleSyncResult, String> {
         if !auth.is_logged_in() {
             return Err("请先扫码登录阿里云盘".into());
         }
+        emit_stage(on, "准备中", 0.0);
         let scan = scan_local(entry)?;
+        emit_stage(on, "准备中", 100.0);
         let remote = find_remote(&mut client, entry)?;
         if let Some((_, _, m)) = &remote {
             if m.kind != entry.kind {
@@ -1358,7 +1862,7 @@ pub fn sync_entry_direction(
                 let Some((key, snap, m)) = remote else {
                     return Err("云端没有该游戏的存档，无法拉取".into());
                 };
-                download_snapshot(&mut client, entry, &key, &snap, &m)?;
+                download_snapshot(&mut client, entry, &key, &snap, &m, on)?;
                 Ok(SingleSyncResult::Downloaded)
             }
             SyncDirection::Push => {
@@ -1375,6 +1879,7 @@ pub fn sync_entry_direction(
                             Some(&m),
                             device_id,
                             device_name,
+                            on,
                         )?;
                     }
                     None => {
@@ -1390,6 +1895,7 @@ pub fn sync_entry_direction(
                             None,
                             device_id,
                             device_name,
+                            on,
                         )?;
                     }
                 }
@@ -1439,6 +1945,57 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_manifest(&m).is_ok());
+    }
+
+    #[test]
+    fn zip_roundtrip_store_and_deflate() {
+        let mut z = ZipBuilder::new();
+        z.add_file("save.dat", b"hello save data 123", 1_700_000_000_000).unwrap();
+        let pattern: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        z.add_file("sub/dir/blob.bin", &pattern, 1_700_000_000_000).unwrap();
+        let bytes = z.finish().unwrap();
+        assert_eq!(&bytes[..4], &ZIP_LOCAL_SIG.to_le_bytes());
+        let files = read_zip(&bytes).unwrap();
+        assert_eq!(files.get("save.dat").unwrap().as_slice(), b"hello save data 123");
+        assert_eq!(files.get("sub/dir/blob.bin").unwrap(), &pattern);
+    }
+
+    #[test]
+    fn zip_rejects_traversal() {
+        let mut z = ZipBuilder::new();
+        z.add_file("../evil.txt", b"x", 0).unwrap();
+        let bytes = z.finish().unwrap();
+        assert!(read_zip(&bytes).is_err());
+    }
+
+    #[test]
+    fn manifest_v2_archive_validate() {
+        let files = vec![CloudFile {
+            path: "save.dat".into(),
+            size: 3,
+            mtime_ms: 1,
+            sha256: "a".repeat(64),
+        }];
+        let m = CloudManifest {
+            version: 2,
+            kind: SaveKind::Folder,
+            total_size: 3,
+            digest: content_digest(&files),
+            files,
+            archive: Some(CloudArchive {
+                name: "save.zip".into(),
+                size: 128,
+                sha256: "b".repeat(64),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_manifest(&m).is_ok());
+        let mut bad = m.clone();
+        bad.archive.as_mut().unwrap().name = "../x.zip".into();
+        assert!(validate_manifest(&bad).is_err());
+        let mut missing = m.clone();
+        missing.archive = None;
+        assert!(validate_manifest(&missing).is_err());
     }
 
     #[test]

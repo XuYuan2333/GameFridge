@@ -53,6 +53,11 @@ pub(crate) enum SaveAutoMsg {
         result: Result<crate::cloud::SingleSyncResult, String>,
         auth: crate::cloud::CloudAuth,
     },
+    /// 云同步进度回调（打包 / 上传 / 下载 / 解压）
+    CloudProgress {
+        idx: usize,
+        progress: crate::cloud::SyncProgress,
+    },
     /// 拉取前只读预览：Ok(None) = 云端还没有该游戏存档
     CloudPreview {
         idx: usize,
@@ -795,9 +800,22 @@ impl App {
                         }
                     }
                 }
+                SaveAutoMsg::CloudProgress { idx, progress } => {
+                    if self.save_cloud_busy
+                        && (self.save_cloud_active.is_none() || self.save_cloud_active == Some(idx))
+                    {
+                        self.save_cloud_stage = progress.stage;
+                        self.save_cloud_fraction = (progress.percent / 100.0).clamp(0.0, 1.0);
+                        self.save_cloud_detail = progress.detail;
+                        ctx.request_repaint();
+                    }
+                }
                 SaveAutoMsg::Cloud { idx, name, result, auth } => {
                     self.save_cloud_busy = false;
                     self.save_cloud_active = None;
+                    self.save_cloud_stage.clear();
+                    self.save_cloud_fraction = 0.0;
+                    self.save_cloud_detail.clear();
                     // 云同步过程中可能自动刷新过令牌：结果无论成败都写回最新凭据
                     let before = crate::cloud::CloudAuth::from_settings(&self.settings);
                     if auth != before {
@@ -833,6 +851,9 @@ impl App {
                 SaveAutoMsg::CloudPreview { idx, name, result, auth } => {
                     self.save_cloud_busy = false;
                     self.save_cloud_active = None;
+                    self.save_cloud_stage.clear();
+                    self.save_cloud_fraction = 0.0;
+                    self.save_cloud_detail.clear();
                     let before = crate::cloud::CloudAuth::from_settings(&self.settings);
                     if auth != before {
                         auth.apply_to_settings(&mut self.settings);
@@ -1442,6 +1463,9 @@ impl App {
 
         let busy = self.save_cloud_busy;
         let active_idx = self.save_cloud_active;
+        let cloud_stage = self.save_cloud_stage.clone();
+        let cloud_fraction = self.save_cloud_fraction.clamp(0.0, 1.0);
+        let cloud_detail = self.save_cloud_detail.clone();
         let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
         let logged_in = auth.is_logged_in();
         let cloud_user = auth.user_name.trim().to_string();
@@ -1588,7 +1612,14 @@ impl App {
             TEXT3,
         );
         let (right, col) = if busy {
-            ("正在同步…".to_string(), BLUE)
+            if cloud_stage.is_empty() {
+                ("正在同步…".to_string(), BLUE)
+            } else {
+                (
+                    format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0),
+                    BLUE,
+                )
+            }
         } else if !logged_in {
             ("未登录阿里云盘".to_string(), TEXT3)
         } else {
@@ -1776,20 +1807,37 @@ impl App {
                     mix(TEXT2, TEXT, sel_t),
                     card_w - 46.0,
                 );
-                let (status, st_col) = if is_active {
-                    ("正在同步…", BLUE)
-                } else if is_selected {
-                    ("已选中 · 请按下方按钮", BLUE)
-                } else if !logged_in {
-                    ("点按选择 · 需登录云盘", TEXT3)
+                if is_active && !cloud_stage.is_empty() {
+                    let track = Rect::from_min_max(
+                        Pos2::new(cover_rect.left() + 2.0, cover_rect.bottom() - 7.0),
+                        Pos2::new(cover_rect.right() - 2.0, cover_rect.bottom() - 3.0),
+                    );
+                    clipped.rect_filled(track, Rounding::same(2.0), alpha(Color32::BLACK, 140));
+                    let fill_w = (track.width() * cloud_fraction).max(0.0);
+                    if fill_w > 0.5 {
+                        let frect = Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
+                        clipped.rect_filled(frect, Rounding::same(2.0), BLUE);
+                    }
+                }
+                let active_status = if cloud_stage.is_empty() {
+                    "正在同步…".to_string()
                 } else {
-                    ("点按选择游戏", TEXT3)
+                    format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0)
+                };
+                let (status, st_col): (String, Color32) = if is_active {
+                    (active_status, BLUE)
+                } else if is_selected {
+                    ("已选中 · 请按下方按钮".to_string(), BLUE)
+                } else if !logged_in {
+                    ("点按选择 · 需登录云盘".to_string(), TEXT3)
+                } else {
+                    ("点按选择游戏".to_string(), TEXT3)
                 };
                 text_elided(
                     &clipped,
                     Pos2::new(cr.left() + 10.0, cr.top() + 6.0 + COVER_H + 35.0),
                     Align2::LEFT_CENTER,
-                    status,
+                    &status,
                     prop(9.8),
                     st_col,
                     card_w - 54.0,
@@ -1853,39 +1901,79 @@ impl App {
                 let btn_h = 34.0f32;
                 let gap = 8.0f32;
                 let btn_w = ((bar.width() - 24.0 - gap) * 0.5).max(80.0);
-                let push_rect = Rect::from_min_size(
-                    Pos2::new(bar.left() + 12.0, btn_y),
-                    egui::vec2(btn_w, btn_h),
-                );
-                let pull_rect = Rect::from_min_size(
-                    Pos2::new(push_rect.right() + gap, btn_y),
-                    egui::vec2(btn_w, btn_h),
-                );
-                if button(
-                    ui,
-                    &p,
-                    nav,
-                    ids::SAVE_ACTION_PUSH,
-                    push_rect,
-                    !blocked,
-                    BtnKind::Primary,
-                    Some("cloud"),
-                    "上传存档",
-                ) {
-                    clicks.push(ids::SAVE_ACTION_PUSH);
-                }
-                if button(
-                    ui,
-                    &p,
-                    nav,
-                    ids::SAVE_ACTION_PULL,
-                    pull_rect,
-                    !blocked,
-                    BtnKind::Soft,
-                    Some("download"),
-                    "拉取存档",
-                ) {
-                    clicks.push(ids::SAVE_ACTION_PULL);
+                if busy {
+                    // 同步进行中：操作按钮替换为进度条 + 阶段 / 百分比 / 已传输大小
+                    let stage_txt = if cloud_stage.is_empty() {
+                        "正在同步…".to_string()
+                    } else {
+                        cloud_stage.clone()
+                    };
+                    let left_txt = if cloud_detail.is_empty() {
+                        stage_txt
+                    } else {
+                        format!("{} · {}", stage_txt, cloud_detail)
+                    };
+                    text_elided(
+                        &p,
+                        Pos2::new(bar.left() + 12.0, btn_y + 5.0),
+                        Align2::LEFT_CENTER,
+                        &left_txt,
+                        prop(10.0),
+                        BLUE,
+                        bar.width() - 84.0,
+                    );
+                    p.text(
+                        Pos2::new(bar.right() - 12.0, btn_y + 5.0),
+                        Align2::RIGHT_CENTER,
+                        format!("{:.0}%", cloud_fraction * 100.0),
+                        bold(10.6),
+                        TEXT,
+                    );
+                    let track = Rect::from_min_max(
+                        Pos2::new(bar.left() + 12.0, btn_y + 18.0),
+                        Pos2::new(bar.right() - 12.0, btn_y + 27.0),
+                    );
+                    p.rect_filled(track, Rounding::same(4.5), CARD3);
+                    let fill_w = track.width() * cloud_fraction;
+                    if fill_w > 0.6 {
+                        let frect = Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
+                        p.rect_filled(frect, Rounding::same(4.5), BLUE);
+                    }
+                } else {
+                    let push_rect = Rect::from_min_size(
+                        Pos2::new(bar.left() + 12.0, btn_y),
+                        egui::vec2(btn_w, btn_h),
+                    );
+                    let pull_rect = Rect::from_min_size(
+                        Pos2::new(push_rect.right() + gap, btn_y),
+                        egui::vec2(btn_w, btn_h),
+                    );
+                    if button(
+                        ui,
+                        &p,
+                        nav,
+                        ids::SAVE_ACTION_PUSH,
+                        push_rect,
+                        !blocked,
+                        BtnKind::Primary,
+                        Some("cloud"),
+                        "上传存档",
+                    ) {
+                        clicks.push(ids::SAVE_ACTION_PUSH);
+                    }
+                    if button(
+                        ui,
+                        &p,
+                        nav,
+                        ids::SAVE_ACTION_PULL,
+                        pull_rect,
+                        !blocked,
+                        BtnKind::Soft,
+                        Some("download"),
+                        "拉取存档",
+                    ) {
+                        clicks.push(ids::SAVE_ACTION_PULL);
+                    }
                 }
             }
         }
@@ -1956,18 +2044,27 @@ impl App {
         }
         self.save_cloud_busy = true;
         self.save_cloud_active = Some(idx);
+        self.save_cloud_stage = "准备中".to_string();
+        self.save_cloud_fraction = 0.0;
+        self.save_cloud_detail.clear();
         self.toast(format!("正在上传本机存档：{}…", entry.name), false);
         let (device_id, device_name) = self.device_info();
+        let progress_tx = self.save_auto_tx.clone();
+        let progress_ctx = ctx.clone();
         self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
             let fallback = auth.clone();
             let name = entry.name.clone();
             let (result, new_auth) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::cloud::sync_entry_direction(
+                crate::cloud::sync_entry_direction_with_progress(
                     &entry,
                     &device_id,
                     &device_name,
                     &auth,
                     crate::cloud::SyncDirection::Push,
+                    |progress| {
+                        let _ = progress_tx.send(SaveAutoMsg::CloudProgress { idx, progress });
+                        progress_ctx.request_repaint();
+                    },
                 )
             }))
             .unwrap_or_else(|_| (Err("云同步过程异常中断".to_string()), fallback));
@@ -2004,6 +2101,9 @@ impl App {
         }
         self.save_cloud_busy = true;
         self.save_cloud_active = Some(idx);
+        self.save_cloud_stage = "检查云端".to_string();
+        self.save_cloud_fraction = 0.0;
+        self.save_cloud_detail.clear();
         self.toast(format!("正在检查云端存档：{}…", entry.name), false);
         let name = entry.name.clone();
         self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
@@ -2075,16 +2175,31 @@ impl App {
         }
         self.save_cloud_busy = true;
         self.save_cloud_active = Some(idx);
+        self.save_cloud_stage = "准备中".to_string();
+        self.save_cloud_fraction = 0.0;
+        self.save_cloud_detail.clear();
         let verb = match dir {
             crate::cloud::SyncDirection::Pull => "正在拉取云端存档",
             crate::cloud::SyncDirection::Push => "正在上传本机存档",
         };
         self.toast(format!("{}：{}…", verb, name), false);
         let (device_id, device_name) = self.device_info();
+        let progress_tx = self.save_auto_tx.clone();
+        let progress_ctx = ctx.clone();
         self.spawn_save_auto_job(ctx, "gt-save-cloud", move || {
             let fallback = auth.clone();
             let (result, new_auth) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::cloud::sync_entry_direction(&entry, &device_id, &device_name, &auth, dir)
+                crate::cloud::sync_entry_direction_with_progress(
+                    &entry,
+                    &device_id,
+                    &device_name,
+                    &auth,
+                    dir,
+                    |progress| {
+                        let _ = progress_tx.send(SaveAutoMsg::CloudProgress { idx, progress });
+                        progress_ctx.request_repaint();
+                    },
+                )
             }))
             .unwrap_or_else(|_| (Err("云同步过程异常中断".to_string()), fallback));
             SaveAutoMsg::Cloud {

@@ -3196,6 +3196,18 @@ pub fn http_download_with_headers(
     max_bytes: u64,
     timeout_ms: u32,
 ) -> Result<(u32, u64, Vec<u8>), String> {
+    http_download_with_headers_progress(url, headers, dest_path, max_bytes, timeout_ms, |_| {})
+}
+
+/// 同 `http_download_with_headers`，但每写入一块数据回调一次「已下载字节数」。
+pub fn http_download_with_headers_progress(
+    url: &str,
+    headers: &str,
+    dest_path: &str,
+    max_bytes: u64,
+    timeout_ms: u32,
+    mut on_progress: impl FnMut(u64),
+) -> Result<(u32, u64, Vec<u8>), String> {
     for line in headers.lines() {
         if line.contains('\r') || line.contains('\n') || !line.contains(':') {
             return Err("请求头格式无效".into());
@@ -3331,6 +3343,7 @@ pub fn http_download_with_headers(
                     return Err(format!("写入文件失败：{}", e));
                 }
                 total += n as u64;
+                on_progress(total);
             }
             drop(file);
             InternetCloseHandle(req);
