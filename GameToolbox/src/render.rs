@@ -116,6 +116,7 @@ impl Renderer {
         h: u32,
         primitives: &[ClippedPrimitive],
         ppp: f32,
+        bg: Option<&crate::bgvideo::Frame>,
     ) {
         if w == 0 || h == 0 || ppp <= 0.0 || !ppp.is_finite() {
             return;
@@ -134,12 +135,12 @@ impl Renderer {
                 return;
             };
             let pixels = surface.pixels();
-            rasterize_into(pixels, w as i32, h as i32, primitives, ppp, &self.textures);
+            rasterize_into(pixels, w as i32, h as i32, primitives, ppp, &self.textures, bg);
             surface.present(hwnd as *mut std::ffi::c_void);
         }
         #[cfg(not(windows))]
         {
-            let _ = (hwnd, primitives, ppp);
+            let _ = (hwnd, primitives, ppp, bg);
         }
     }
 }
@@ -152,8 +153,15 @@ fn rasterize_into(
     primitives: &[ClippedPrimitive],
     ppp: f32,
     textures: &HashMap<TextureId, Tex>,
+    bg: Option<&crate::bgvideo::Frame>,
 ) {
-    pixels.fill(BG_PACKED);
+    if let Some(frame) = bg {
+        if !fill_background_video(pixels, sw as usize, sh as usize, frame) {
+            pixels.fill(BG_PACKED);
+        }
+    } else {
+        pixels.fill(BG_PACKED);
+    }
     for cp in primitives {
         let Primitive::Mesh(mesh) = &cp.primitive else {
             continue;
@@ -177,6 +185,66 @@ fn rasterize_into(
         let tex = textures.get(&mesh.texture_id);
         raster_mesh(pixels, sw, clip, mesh, ppp, tex);
     }
+}
+
+/// 把一帧视频按 cover 方式（等比放大铺满、居中裁切）双线性缩放到整个窗口背景。
+/// 颜色通道与 DIB 一致（0xFFRRGGBB），每帧仅 1 次全屏写入；x 方向采样坐标预计算。
+fn fill_background_video(dst: &mut [u32], sw: usize, sh: usize, f: &crate::bgvideo::Frame) -> bool {
+    if f.w == 0 || f.h == 0 || f.pixels.len() < f.w * f.h || dst.len() < sw * sh || sw == 0 || sh == 0 {
+        return false;
+    }
+    let fw = f.w as f32;
+    let fh = f.h as f32;
+    let dw = sw as f32;
+    let dh = sh as f32;
+    let scale = (dw / fw).max(dh / fh);
+    let view_w = dw / scale;
+    let view_h = dh / scale;
+    let off_x = (fw - view_w) * 0.5;
+    let off_y = (fh - view_h) * 0.5;
+    let max_x = (f.w - 1) as f32;
+    let max_y = (f.h - 1) as f32;
+    // x 采样坐标（x0, x1, 小数权重 0..256）
+    let mut xs: Vec<(usize, usize, u32)> = Vec::with_capacity(sw);
+    for x in 0..sw {
+        let sx = (off_x + (x as f32 + 0.5) / scale - 0.5).clamp(0.0, max_x);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(f.w - 1);
+        let fx8 = ((sx - x0 as f32) * 256.0) as u32;
+        xs.push((x0, x1, fx8.clamp(0, 256)));
+    }
+    for y in 0..sh {
+        let sy = (off_y + (y as f32 + 0.5) / scale - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(f.h - 1);
+        let fy8 = (((sy - y0 as f32) * 256.0) as u32).clamp(0, 256);
+        let iy0 = 256 - fy8;
+        let row0 = &f.pixels[y0 * f.w..(y0 + 1) * f.w];
+        let row1 = &f.pixels[y1 * f.w..(y1 + 1) * f.w];
+        let out = &mut dst[y * sw..(y + 1) * sw];
+        for (x, &(x0, x1, fx8)) in xs.iter().enumerate() {
+            let ix0 = 256 - fx8;
+            let w00 = ix0 * iy0;
+            let w01 = fx8 * iy0;
+            let w10 = ix0 * fy8;
+            let w11 = fx8 * fy8;
+            let p00 = row0[x0];
+            let p01 = row0[x1];
+            let p10 = row1[x0];
+            let p11 = row1[x1];
+            let mut c = 0u32;
+            for shift in [16u32, 8, 0] {
+                let a = (p00 >> shift) & 0xFF;
+                let b = (p01 >> shift) & 0xFF;
+                let d = (p10 >> shift) & 0xFF;
+                let e = (p11 >> shift) & 0xFF;
+                let v = (a * w00 + b * w01 + d * w10 + e * w11 + 32768) >> 16;
+                c |= v.min(255) << shift;
+            }
+            out[x] = 0xFF00_0000 | c;
+        }
+    }
+    true
 }
 
 #[inline(always)]

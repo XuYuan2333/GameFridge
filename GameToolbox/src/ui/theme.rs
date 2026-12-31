@@ -78,6 +78,43 @@ pub fn nav_bg() -> Color32 {
     Color32::from_rgb(0x09, 0x0B, 0x0F)
 }
 
+/// 动态背景（视频）是否正在显示：卡片 / 导航据此略微半透明，让背景透出来一点。
+static VIDEO_BG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_video_bg_active(on: bool) {
+    VIDEO_BG_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn video_bg_active() -> bool {
+    VIDEO_BG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 动态背景模式下的底层遮罩：视频已由渲染器铺在最底层，这里叠加半透明暗色 scrim
+/// + 左上 ROG 红光晕 + 底部压暗，保证文字可读同时还能看到背景的流动。
+pub fn panel_background_video(p: &Painter, rect: Rect) {
+    use egui::epaint::{Vertex, WHITE_UV};
+    // 整体暗色蒙版（约 52% 遮罩）：压住视频亮度保证文字可读，同时保留画面的流动感
+    p.rect_filled(rect, Rounding::ZERO, alpha(BG, 132));
+    // 顶部略亮一点，露出更多画面；底部渐变压暗衔接导航
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: alpha(BG_TOP, 18) });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: alpha(BG_TOP, 18) });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: alpha(BG, 178) });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: alpha(BG, 178) });
+    mesh.indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    p.add(Shape::mesh(mesh));
+    // 左上 ROG 红光晕，延续默认主题的视觉标志
+    let c = Pos2::new(rect.left() + 30.0, rect.top() + 2.0);
+    p.circle_filled(c, 170.0, alpha(ROG_RED, 20));
+    p.circle_filled(c, 84.0, alpha(ROG_RED, 26));
+    // 左侧细分隔线
+    p.line_segment(
+        [Pos2::new(rect.left() + 0.5, rect.top()), Pos2::new(rect.left() + 0.5, rect.bottom())],
+        Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 110)),
+    );
+}
+
 /// 提示条停留时长：错误信息更长（方便看清具体报错），成功/普通提示短一些。
 pub fn toast_lifetime(error: bool) -> Duration {
     Duration::from_millis(if error { 6200 } else { 2800 })

@@ -159,7 +159,8 @@ pub fn tile(
     let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.10 * active_t);
     let (fill, border) = if enabled {
         let b_hover = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
-        (base, alpha(mix(b_hover, accent, active_t), 190))
+        let fill = if video_bg_active() { alpha(base, 230) } else { base };
+        (fill, alpha(mix(b_hover, accent, active_t), 190))
     } else {
         (alpha(CARD2, 120), alpha(BORDER, 120))
     };

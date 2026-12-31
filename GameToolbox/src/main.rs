@@ -4,6 +4,7 @@ mod ai;
 mod cloud;
 mod appicon;
 mod audio;
+mod bgvideo;
 mod cover;
 mod cpu_tune;
 mod fridge;
@@ -23,6 +24,12 @@ mod ui;
 mod updater;
 
 fn main() {
+    // 背景视频解码自检（仅供开发诊断，正常启动不设置该环境变量）
+    if let Ok(out) = std::env::var("GT_BG_TEST") {
+        let msg = bgvideo::debug_first_frame(&out);
+        let _ = std::fs::write(&out, msg);
+        return;
+    }
     if !native::acquire_single_instance() {
         native::message_box(
             "掌机拓展工具箱已经在运行。\n请点击任务栏右下角的托盘图标展开右侧面板。",
