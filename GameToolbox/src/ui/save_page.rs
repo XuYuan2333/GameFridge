@@ -685,8 +685,10 @@ impl App {
                                     format!("AI 已识别「{}」并填好名称与推荐存档位置；封面未找到，可点搜索封面或上传", m.name)
                                 }
                             };
-                            if !r.search_used {
+                            if !r.search_used && !r.community_used {
                                 note.push_str("（未获取到网页搜索）");
+                            } else if r.community_used {
+                                note.push_str("（已匹配社区存档库）");
                             }
                             m.ai_note = note;
                             m.delete_armed = false;

@@ -1,9 +1,9 @@
 {
-  "version": "0.30.0",
+  "version": "0.31.0",
   "asset": "GameToolbox.exe",
-  "sha256": "9959ddfe543413ab33c8df670fb5289b61f1701c570bc58c7a61856fad4b3478",
-  "size": 4951552,
-  "tag": "v0.30.0",
-  "notes": "封面搜索预览图：搜索封面结果改为带 16:9 缩略预览图的卡片列表（80×45 预览 + 名称 + 来源），后台下载解码为 160×90 RGBA，不落缓存文件。动态背景重做为红黑科技极简「赤红流光」：深黑渐变 + 极淡网格 + 红/蓝斜向柔光带 + 窄亮扫光 + 两圈细线 HUD 轨道与运行亮弧 + 余烬上浮，12 秒无缝循环，逐帧绘制量大幅减少，刷新间隔 84ms→45ms 更顺滑。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.30.0"
+  "sha256": "892e63acd92fedc0ea50830a5dc843f96e83f0252fbfb4cf0b22f1d9785d5276",
+  "size": 5010944,
+  "tag": "v0.31.0",
+  "notes": "存档位置识别接入社区存档数据库 Ludusavi Manifest（PCGamingWiki 编译）：按 Steam AppID/扩展 AppID/名称/别名匹配，首次下载缓存（14 天刷新），流式解析只取当前游戏 Windows 存档文件夹模板，并优先读取游戏目录 .ludusavi.yaml；提示词按「社区存档库 → 本机检测 → AI」重写，新增 PCGamingWiki 专项搜索，修复 AppData\\LocalLow 路径展开。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.31.0"
 }

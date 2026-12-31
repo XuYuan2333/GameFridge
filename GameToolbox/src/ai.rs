@@ -13,7 +13,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -960,6 +962,7 @@ pub fn inspect_game_folder(dir: &str) -> Result<FolderInfo, String> {
     };
     if !qtitle.trim().is_empty() && !looks_opaque_folder_name(&qtitle) {
         queries.push(format!("\"{}\" save file location PC", qtitle));
+        queries.push(format!("\"{}\" PCGamingWiki save game data location", qtitle));
         queries.push(format!("\"{}\" 存档位置", qtitle));
     }
     Ok(FolderInfo {
@@ -1376,19 +1379,19 @@ fn save_guide_page_score(url: &str, snippet: &str) -> i32 {
 fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut hits: Vec<SearchHit> = Vec::new();
-    // 每个关键词取前几条，中英文查询都用上（不再只依赖第一条查询）
-    for q in queries.iter().take(2) {
+    // 每个关键词取前几条，中英文 / PCGamingWiki 查询都用上（不再只依赖第一条查询）
+    for q in queries.iter().take(3) {
         let mut got = 0usize;
         for h in web_search(q) {
             if seen_urls.insert(h.url.to_lowercase()) {
                 hits.push(h);
                 got += 1;
             }
-            if got >= 4 || hits.len() >= 8 {
+            if got >= 4 || hits.len() >= 9 {
                 break;
             }
         }
-        if hits.len() >= 8 {
+        if hits.len() >= 9 {
             break;
         }
     }
@@ -1414,7 +1417,7 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     order.sort_by(|a, b| b.0.cmp(&a.0));
     let mut fetched = 0usize;
     for (_, i) in order {
-        if fetched >= 3 {
+        if fetched >= 4 {
             break;
         }
         let h = &hits[i];
@@ -1425,6 +1428,595 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     }
     let used = !hits.is_empty();
     (ctx, sources, used)
+}
+
+// ============================================================ 社区存档数据库（Ludusavi Manifest） ============================================================
+// Ludusavi Manifest 是社区维护的 PC 游戏存档位置标准数据（由 PCGamingWiki 编译），
+// 覆盖 Steam AppID、别名、Windows/macOS/Linux 条件与存档文件路径模板。
+// 这里用流式逐行解析，只保留当前目标游戏的条目，避免把 18MB YAML 整体读进内存。
+
+const LUDUSAVI_MANIFEST_URLS: [&str; 3] = [
+    "https://gh-proxy.com/https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
+    "https://gh-proxy.org/https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
+    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
+];
+const LUDUSAVI_CACHE_MAX_AGE_SECS: u64 = 14 * 24 * 3600;
+const LUDUSAVI_MANIFEST_MAX_BYTES: u64 = 26 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+struct LudusaviEntry {
+    name: String,
+    steam_ids: Vec<String>,
+    aliases: Vec<String>,
+    /// 原始 files 路径（Ludusavi 占位符语法，只保留带 save 标签且适用于 Windows 的条目）
+    save_paths: Vec<String>,
+}
+
+fn normalize_game_key(s: &str) -> String {
+    let lower = s.trim().to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut prev_space = true;
+    for ch in lower.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if matches!(ch, '\'' | '’' | '‘' | '`' | '™' | '®') {
+            continue;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn yaml_unquote(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[t.len() - 1] == b'"')
+            || (b[0] == b'\'' && b[t.len() - 1] == b'\'')
+        {
+            let inner = &t[1..t.len() - 1];
+            if b[0] == b'"' {
+                let mut out = String::with_capacity(inner.len());
+                let mut esc = false;
+                for ch in inner.chars() {
+                    if esc {
+                        match ch {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            other => out.push(other),
+                        }
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                return out;
+            } else {
+                return inner.replace("''", "'");
+            }
+        }
+    }
+    t.to_string()
+}
+
+fn yaml_leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    if let Some(pos) = s.find(" #") {
+        &s[..pos]
+    } else {
+        s
+    }
+}
+
+fn finalize_ludusavi_file_entry(
+    path: &str,
+    is_save: bool,
+    when_groups: &[Vec<String>],
+    appid_known: bool,
+    out: &mut Vec<String>,
+) {
+    if path.is_empty() || !is_save {
+        return;
+    }
+    if !when_groups.is_empty() {
+        let ok = when_groups.iter().any(|g| {
+            let mut has_os = false;
+            let mut os_ok = false;
+            let mut store_ok = true;
+            for line in g {
+                let l = line.trim();
+                let l = l.strip_prefix("- ").unwrap_or(l).trim();
+                if let Some(v) = l.strip_prefix("os:") {
+                    has_os = true;
+                    let v = v.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if v.split(',').any(|x| x.trim() == "windows") {
+                        os_ok = true;
+                    }
+                } else if let Some(v) = l.strip_prefix("store:") {
+                    let v = v.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if appid_known && !v.is_empty() && v != "steam" {
+                        store_ok = false;
+                    }
+                }
+            }
+            let os_pass = if has_os { os_ok } else { true };
+            os_pass && store_ok
+        });
+        if !ok {
+            return;
+        }
+    }
+    if !out.iter().any(|x| x == path) {
+        out.push(path.to_string());
+    }
+}
+
+/// 流式扫描 Ludusavi 清单：按 Steam AppID（含 steamExtra 扩展 ID）优先、其次游戏名/别名匹配。
+/// `take_first` 用于游戏目录内自带的 `.ludusavi.yaml`（顶层游戏名可能与本机识别名不同）。
+#[allow(unused_assignments)]
+fn parse_ludusavi_manifest<R: BufRead>(
+    mut reader: R,
+    appid: &str,
+    names: &[String],
+    take_first: bool,
+) -> Option<LudusaviEntry> {
+    let appid = appid.trim();
+    let appid_known = !appid.is_empty();
+    let wants: Vec<String> = names
+        .iter()
+        .map(|s| normalize_game_key(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut best: Option<(u8, usize, LudusaviEntry)> = None;
+    let mut cur: Option<LudusaviEntry> = None;
+    let mut section = String::new();
+    let mut in_extra = false;
+    let mut fe_path: Option<String> = None;
+    let mut fe_save = false;
+    let mut fe_when: Vec<Vec<String>> = Vec::new();
+    let mut fe_sub = String::new();
+    let mut line = String::new();
+
+    macro_rules! flush_fe {
+        () => {
+            if let Some(ref p) = fe_path {
+                if let Some(ref mut c) = cur {
+                    finalize_ludusavi_file_entry(
+                        p,
+                        fe_save,
+                        &fe_when,
+                        appid_known,
+                        &mut c.save_paths,
+                    );
+                }
+            }
+            fe_path = None;
+            fe_save = false;
+            fe_when.clear();
+            fe_sub.clear();
+        };
+    }
+
+    macro_rules! finish_game {
+        () => {
+            flush_fe!();
+            if let Some(entry) = cur.take() {
+                let mut rank = 0u8;
+                if appid_known && entry.steam_ids.iter().any(|id| id == appid) {
+                    rank = 4;
+                } else {
+                    let key_parts: Vec<String> = entry
+                        .name
+                        .split('/')
+                        .map(normalize_game_key)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let alias_parts: Vec<String> = entry
+                        .aliases
+                        .iter()
+                        .flat_map(|a| a.split('/'))
+                        .map(normalize_game_key)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if key_parts.iter().any(|k| wants.iter().any(|w| w == k)) {
+                        rank = 3;
+                    } else if alias_parts.iter().any(|k| wants.iter().any(|w| w == k)) {
+                        rank = 2;
+                    } else if take_first && best.is_none() {
+                        rank = 1;
+                    }
+                }
+                if rank > 0 {
+                    let take = match &best {
+                        Some((br, blen, _)) => {
+                            rank > *br || (rank == *br && entry.name.len() < *blen)
+                        }
+                        None => true,
+                    };
+                    if take {
+                        let len = entry.name.len();
+                        best = Some((rank, len, entry));
+                    }
+                }
+            }
+        };
+    }
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let raw_line = line.trim_end_matches(['\r', '\n']);
+        if raw_line.trim().is_empty() || raw_line.trim_start().starts_with('#') {
+            continue;
+        }
+        if raw_line == "---" || raw_line == "..." {
+            continue;
+        }
+        let indent = yaml_leading_spaces(raw_line);
+        let body = raw_line[indent..].trim_end();
+
+        if indent == 0 {
+            if body.ends_with(':') && !body.starts_with('-') {
+                finish_game!();
+                let key = yaml_unquote(body.trim_end_matches(':').trim());
+                cur = Some(LudusaviEntry {
+                    name: key,
+                    ..Default::default()
+                });
+                section.clear();
+                in_extra = false;
+            }
+            continue;
+        }
+        if cur.is_none() {
+            continue;
+        }
+        if indent == 2 {
+            flush_fe!();
+            let key = body.trim();
+            if key.starts_with("files:") {
+                section = "files".into();
+                in_extra = false;
+            } else if key.starts_with("steam:") {
+                section = "steam".into();
+                in_extra = false;
+            } else if key.starts_with("id:") {
+                section = "id".into();
+                in_extra = false;
+            } else if let Some(rest) = key.strip_prefix("alias:") {
+                let val = yaml_unquote(strip_yaml_comment(rest).trim());
+                if !val.is_empty() {
+                    if let Some(c) = cur.as_mut() {
+                        c.aliases.push(val);
+                    }
+                }
+                section = "other".into();
+                in_extra = false;
+            } else {
+                section = "other".into();
+                in_extra = false;
+            }
+            continue;
+        }
+        if section == "files" {
+            if indent == 4 {
+                flush_fe!();
+                if body.ends_with(':') && !body.starts_with('-') {
+                    let p = yaml_unquote(body.trim_end_matches(':').trim());
+                    if !p.is_empty() {
+                        fe_path = Some(p);
+                        fe_save = false;
+                        fe_when.clear();
+                        fe_sub.clear();
+                    }
+                }
+                continue;
+            }
+            if indent == 6 && fe_path.is_some() {
+                let t = body.trim();
+                if t.starts_with("tags:") {
+                    fe_sub = "tags".into();
+                    let inline = t.strip_prefix("tags:").unwrap_or("").trim();
+                    if inline.contains("save") {
+                        fe_save = true;
+                    }
+                } else if t.starts_with("when:") {
+                    fe_sub = "when".into();
+                } else {
+                    fe_sub.clear();
+                }
+                continue;
+            }
+            if indent >= 8 && fe_path.is_some() {
+                let t = body.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if fe_sub == "tags" {
+                    if let Some(tag) = t.strip_prefix("- ") {
+                        if tag.trim().trim_matches(['"', '\'']).eq_ignore_ascii_case("save") {
+                            fe_save = true;
+                        }
+                    }
+                } else if fe_sub == "when" {
+                    if let Some(first) = t.strip_prefix("- ") {
+                        fe_when.push(vec![first.to_string()]);
+                    } else if let Some(g) = fe_when.last_mut() {
+                        g.push(t.to_string());
+                    }
+                }
+                continue;
+            }
+        } else if section == "steam" {
+            if indent == 4 {
+                if let Some(rest) = body.trim().strip_prefix("id:") {
+                    let id: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if !id.is_empty() {
+                        if let Some(c) = cur.as_mut() {
+                            c.steam_ids.push(id);
+                        }
+                    }
+                }
+            }
+        } else if section == "id" {
+            let t = body.trim();
+            if indent == 4 {
+                in_extra = t.starts_with("steamExtra:");
+                if let Some(v) = t.strip_prefix("steamExtra:") {
+                    for part in v.split(|c: char| !c.is_ascii_digit()) {
+                        if !part.is_empty() {
+                            if let Some(c) = cur.as_mut() {
+                                c.steam_ids.push(part.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if indent == 6 && in_extra {
+                if let Some(num) = t.strip_prefix("- ") {
+                    let id: String = num.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if !id.is_empty() {
+                        if let Some(c) = cur.as_mut() {
+                            c.steam_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    finish_game!();
+    best.map(|(_, _, e)| e)
+}
+
+fn ludusavi_cache_path() -> PathBuf {
+    crate::store::data_dir()
+        .join("cache")
+        .join("ludusavi-manifest.yaml")
+}
+
+fn ludusavi_cache_is_fresh(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 1_000_000 {
+        return false;
+    }
+    match meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+    {
+        Some(age) => age.as_secs() < LUDUSAVI_CACHE_MAX_AGE_SECS,
+        None => true,
+    }
+}
+
+/// 返回本地缓存的 Ludusavi 主清单路径；缓存过期或不存在时尝试从镜像下载，失败保留旧缓存。
+fn ludusavi_ensure_manifest() -> Option<PathBuf> {
+    let path = ludusavi_cache_path();
+    if ludusavi_cache_is_fresh(&path) {
+        return Some(path);
+    }
+    let dir = path.parent()?.to_path_buf();
+    let _ = fs::create_dir_all(&dir);
+    let tmp = dir.join("ludusavi-manifest.yaml.tmp");
+    for url in LUDUSAVI_MANIFEST_URLS {
+        let _ = fs::remove_file(&tmp);
+        let downloaded = native::http_download_file(
+            url,
+            &tmp.to_string_lossy(),
+            LUDUSAVI_MANIFEST_MAX_BYTES,
+            18000,
+        )
+        .ok()
+        .filter(|sz| *sz >= 1_000_000);
+        if downloaded.is_some() {
+            let valid = fs::File::open(&tmp)
+                .ok()
+                .and_then(|f| {
+                    let mut br = BufReader::new(f);
+                    let mut first = String::new();
+                    br.read_line(&mut first).ok()?;
+                    Some(first.trim() == "---" || first.contains(':'))
+                })
+                .unwrap_or(false);
+            if valid {
+                let _ = fs::remove_file(&path);
+                if fs::rename(&tmp, &path).is_ok() {
+                    return Some(path);
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn folder_segment_is_file_like(seg: &str) -> bool {
+    let t = seg.trim();
+    if t.eq_ignore_ascii_case("<storeUserId>") || t.eq_ignore_ascii_case("<osUserName>") {
+        return false;
+    }
+    if t.contains('*') || t.contains('?') {
+        return true;
+    }
+    if let Some((stem, ext)) = t.rsplit_once('.') {
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 6
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 把 Ludusavi 的文件路径模板转换成我们的「存档文件夹」模板：
+/// - 去掉末尾文件名 / 通配文件名（只保留文件夹）
+/// - 占位符统一成跨电脑令牌：%APPDATA% / %LOCALAPPDATA% / %USERPROFILE%\Documents / <gamedir> / <steam> / *
+/// - 丢弃会变成整个游戏安装目录、或仍含未知占位符的条目
+fn ludusavi_path_to_folder_template(raw: &str, game_dir: &str, appid: &str) -> Option<String> {
+    let raw = raw.trim().replace('\\', "/");
+    if raw.is_empty() || raw.starts_with("./") || raw.starts_with("../") {
+        return None;
+    }
+    let mut segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    loop {
+        if segs.len() <= 1 {
+            break;
+        }
+        let last = *segs.last()?;
+        if last == "**" || folder_segment_is_file_like(last) {
+            segs.pop();
+        } else {
+            break;
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let mut s = segs.join("\\");
+    let norm_game = sync::normalize_win_path(game_dir);
+    let game_name = norm_game.rsplit('\\').next().unwrap_or("").to_string();
+    let steam_root = infer_steam_root(&norm_game);
+    let root_repl = if !steam_root.is_empty() {
+        "<steam>".to_string()
+    } else if let Some((parent, _)) = norm_game.rsplit_once('\\') {
+        parent.to_string()
+    } else {
+        return None;
+    };
+    let pairs: Vec<(&str, String)> = vec![
+        ("<winLocalAppDataLow>", "%USERPROFILE%\\AppData\\LocalLow".to_string()),
+        ("<winLocalAppData>", "%LOCALAPPDATA%".to_string()),
+        ("<winAppData>", "%APPDATA%".to_string()),
+        ("<winDocuments>", "%USERPROFILE%\\Documents".to_string()),
+        ("<winPublic>", "%PUBLIC%".to_string()),
+        ("<winProgramData>", "%PROGRAMDATA%".to_string()),
+        ("<winDir>", "%WINDIR%".to_string()),
+        ("<base>", "<gamedir>".to_string()),
+        ("<game>", game_name),
+        ("<root>", root_repl),
+        ("<storeUserId>", "*".to_string()),
+        ("<osUserName>", "*".to_string()),
+        (
+            "<storeGameId>",
+            if appid.trim().is_empty() {
+                "*".to_string()
+            } else {
+                appid.trim().to_string()
+            },
+        ),
+    ];
+    for (k, v) in pairs {
+        replace_ci(&mut s, k, &v);
+    }
+    let mut check = s.clone();
+    for keep in ["<gamedir>", "<steam>"] {
+        replace_ci(&mut check, keep, "");
+    }
+    if check.contains('<') || check.contains('>') || check.contains('?') {
+        return None;
+    }
+    let norm = s.replace("\\\\", "\\");
+    if norm.is_empty() || norm.eq_ignore_ascii_case("<gamedir>") {
+        return None;
+    }
+    if norm.split('\\').any(|x| x == ".." || x == ".") {
+        return None;
+    }
+    Some(norm)
+}
+
+fn parse_ludusavi_manifest_text(text: &str, appid: &str, names: &[String], take_first: bool) -> Option<LudusaviEntry> {
+    parse_ludusavi_manifest(Cursor::new(text.as_bytes()), appid, names, take_first)
+}
+
+/// 查询社区存档库（游戏自带 .ludusavi.yaml 优先，其次 Ludusavi 主清单），返回去重后的文件夹模板。
+fn lookup_community_save_templates(game_dir: &str, appid: &str, names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let append_entry = |e: &LudusaviEntry, out: &mut Vec<String>| {
+        let conv_appid = if appid.trim().is_empty() {
+            e.steam_ids.first().cloned().unwrap_or_default()
+        } else {
+            appid.trim().to_string()
+        };
+        for raw in &e.save_paths {
+            if let Some(t) = ludusavi_path_to_folder_template(raw, game_dir, &conv_appid) {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                    out.push(t);
+                }
+            }
+        }
+    };
+    let secondary = Path::new(game_dir).join(".ludusavi.yaml");
+    if secondary.is_file() {
+        if let Ok(f) = fs::File::open(&secondary) {
+            if let Some(e) = parse_ludusavi_manifest(BufReader::new(f), appid, names, true) {
+                append_entry(&e, &mut out);
+            }
+        }
+    }
+    if let Some(path) = ludusavi_ensure_manifest() {
+        if let Ok(f) = fs::File::open(&path) {
+            if let Some(e) = parse_ludusavi_manifest(BufReader::new(f), appid, names, false) {
+                append_entry(&e, &mut out);
+            }
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+fn format_community_block(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "社区存档数据库（Ludusavi Manifest，源自 PCGamingWiki，已筛选 Windows 存档条目；<gamedir> = 游戏安装目录，* = 账号 ID 通配符）：\n",
+    );
+    for (i, p) in paths.iter().take(6).enumerate() {
+        s.push_str(&format!("{}. {}\n", i + 1, p));
+    }
+    s
 }
 
 // ============================================================ 模板路径解析 ============================================================
@@ -1516,17 +2108,25 @@ fn rewrite_user_profile_paths(input: &str) -> String {
     let after = &rest[pos + 1..];
     let al = after.to_lowercase();
     let rules: [(&str, &str); 7] = [
+        ("appdata\\locallow", "__LOCALLOW__"),
         ("appdata\\roaming", "APPDATA"),
         ("appdata\\local\\", "LOCALAPPDATA"),
         ("appdata\\local", "LOCALAPPDATA"),
-        ("appdata\\locallow", "LOCALAPPDATA"),
         ("documents", "DOCUMENTS"),
         ("saved games", "SAVEDGAMES"),
         ("desktop", "DESKTOP"),
     ];
     for (prefix, tag) in rules {
         if al == prefix || al.starts_with(&format!("{}\\", prefix)) {
-            let root = known_root(tag);
+            let root = if tag == "__LOCALLOW__" {
+                let up = known_root("USERPROFILE");
+                if up.is_empty() {
+                    break;
+                }
+                format!("{}\\AppData\\LocalLow", up)
+            } else {
+                known_root(tag)
+            };
             if root.is_empty() {
                 break;
             }
@@ -1554,8 +2154,18 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
     } else if s == "~" {
         s = known_root("USERPROFILE");
     }
+    let user_profile = known_root("USERPROFILE");
+    if !user_profile.is_empty() {
+        replace_ci(
+            &mut s,
+            "%USERPROFILE%\\APPDATA\\LOCALLOW",
+            &format!("{}\\AppData\\LocalLow", user_profile),
+        );
+    }
     // 先处理复合用户目录模板（文档 / 保存的游戏 / 桌面可能被 OneDrive 重定向）
     for (pat, tag) in [
+        ("%USERPROFILE%\\APPDATA\\LOCAL", "LOCALAPPDATA"),
+        ("%USERPROFILE%\\APPDATA\\ROAMING", "APPDATA"),
         ("%USERPROFILE%\\DOCUMENTS", "DOCUMENTS"),
         ("%USERPROFILE%\\SAVED GAMES", "SAVEDGAMES"),
         ("%USERPROFILE%\\DESKTOP", "DESKTOP"),
@@ -1569,13 +2179,21 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
     }
     // 把 `C:\Users\用户名\AppData...` 改写成标准占位符形式再展开
     s = rewrite_user_profile_paths(&s);
-    // 某些模型会写 `%USERPROFILE%\AppData\Roaming` / `AppData\Local`
+    // 某些模型会写 `%USERPROFILE%\AppData\Roaming` / `AppData\Local` / `AppData\LocalLow`
     {
         let tmp = s.clone();
         let low = tmp.to_ascii_lowercase();
         let roaming = known_root("APPDATA");
         let local = known_root("LOCALAPPDATA");
-        if let Some(pos) = low.find("appdata\\roaming") {
+        let locallow = format!("{}\\AppData\\LocalLow", user_profile);
+        if let Some(pos) = low.find("appdata\\locallow") {
+            let tail = tmp[pos + "appdata\\locallow".len()..].trim_start_matches(['\\', '/']);
+            s = if tail.is_empty() {
+                locallow
+            } else {
+                format!("{}\\{}", locallow, tail)
+            };
+        } else if let Some(pos) = low.find("appdata\\roaming") {
             let tail = tmp[pos + "appdata\\roaming".len()..].trim_start_matches(['\\', '/']);
             s = if tail.is_empty() {
                 roaming
@@ -1591,7 +2209,6 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
             };
         }
     }
-    let user_profile = known_root("USERPROFILE");
     let username = Path::new(&user_profile)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1606,10 +2223,31 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
 
     let mut s = s;
     // <...> 常见占位符
+    let game_norm = sync::normalize_win_path(game_dir);
+    let game_folder_name = Path::new(&game_norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let root_guess = if !steam_root.is_empty() {
+        steam_root.clone()
+    } else {
+        Path::new(&game_norm)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
     let game_pairs = [
-        ("<gamedir>", sync::normalize_win_path(game_dir)),
-        ("<game_dir>", sync::normalize_win_path(game_dir)),
-        ("<folder>", sync::normalize_win_path(game_dir)),
+        ("<gamedir>", game_norm.clone()),
+        ("<game_dir>", game_norm.clone()),
+        ("<folder>", game_norm.clone()),
+        ("<base>", game_norm.clone()),
+        ("<game>", game_folder_name),
+        ("<root>", root_guess),
+        ("<storeuserid>", "*".into()),
+        ("<osusername>", "*".into()),
+        ("<storegameid>", "*".into()),
+        ("<winlocalappdatalow>", format!("{}\\AppData\\LocalLow", user_profile)),
         ("<steam>", if steam_root.is_empty() { "<UNKNOWN_STEAM>".into() } else { steam_root.clone() }),
         ("<steamapps>", if steamapps.is_empty() { "<UNKNOWN_STEAM>".into() } else { steamapps.clone() }),
         ("<steamuserdata>", if steam_root.is_empty() { "<UNKNOWN_STEAM>".into() } else { format!("{}\\userdata\\*", steam_root) }),
@@ -1890,7 +2528,12 @@ fn parse_ai_json(text: &str) -> Result<Value, String> {
     Err("AI 返回内容不是有效 JSON".to_string())
 }
 
-fn build_prompt(info: &FolderInfo, search_ctx: &str, known_name: &str) -> String {
+fn build_prompt(
+    info: &FolderInfo,
+    search_ctx: &str,
+    community_block: &str,
+    known_name: &str,
+) -> String {
     let known_line = if known_name.trim().is_empty() {
         String::new()
     } else {
@@ -1899,23 +2542,36 @@ fn build_prompt(info: &FolderInfo, search_ctx: &str, known_name: &str) -> String
             known_name.trim()
         )
     };
+    let community_section = if community_block.trim().is_empty() {
+        "社区存档数据库（Ludusavi Manifest）：未匹配到该游戏的社区条目。\n".to_string()
+    } else {
+        format!("{}\n", community_block.trim_end())
+    };
+    let search_section = if search_ctx.trim().is_empty() {
+        "（未获取到联网搜索页面摘录，请优先依据社区存档数据库与安装信息判断）\n".to_string()
+    } else {
+        format!("联网搜索结果：\n{}\n", search_ctx.trim_end())
+    };
     format!(
-        "以下是一台 Windows 电脑上用户选中的游戏安装文件夹摘要：\n{}\n{}联网搜索结果：\n{}\n\
-{known_line}请根据文件夹信息与搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
+        "以下是一台 Windows 电脑上用户选中的游戏安装文件夹摘要：\n{}\n{}\
+社区存档数据库与联网搜索结果：\n{}{}\
+\
+请根据文件夹信息、社区存档数据库与联网搜索结果识别这是什么游戏，并给出它在 Windows 上的存档文件夹位置。\n\
 要求：\n\
 1. 只输出一个 JSON 对象，不要输出 Markdown、代码围栏或额外解释。\n\
 2. JSON 结构：{{\"game_name\":\"游戏官方名称\",\"cover_query\":\"封面搜索用英文/常用发行名（官方名非英文时必填，例如 Black Myth: Wukong；否则留空）\",\"appid\":\"Steam AppID 纯数字，没有就留空\",\"save_paths\":[{{\"path\":\"存档文件夹\",\"confidence\":0.9,\"note\":\"依据\"}}],\"notes\":\"简短中文说明\"}}。\n\
 3. 游戏名优先采用可执行文件版本信息 / Steam 清单里的产品名（不要用被改过的安装文件夹名，例如 HPKZ8 这种随机目录名）。\n\
-4. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件，如果资料给的是文件请取所在文件夹）。\n\
-5. 如果摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接用 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
-6. path 优先使用这些跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 可写 <steam>\\userdata\\*\\<appid>\\...。\n\
-7. 动态账号目录（SteamID64、用户 ID 等）必须写成 `*` 通配符，例如 `<gamedir>\\PBZ\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*`；绝对不要写成 `<SteamID64>` 这种尖括号占位符，否则程序无法解析。\n\
-8. 只有搜索结果/摘要能支持的路径才放前面；不确定时仍要给出最可能的候选并在 note 说明不确定，不要留空 save_paths。不要虚构游戏名。\n\
-9. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID。\n\
+4. 判断顺序（重要）：\n\
+   - 若摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接写 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
+   - 若给出了「社区存档数据库」条目，它是社区（PCGamingWiki）维护的权威位置，必须优先采用其中的 Windows 目录模板（保留 `<gamedir>` 与 `*` 通配符写法），再补充联网搜索/常识；不要用猜测覆盖社区条目。\n\
+   - 多个来源冲突时可信度：本机真实存在目录 ≈ 社区存档数据库 > 搜索结果页面 > 常识推测；在每项 note 里简述依据（如「本机检测」「社区存档库」「网页搜索」）。\n\
+5. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件；资料给的是文件或通配文件名时取其所在文件夹；如果取完只剩整个游戏安装目录，就不要采用该条）。\n\
+6. 只给 Windows 路径，优先使用跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%USERPROFILE%\\AppData\\LocalLow\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 写 `<steam>\\userdata\\*\\<appid>\\...`。不要输出 macOS 的 Library 或 Linux 的 .config 路径。\n\
+7. 动态账号目录（SteamID64、用户 ID、用户名等）必须写成 `*` 通配符，例如 `<gamedir>\\PBZ\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*`；绝对不要写成 `<SteamID64>` 这种尖括号占位符。\n\
+8. 只有社区数据 / 搜索 / 本机检测能支持的路径才放前面；不确定时仍要给出最可能的候选并在 note 说明不确定，不要留空 save_paths。不要虚构游戏名或路径。\n\
+9. 如果游戏已由 Steam 清单识别，appid 必须使用该 AppID；其它来源确认的 Steam AppID 也可以填写，无法确认就留空。\n\
 10. cover_query 只填游戏本名，不要加「游戏封面 / cover / 下载」等词，不要带版本号；若 game_name 已是英文常用名可留空。\n",
-        info.summary,
-        if search_ctx.is_empty() { "（未获取到搜索结果，请基于游戏名与安装文件常识判断）\n" } else { "" },
-        search_ctx,
+        info.summary, known_line, community_section, search_section,
     )
 }
 
@@ -1932,12 +2588,14 @@ pub struct AiSaveResult {
     pub tokens: Vec<String>,
     pub notes: String,
     pub search_used: bool,
+    /// 是否匹配到社区存档数据库（Ludusavi Manifest）条目
+    pub community_used: bool,
     pub sources: Vec<String>,
 }
 
-/// 完整 AI 流程（后台线程调用）：识别文件夹 → 联网搜索 → 调模型 → 展开并校验本机路径 → 下载封面。
-/// 只要模型返回了合法 JSON，就一定会把能拿到的游戏名 / AppID / 推荐存档路径 / 封面都返回，
-/// 不再因为“本机还没有生成存档文件夹”而整块丢弃识别结果。
+/// 完整 AI 流程（后台线程调用）：识别文件夹 → 查社区存档数据库 → 联网搜索 → 调模型
+/// → 展开并校验本机路径 → 下载封面。只要模型返回了合法 JSON，就一定会把能拿到的
+/// 游戏名 / AppID / 推荐存档路径 / 封面都返回，不再因为「本机还没有生成存档文件夹」而整块丢弃识别结果。
 pub fn recognize_and_configure(
     cfg: &AiConfig,
     game_dir: &str,
@@ -1947,8 +2605,18 @@ pub fn recognize_and_configure(
         return Err(cfg.missing_hint());
     }
     let info = inspect_game_folder(game_dir)?;
+    let mut lookup_names: Vec<String> = Vec::new();
+    for n in [&info.steam_title, &info.derived_name, &info.folder_name] {
+        let t = n.trim();
+        if !t.is_empty() && !lookup_names.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            lookup_names.push(t.to_string());
+        }
+    }
+    // 先按 Steam AppID / Steam 清单名 / 目录名查社区存档数据库（Ludusavi Manifest）
+    let mut community = lookup_community_save_templates(&info.dir, &info.steam_appid, &lookup_names);
+    let community_block = format_community_block(&community);
     let (search_ctx, mut sources, mut search_used) = build_search_context(&info);
-    let user_prompt = build_prompt(&info, &search_ctx, "");
+    let user_prompt = build_prompt(&info, &search_ctx, &community_block, "");
     let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
     let reply = chat_completion_for_recognition(cfg, system, &user_prompt)?;
     let mut v = parse_ai_json(&reply)?;
@@ -1958,17 +2626,68 @@ pub fn recognize_and_configure(
         .unwrap_or("")
         .trim()
         .to_string();
+    let first_cover_query = v
+        .get("cover_query")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let first_ai_appid = sync::sanitize_appid(v.get("appid").and_then(|x| x.as_str()).unwrap_or(""));
 
-    // 文件夹被改名成随机目录（例如 HPKZ8）时第一次不会拿目录名去联网（只会搜到垃圾结果）。
-    // 模型先从 exe 版本信息 / 目录结构认出游戏名后，再用这个名字联网搜索并重新要一次存档路径。
-    if info.queries.is_empty() && !first_ai_name.is_empty() && !looks_opaque_folder_name(&first_ai_name) {
-        let queries = vec![
-            format!("\"{}\" save file location PC", first_ai_name),
-            format!("\"{}\" 存档位置", first_ai_name),
-        ];
-        let (ctx2, src2, used2) = search_from_queries(&queries);
-        if used2 {
-            let follow_prompt = build_prompt(&info, &ctx2, &first_ai_name);
+    // 第一次只有目录名 / Steam 清单信息：模型认出游戏名或 AppID 后，再精确查一遍社区库存档位置
+    let lookup_appid = if !first_ai_appid.is_empty() {
+        first_ai_appid.clone()
+    } else {
+        info.steam_appid.clone()
+    };
+    let mut lookup_names2 = lookup_names.clone();
+    for n in [&first_ai_name, &first_cover_query] {
+        let t = n.trim();
+        if !t.is_empty() && !lookup_names2.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            lookup_names2.push(t.to_string());
+        }
+    }
+    let community_more = if lookup_names2.len() != lookup_names.len()
+        || lookup_appid != info.steam_appid
+    {
+        lookup_community_save_templates(&info.dir, &lookup_appid, &lookup_names2)
+    } else {
+        Vec::new()
+    };
+    let community_has_new = community_more
+        .iter()
+        .any(|p| !community.iter().any(|x| x.eq_ignore_ascii_case(p)));
+    let mut extended_community = community_more;
+    for p in &community {
+        if !extended_community.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            extended_community.push(p.clone());
+        }
+    }
+
+    // 文件夹被改名成随机目录（例如 HPKZ8）时第一次不会拿目录名去联网（只会搜到垃圾结果）；
+    // 或者 AI 识别出的名字/AppID 命中了新的社区条目：用更准确的名称再让模型确认一次。
+    let followup_by_name =
+        !first_ai_name.is_empty() && !looks_opaque_folder_name(&first_ai_name);
+    let need_followup = followup_by_name && (info.queries.is_empty() || community_has_new);
+    if need_followup {
+        let mut ctx2 = String::new();
+        let mut src2: Vec<String> = Vec::new();
+        let mut used2 = false;
+        // 随机目录名、或社区库没有新增命中时，用识别名重新联网搜索
+        if info.queries.is_empty() || !community_has_new {
+            let queries = vec![
+                format!("\"{}\" save file location PC", first_ai_name),
+                format!("\"{}\" PCGamingWiki save game data location", first_ai_name),
+                format!("\"{}\" 存档位置", first_ai_name),
+            ];
+            let (c, sr, u) = search_from_queries(&queries);
+            ctx2 = c;
+            src2 = sr;
+            used2 = u;
+        }
+        let block2 = format_community_block(&extended_community);
+        if used2 || !extended_community.is_empty() {
+            let follow_prompt = build_prompt(&info, &ctx2, &block2, &first_ai_name);
             if let Ok(reply2) = chat_completion_for_recognition(cfg, system, &follow_prompt) {
                 if let Ok(v2) = parse_ai_json(&reply2) {
                     let has_paths = v2
@@ -1978,13 +2697,16 @@ pub fn recognize_and_configure(
                         .unwrap_or(false);
                     if has_paths {
                         v = v2;
-                        sources = src2;
-                        search_used = used2;
+                        if used2 {
+                            sources = src2;
+                            search_used = true;
+                        }
                     }
                 }
             }
         }
     }
+    community = extended_community;
 
     let mut ai_name = v
         .get("game_name")
@@ -2011,6 +2733,12 @@ pub fn recognize_and_configure(
     if appid.is_empty() {
         appid = info.steam_appid.clone();
     }
+    let cover_query = v
+        .get("cover_query")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let notes = v
         .get("notes")
         .and_then(|x| x.as_str())
@@ -2019,7 +2747,35 @@ pub fn recognize_and_configure(
         .take(300)
         .collect::<String>();
 
-    let mut templates: Vec<String> = Vec::new();
+    // 用最终确认的游戏名 / AppID 再查一次社区存档库（名称或 AppID 没变化时直接复用上次结果）
+    let mut final_names = lookup_names2.clone();
+    for n in [&ai_name, &cover_query] {
+        let t = n.trim();
+        if !t.is_empty() && !final_names.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            final_names.push(t.to_string());
+        }
+    }
+    let final_appid = if appid.is_empty() {
+        info.steam_appid.clone()
+    } else {
+        appid.clone()
+    };
+    let final_community_found = if final_appid == lookup_appid
+        && final_names.len() == lookup_names2.len()
+    {
+        community.clone()
+    } else {
+        lookup_community_save_templates(&info.dir, &final_appid, &final_names)
+    };
+    let mut community_final = final_community_found;
+    for p in &community {
+        if !community_final.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            community_final.push(p.clone());
+        }
+    }
+    let community_used = !community_final.is_empty();
+
+    let mut ai_templates: Vec<String> = Vec::new();
     if let Some(arr) = v.get("save_paths").and_then(|x| x.as_array()) {
         for it in arr.iter().take(6) {
             let raw = if let Some(s) = it.as_str() {
@@ -2028,24 +2784,39 @@ pub fn recognize_and_configure(
                 it.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string()
             };
             if !raw.trim().is_empty() {
-                templates.push(raw);
+                ai_templates.push(raw);
             }
         }
     }
-    // 所选游戏目录内部直接检测到的存档目录作为本机优先候选（例如 UE 游戏的
-    // ProjectPBZ\Saved\SaveGames\Steam\<SteamID64>，AI 没给对路径也能兜底找到）
+    // 候选优先级：社区存档库（Ludusavi / PCGamingWiki） → 目录内本机检测到的存档目录 → AI 候选
+    let mut templates: Vec<String> = Vec::new();
+    for t in &community_final {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            templates.push(t.clone());
+        }
+    }
     let base_norm = sync::normalize_win_path(&info.dir);
     let base_lower = base_norm.to_lowercase();
     for d in &info.detected_saves {
         let dn = sync::normalize_win_path(d);
         let dl = dn.to_lowercase();
-        if dl.starts_with(&format!("{}\\", base_lower)) {
+        let cand = if dl.starts_with(&format!("{}\\", base_lower)) {
             let rel = &dn[base_lower.len() + 1..];
-            if !rel.is_empty() {
-                templates.push(format!("<gamedir>\\{}", rel));
+            if rel.is_empty() {
+                String::new()
+            } else {
+                format!("<gamedir>\\{}", rel)
             }
         } else {
-            templates.push(dn);
+            dn
+        };
+        if !cand.is_empty() && !templates.iter().any(|x| x.eq_ignore_ascii_case(&cand)) {
+            templates.push(cand);
+        }
+    }
+    for raw in ai_templates {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(&raw)) {
+            templates.push(raw);
         }
     }
 
@@ -2074,12 +2845,6 @@ pub fn recognize_and_configure(
         }
     }
     let cover_search_name = if !ai_name.is_empty() { ai_name } else { name.clone() };
-    let cover_query = v
-        .get("cover_query")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
     let alias = if cover_query.is_empty() || cover_query.eq_ignore_ascii_case(&cover_search_name) {
         None
     } else {
@@ -2101,6 +2866,7 @@ pub fn recognize_and_configure(
         tokens,
         notes,
         search_used,
+        community_used,
         sources,
     })
 }
@@ -2163,5 +2929,112 @@ mod tests {
         let out = resolve_save_template("<gamedir>\\SaveData", &gd.to_string_lossy());
         assert!(out.iter().any(|p| p.ends_with("SaveData")));
         let _ = fs::remove_dir_all(&gd);
+    }
+
+    #[test]
+    fn normalize_game_key_ignores_punctuation_and_case() {
+        assert_eq!(normalize_game_key("Black Myth: Wukong"), "black myth wukong");
+        assert_eq!(normalize_game_key("  ELDEN RING™ "), "elden ring");
+        assert_eq!(normalize_game_key("Baldur's Gate 3"), "baldurs gate 3");
+    }
+
+    #[test]
+    fn ludusavi_manifest_matches_appid_name_and_alias() {
+        let yaml = r#"
+"Phantom Blade Zero":
+  files:
+    "<base>/ProjectPBZ/Saved/*.sav":
+      tags:
+        - config
+      when:
+        - os: windows
+    "<base>/ProjectPBZ/Saved/SaveGames/Steam/<storeUserId>":
+      tags:
+        - save
+      when:
+        - os: windows
+  id:
+    steamExtra:
+      - 5041150
+  steam:
+    id: 4115450
+
+Hades:
+  alias: Hades Alias
+  files:
+    "<home>/Library/Application Support/Supergiant Games/Hades":
+      tags:
+        - save
+      when:
+        - os: mac
+    "<winDocuments>/Saved Games/Hades":
+      tags:
+        - save
+      when:
+        - os: windows
+  steam:
+    id: 1145360
+"#;
+        let gd = "E:\\steam\\app\\steamapps\\common\\PBZ";
+        // AppID 精确匹配
+        let e = parse_ludusavi_manifest_text(yaml, "4115450", &[], false).unwrap();
+        assert_eq!(e.name, "Phantom Blade Zero");
+        assert_eq!(e.save_paths.len(), 1);
+        assert_eq!(
+            ludusavi_path_to_folder_template(&e.save_paths[0], gd, "4115450").as_deref(),
+            Some("<gamedir>\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*")
+        );
+        // steamExtra 里的扩展 AppID 也能匹配
+        let e = parse_ludusavi_manifest_text(yaml, "5041150", &[], false).unwrap();
+        assert_eq!(e.name, "Phantom Blade Zero");
+        // 游戏名匹配 + macOS 条目过滤 + 文件路径转文件夹
+        let names = vec!["Hades".to_string()];
+        let e = parse_ludusavi_manifest_text(yaml, "", &names, false).unwrap();
+        assert_eq!(e.save_paths.len(), 1);
+        assert_eq!(
+            ludusavi_path_to_folder_template(&e.save_paths[0], gd, "").as_deref(),
+            Some("%USERPROFILE%\\Documents\\Saved Games\\Hades")
+        );
+        // 别名匹配
+        let alias_names = vec!["Hades Alias".to_string()];
+        let e = parse_ludusavi_manifest_text(yaml, "", &alias_names, false).unwrap();
+        assert_eq!(e.name, "Hades");
+        // 忽略 config 标签并过滤非 Windows 条件
+        let e = parse_ludusavi_manifest_text(yaml, "", &["Phantom Blade Zero".to_string()], false).unwrap();
+        assert!(!e.save_paths.iter().any(|p| p.contains("*.sav")));
+        // 无匹配返回 None
+        assert!(parse_ludusavi_manifest_text(yaml, "", &["Unknown Game".to_string()], false).is_none());
+    }
+
+    #[test]
+    fn ludusavi_path_conversion_handles_placeholders_and_files() {
+        let gd = "E:\\steam\\app\\steamapps\\common\\PBZ";
+        assert_eq!(
+            ludusavi_path_to_folder_template(
+                "<base>/ProjectPBZ/Saved/SaveGames/Steam/<storeUserId>",
+                gd,
+                "4115450"
+            )
+            .as_deref(),
+            Some("<gamedir>\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*")
+        );
+        assert_eq!(
+            ludusavi_path_to_folder_template("<base>/save/*.bin", gd, "")
+                .as_deref(),
+            Some("<gamedir>\\save")
+        );
+        assert_eq!(
+            ludusavi_path_to_folder_template("<winLocalAppDataLow>/Studio/Game/save.dat", gd, "")
+                .as_deref(),
+            Some("%USERPROFILE%\\AppData\\LocalLow\\Studio\\Game")
+        );
+        assert_eq!(
+            ludusavi_path_to_folder_template("<root>/userdata/<storeUserId>/409870/remote/SAVE*.dat", gd, "")
+                .as_deref(),
+            Some("<steam>\\userdata\\*\\409870\\remote")
+        );
+        // 只剩整个游戏安装目录 / 未知非 Windows 占位符都丢弃
+        assert!(ludusavi_path_to_folder_template("<base>/*.sav", gd, "").is_none());
+        assert!(ludusavi_path_to_folder_template("<xdgConfig>/Game/save", gd, "").is_none());
     }
 }
