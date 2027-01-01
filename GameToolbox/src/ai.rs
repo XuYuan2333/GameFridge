@@ -1562,20 +1562,14 @@ fn finalize_ludusavi_file_entry(
 /// 流式扫描 Ludusavi 清单：按 Steam AppID（含 steamExtra 扩展 ID）优先、其次游戏名/别名匹配。
 /// `take_first` 用于游戏目录内自带的 `.ludusavi.yaml`（顶层游戏名可能与本机识别名不同）。
 #[allow(unused_assignments)]
-fn parse_ludusavi_manifest<R: BufRead>(
+fn parse_ludusavi_manifest_matching<R: BufRead>(
     mut reader: R,
-    appid: &str,
-    names: &[String],
+    appids: &HashSet<String>,
+    wants: &HashSet<String>,
     take_first: bool,
-) -> Option<LudusaviEntry> {
-    let appid = appid.trim();
-    let appid_known = !appid.is_empty();
-    let wants: Vec<String> = names
-        .iter()
-        .map(|s| normalize_game_key(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut best: Option<(u8, usize, LudusaviEntry)> = None;
+) -> Vec<LudusaviEntry> {
+    let appid_known = !appids.is_empty();
+    let mut out: Vec<LudusaviEntry> = Vec::new();
     let mut cur: Option<LudusaviEntry> = None;
     let mut section = String::new();
     let mut in_extra = false;
@@ -1609,42 +1603,20 @@ fn parse_ludusavi_manifest<R: BufRead>(
         () => {
             flush_fe!();
             if let Some(entry) = cur.take() {
-                let mut rank = 0u8;
-                if appid_known && entry.steam_ids.iter().any(|id| id == appid) {
-                    rank = 4;
-                } else {
-                    let key_parts: Vec<String> = entry
-                        .name
-                        .split('/')
-                        .map(normalize_game_key)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let alias_parts: Vec<String> = entry
-                        .aliases
-                        .iter()
-                        .flat_map(|a| a.split('/'))
-                        .map(normalize_game_key)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if key_parts.iter().any(|k| wants.iter().any(|w| w == k)) {
-                        rank = 3;
-                    } else if alias_parts.iter().any(|k| wants.iter().any(|w| w == k)) {
-                        rank = 2;
-                    } else if take_first && best.is_none() {
-                        rank = 1;
-                    }
-                }
-                if rank > 0 {
-                    let take = match &best {
-                        Some((br, blen, _)) => {
-                            rank > *br || (rank == *br && entry.name.len() < *blen)
-                        }
-                        None => true,
-                    };
-                    if take {
-                        let len = entry.name.len();
-                        best = Some((rank, len, entry));
-                    }
+                let appid_hit = entry.steam_ids.iter().any(|id| appids.contains(id));
+                let key_hit = entry
+                    .name
+                    .split('/')
+                    .map(normalize_game_key)
+                    .any(|k| !k.is_empty() && wants.contains(&k));
+                let alias_hit = entry
+                    .aliases
+                    .iter()
+                    .flat_map(|a| a.split('/'))
+                    .map(normalize_game_key)
+                    .any(|k| !k.is_empty() && wants.contains(&k));
+                if appid_hit || key_hit || alias_hit || (take_first && out.is_empty()) {
+                    out.push(entry);
                 }
             }
         };
@@ -1795,6 +1767,59 @@ fn parse_ludusavi_manifest<R: BufRead>(
         }
     }
     finish_game!();
+    out
+}
+
+/// 单游戏匹配：AppID（含 steamExtra）优先，其次游戏名 / 别名；take_first 用于游戏目录内 .ludusavi.yaml。
+fn parse_ludusavi_manifest<R: BufRead>(
+    reader: R,
+    appid: &str,
+    names: &[String],
+    take_first: bool,
+) -> Option<LudusaviEntry> {
+    let appid = appid.trim();
+    let mut appids = HashSet::new();
+    if !appid.is_empty() {
+        appids.insert(appid.to_string());
+    }
+    let wants: HashSet<String> = names
+        .iter()
+        .map(|s| normalize_game_key(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let entries = parse_ludusavi_manifest_matching(reader, &appids, &wants, take_first);
+    let mut best: Option<(u8, usize, LudusaviEntry)> = None;
+    for entry in entries {
+        let appid_hit = !appid.is_empty() && entry.steam_ids.iter().any(|id| id == appid);
+        let key_hit = entry
+            .name
+            .split('/')
+            .map(normalize_game_key)
+            .any(|k| !k.is_empty() && wants.contains(&k));
+        let alias_hit = entry
+            .aliases
+            .iter()
+            .flat_map(|a| a.split('/'))
+            .map(normalize_game_key)
+            .any(|k| !k.is_empty() && wants.contains(&k));
+        let rank = if appid_hit {
+            4u8
+        } else if key_hit {
+            3
+        } else if alias_hit {
+            2
+        } else {
+            1
+        };
+        let take = match &best {
+            Some((br, blen, _)) => rank > *br || (rank == *br && entry.name.len() < *blen),
+            None => true,
+        };
+        if take {
+            let len = entry.name.len();
+            best = Some((rank, len, entry));
+        }
+    }
     best.map(|(_, _, e)| e)
 }
 
@@ -2017,6 +2042,184 @@ fn format_community_block(paths: &[String]) -> String {
         s.push_str(&format!("{}. {}\n", i + 1, p));
     }
     s
+}
+
+/// 游戏库批量导入时的确定性存档位置推断结果（不调用 AI 模型）。
+#[derive(Clone, Debug, Default)]
+pub struct LibrarySaveGuess {
+    pub game_name: String,
+    pub appid: String,
+    pub path: String,
+    pub path_exists: bool,
+    pub community_used: bool,
+}
+
+/// 为一个或多个已安装游戏批量推断存档位置：
+/// - Ludusavi 主清单只下载 / 扫描一次（18MB 流式解析），避免每个游戏重复扫描；
+/// - 游戏自带 `.ludusavi.yaml` 与安装目录内真实存档目录同样作为候选；
+/// - 返回顺序与输入 `(install_dir, name_hint, appid_hint)` 一一对应。
+pub fn guess_saves_for_library(items: &[(String, String, String)]) -> Vec<LibrarySaveGuess> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut all_names: HashSet<String> = HashSet::new();
+    let mut all_appids: HashSet<String> = HashSet::new();
+    let mut item_names: Vec<Vec<String>> = vec![Vec::new(); n];
+    let mut item_keys: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut item_appid: Vec<String> = vec![String::new(); n];
+    let mut local_templates: Vec<Vec<String>> = vec![Vec::new(); n];
+
+    for (i, (dir, name_hint, appid_hint)) in items.iter().enumerate() {
+        let folder = Path::new(dir)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        let cleaned_folder = if folder.is_empty() {
+            String::new()
+        } else {
+            clean_title_from_folder(&folder)
+        };
+        let candidates = [name_hint.trim(), cleaned_folder.as_str(), folder.as_str()];
+        let mut names: Vec<String> = Vec::new();
+        for c in candidates {
+            if !c.is_empty() && !names.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                names.push(c.to_string());
+            }
+        }
+        for k in names
+            .iter()
+            .map(|s| normalize_game_key(s))
+            .filter(|s| !s.is_empty())
+        {
+            item_keys[i].insert(k.clone());
+            all_names.insert(k);
+        }
+        let mut a = sync::sanitize_appid(appid_hint);
+        if a.is_empty() {
+            if let Ok(t) = fs::read_to_string(Path::new(dir).join("steam_appid.txt")) {
+                a = sync::sanitize_appid(&t);
+            }
+        }
+        if !a.is_empty() {
+            all_appids.insert(a.clone());
+        }
+        item_appid[i] = a;
+        let secondary = Path::new(dir).join(".ludusavi.yaml");
+        if secondary.is_file() {
+            if let Ok(f) = fs::File::open(&secondary) {
+                if let Some(e) =
+                    parse_ludusavi_manifest(BufReader::new(f), &item_appid[i], &names, true)
+                {
+                    let conv_appid = if item_appid[i].is_empty() {
+                        e.steam_ids.last().cloned().unwrap_or_default()
+                    } else {
+                        item_appid[i].clone()
+                    };
+                    for raw in &e.save_paths {
+                        if let Some(t) =
+                            ludusavi_path_to_folder_template(raw, dir, &conv_appid)
+                        {
+                            if !local_templates[i].iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                                local_templates[i].push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item_names[i] = names;
+    }
+
+    let mut matched_entries: Vec<LudusaviEntry> = Vec::new();
+    if !all_names.is_empty() || !all_appids.is_empty() {
+        if let Some(path) = ludusavi_ensure_manifest() {
+            if let Ok(f) = fs::File::open(&path) {
+                matched_entries = parse_ludusavi_manifest_matching(
+                    BufReader::new(f),
+                    &all_appids,
+                    &all_names,
+                    false,
+                );
+            }
+        }
+    }
+
+    let mut out: Vec<LibrarySaveGuess> = Vec::with_capacity(n);
+    for (i, (dir, name_hint, _appid_hint)) in items.iter().enumerate() {
+        let mut templates: Vec<String> = local_templates[i].clone();
+        let conv_appid = item_appid[i].clone();
+        for e in &matched_entries {
+            let appid_hit = !conv_appid.is_empty() && e.steam_ids.iter().any(|id| id == &conv_appid);
+            let key_hit = e
+                .name
+                .split('/')
+                .map(normalize_game_key)
+                .any(|k| !k.is_empty() && item_keys[i].contains(&k));
+            let alias_hit = e
+                .aliases
+                .iter()
+                .flat_map(|a| a.split('/'))
+                .map(normalize_game_key)
+                .any(|k| !k.is_empty() && item_keys[i].contains(&k));
+            if !(appid_hit || key_hit || alias_hit) {
+                continue;
+            }
+            for raw in &e.save_paths {
+                if let Some(t) = ludusavi_path_to_folder_template(raw, dir, &conv_appid) {
+                    if !templates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                        templates.push(t);
+                    }
+                }
+            }
+        }
+        let community_used = !templates.is_empty();
+        // 安装目录内本机真实存在的存档目录（例如 UE 的 Saved/SaveGames/Steam/<ID>）
+        if Path::new(dir).is_dir() {
+            let base_norm = sync::normalize_win_path(dir);
+            let base_lower = base_norm.to_lowercase();
+            for d in collect_embedded_save_dirs(Path::new(dir)) {
+                let dn = sync::normalize_win_path(&d);
+                let dl = dn.to_lowercase();
+                let cand = if dl.starts_with(&format!("{}\\", base_lower)) {
+                    let rel = &dn[base_lower.len() + 1..];
+                    if rel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<gamedir>\\{}", rel)
+                    }
+                } else {
+                    dn
+                };
+                if !cand.is_empty() && !templates.iter().any(|x| x.eq_ignore_ascii_case(&cand)) {
+                    templates.push(cand);
+                }
+            }
+        }
+        let existing = pick_local_save_candidate(&templates, dir);
+        let (path, path_exists) = match existing {
+            Some(p) => (p, true),
+            None => (pick_predicted_save_candidate(&templates, dir), false),
+        };
+        let game_name = if !name_hint.trim().is_empty() {
+            name_hint.trim().to_string()
+        } else {
+            let folder = Path::new(dir)
+                .file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or("");
+            clean_title_from_folder(folder)
+        };
+        out.push(LibrarySaveGuess {
+            game_name,
+            appid: item_appid[i].clone(),
+            path,
+            path_exists,
+            community_used,
+        });
+    }
+    out
 }
 
 // ============================================================ 模板路径解析 ============================================================

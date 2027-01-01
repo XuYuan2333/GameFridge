@@ -71,16 +71,19 @@ pub fn button(
     };
     let radius = RADIUS_CTRL;
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
-    if matches!(kind, BtnKind::Soft | BtnKind::Ghost) && hover_t > 0.01 {
-        // 描边按钮悬停时给顶部一条极淡高光，反馈更细腻
-        p.line_segment(
-            [
-                Pos2::new(dr.left() + radius, dr.top() + 0.8),
-                Pos2::new(dr.right() - radius, dr.top() + 0.8),
-            ],
-            Stroke::new(1.0_f32, alpha(Color32::WHITE, (14.0 * hover_t) as u8)),
-        );
-    }
+    // 顶部内高光：主按钮常亮，描边按钮随悬停增强（纯线条，零额外开销）
+    let hl = match kind {
+        BtnKind::Primary | BtnKind::Danger => 46.0,
+        _ if matches!(kind, BtnKind::Soft | BtnKind::Ghost) => 8.0 + 22.0 * hover_t,
+        _ => 24.0 + 18.0 * hover_t,
+    };
+    p.line_segment(
+        [
+            Pos2::new(dr.left() + radius, dr.top() + 0.8),
+            Pos2::new(dr.right() - radius, dr.top() + 0.8),
+        ],
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, hl.clamp(0.0, 70.0) as u8)),
+    );
 
     // 窄按钮（如磁贴页三列并排）自动降一档字号，避免文字贴边或溢出
     let (mut font, mut icon_sz, mut gap) = (theme::bold(14.0), if icon.is_some() { 10.5 } else { 0.0 }, if icon.is_some() { 8.0 } else { 0.0 });
@@ -159,8 +162,7 @@ pub fn tile(
     let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.10 * active_t);
     let (fill, border) = if enabled {
         let b_hover = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
-        let fill = if video_bg_active() { alpha(base, 230) } else { base };
-        (fill, alpha(mix(b_hover, accent, active_t), 190))
+        (base, alpha(mix(b_hover, accent, active_t), 190))
     } else {
         (alpha(CARD2, 120), alpha(BORDER, 120))
     };
@@ -327,6 +329,7 @@ pub const SCROLL_MACRO: u32 = 2;
 pub const SCROLL_PROCESS: u32 = 3;
 pub const SCROLL_SETTINGS: u32 = 4;
 pub const SCROLL_SAVES: u32 = 5;
+pub const SCROLL_LIBRARY: u32 = 6;
 
 struct ScrollGesture {
     id: u32,

@@ -87,6 +87,12 @@ pub(crate) enum SaveBgMsg {
         gen: u64,
         result: Result<crate::ai::AiSaveResult, String>,
     },
+    /// 游戏库扫描结果（平台库 + 自定义来源，已在后台匹配好存档位置）
+    Library {
+        gen: u64,
+        token: u64,
+        result: Result<Vec<LibraryScanItem>, String>,
+    },
 }
 
 /// 阿里云盘扫码登录后台任务消息。
@@ -267,6 +273,127 @@ enum CoverJobMode {
     Local(String),
 }
 
+/// 游戏库后台扫描返回的单个候选游戏。
+#[derive(Clone, Debug)]
+pub(crate) struct LibraryScanItem {
+    pub dir: String,
+    pub name: String,
+    pub platform: String,
+    pub appid: String,
+    pub save_path: String,
+    pub path_exists: bool,
+    pub community_used: bool,
+}
+
+/// 游戏库弹窗中的游戏条目（含勾选 / 已添加状态）。
+#[derive(Clone, Debug)]
+pub(crate) struct LibraryCandidate {
+    pub dir: String,
+    pub name: String,
+    pub platform: String,
+    pub appid: String,
+    pub save_path: String,
+    pub path_exists: bool,
+    pub community_used: bool,
+    pub already_added: bool,
+    pub checked: bool,
+}
+
+/// 存档页「游戏库」弹窗状态（复用 SaveGameModal 外壳）。
+pub(crate) struct SaveLibraryState {
+    pub busy: bool,
+    /// 扫描会话代号：重新扫描时递增，忽略旧扫描结果
+    pub token: u64,
+    pub note: String,
+    pub error: Option<String>,
+    pub items: Vec<LibraryCandidate>,
+    pub scroll: f32,
+}
+
+fn platform_rank(p: &str) -> u8 {
+    match p {
+        "Steam" => 0,
+        "Epic" => 1,
+        "GOG" => 2,
+        "Xbox" => 3,
+        "Ubisoft" => 4,
+        _ => 5,
+    }
+}
+
+fn platform_color(p: &str) -> (Color32, Color32) {
+    match p {
+        "Steam" => (BLUE, BLUE_BG),
+        "Epic" => (PURPLE, PURPLE_BG),
+        "GOG" => (AMBER, AMBER_BG),
+        "Xbox" => (GREEN, GREEN_BG),
+        "Ubisoft" => (RED, RED_BG),
+        _ => (TEXT2, CARD3),
+    }
+}
+
+/// 后台线程执行：扫描平台游戏库 + 自定义来源，并批量匹配社区存档位置。
+fn scan_library_items(custom_paths: &[String]) -> Result<Vec<LibraryScanItem>, String> {
+    let mut games: Vec<crate::gamelib::GameInstall> = crate::gamelib::scan_library().games;
+    for p in custom_paths {
+        games.extend(crate::gamelib::scan_custom_source(p));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut uniq: Vec<crate::gamelib::GameInstall> = Vec::new();
+    for g in games {
+        if g.install_dir.trim().is_empty() {
+            continue;
+        }
+        let key = crate::gamelib::norm_path(&g.install_dir);
+        if key.len() <= 3 || !seen.insert(key) {
+            continue;
+        }
+        uniq.push(g);
+    }
+    uniq.sort_by(|a, b| {
+        platform_rank(a.platform)
+            .cmp(&platform_rank(b.platform))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let inputs: Vec<(String, String, String)> = uniq
+        .iter()
+        .map(|g| {
+            let appid = if g.platform == "Steam" {
+                sync::sanitize_appid(&g.id)
+            } else {
+                String::new()
+            };
+            (g.install_dir.clone(), g.name.clone(), appid)
+        })
+        .collect();
+    let guesses = crate::ai::guess_saves_for_library(&inputs);
+    let mut out = Vec::with_capacity(uniq.len());
+    for (i, g) in uniq.into_iter().enumerate() {
+        let guess = guesses.get(i).cloned().unwrap_or_default();
+        let appid = if !guess.appid.trim().is_empty() {
+            sync::sanitize_appid(&guess.appid)
+        } else if g.platform == "Steam" {
+            sync::sanitize_appid(&g.id)
+        } else {
+            String::new()
+        };
+        out.push(LibraryScanItem {
+            dir: sync::normalize_win_path(&g.install_dir),
+            name: if guess.game_name.trim().is_empty() {
+                g.name
+            } else {
+                guess.game_name
+            },
+            platform: g.platform.to_string(),
+            appid,
+            save_path: guess.path,
+            path_exists: guess.path_exists,
+            community_used: guess.community_used,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) struct SaveGameModal {
     /// 弹窗会话代号：重新打开后忽略旧会话的后台结果
     pub gen: u64,
@@ -294,6 +421,8 @@ pub(crate) struct SaveGameModal {
     pub appid: Option<String>,
     /// 弹窗内删除按钮已点过一次（再点一次才真正删除）
     pub delete_armed: bool,
+    /// Some = 当前弹窗处于「游戏库」扫描 / 批量导入模式；None = 添加 / 编辑单个游戏
+    pub library: Option<SaveLibraryState>,
 }
 
 /// 添加 / 编辑游戏弹窗内可被手柄方向键选中的控件（屏蔽背后的页面控件）。
@@ -310,7 +439,15 @@ pub(crate) fn is_save_modal_item(id: u64) -> bool {
             | ids::SAVE_EDIT_COVER_UPLOAD
             | ids::SAVE_EDIT_COVER_BACK
             | ids::SAVE_EDIT_DELETE
+            | ids::LIB_CLOSE
+            | ids::LIB_PICK_FOLDER
+            | ids::LIB_PICK_FILE
+            | ids::LIB_RESCAN
+            | ids::LIB_CLEAR_CUSTOM
+            | ids::LIB_IMPORT
+            | ids::LIB_TOGGLE_ALL
     ) || ids::save_cover_result_idx(id).is_some()
+        || ids::lib_item_idx(id).is_some()
 }
 
 /// 扫码登录弹窗内可被方向键选中的控件。
@@ -520,6 +657,86 @@ impl App {
         });
     }
 
+    fn apply_library_scan_result(
+        &mut self,
+        gen: u64,
+        token: u64,
+        result: Result<Vec<LibraryScanItem>, String>,
+    ) {
+        let ok = self
+            .save_game_modal
+            .as_ref()
+            .map(|m| {
+                m.gen == gen
+                    && m.library
+                        .as_ref()
+                        .map(|l| l.token == token && l.busy)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        match result {
+            Ok(items) => {
+                let entries = self
+                    .save_store
+                    .lock()
+                    .map(|s| s.entries.clone())
+                    .unwrap_or_default();
+                let total = items.len();
+                let mut cands: Vec<LibraryCandidate> = Vec::with_capacity(total);
+                for it in items {
+                    let already = entries.iter().any(|e| {
+                        sync::same_game(&e.appid, &e.name, &it.appid, &it.name)
+                            || (!it.save_path.trim().is_empty()
+                                && sync::normalize_win_path(&e.path).eq_ignore_ascii_case(
+                                    &sync::normalize_win_path(&it.save_path),
+                                ))
+                    });
+                    let has_path = !it.save_path.trim().is_empty();
+                    cands.push(LibraryCandidate {
+                        dir: it.dir,
+                        name: it.name,
+                        platform: it.platform,
+                        appid: it.appid,
+                        save_path: it.save_path,
+                        path_exists: it.path_exists,
+                        community_used: it.community_used,
+                        already_added: already,
+                        checked: !already && has_path,
+                    });
+                }
+                if let Some(lib_state) = self
+                    .save_game_modal
+                    .as_mut()
+                    .and_then(|m| m.library.as_mut())
+                {
+                    lib_state.busy = false;
+                    lib_state.items = cands;
+                    lib_state.scroll = 0.0;
+                    lib_state.error = None;
+                    lib_state.note = if total == 0 {
+                        "未发现游戏，可点击「添加文件夹」或「添加游戏文件」再扫描".into()
+                    } else {
+                        format!("共发现 {} 个游戏，勾选后批量导入存档同步列表", total)
+                    };
+                }
+            }
+            Err(e) => {
+                if let Some(lib_state) = self
+                    .save_game_modal
+                    .as_mut()
+                    .and_then(|m| m.library.as_mut())
+                {
+                    lib_state.busy = false;
+                    lib_state.error = Some(e);
+                    lib_state.note = "扫描失败，可重试或手动添加游戏".into();
+                }
+            }
+        }
+    }
+
     pub(super) fn poll_save_bg(&mut self, ctx: &Context) {
         let mut stale_cover: Option<String> = None;
         let mut clear_cover_tex: Vec<String> = Vec::new();
@@ -543,10 +760,19 @@ impl App {
                 }
                 continue;
             }
+            let msg = match msg {
+                SaveBgMsg::Library { gen, token, result } => {
+                    self.apply_library_scan_result(gen, token, result);
+                    ctx.request_repaint();
+                    continue;
+                }
+                other => other,
+            };
             let Some(m) = self.save_game_modal.as_mut() else {
                 continue;
             };
             match msg {
+                SaveBgMsg::Library { .. } => {}
                 SaveBgMsg::Cover { gen, result } => {
                     if gen != m.gen || !m.cover_busy {
                         // 迟到 / 已作废的封面结果：若未被当前弹窗或列表引用则清理，避免残留文件
@@ -1128,6 +1354,350 @@ impl App {
         ctx.request_repaint();
     }
 
+    // ============================================================ 游戏库扫描 / 批量导入
+
+    pub(super) fn open_save_library_modal(&mut self, ctx: &Context) {
+        self.native_input.blur();
+        self.save_preview_tex.clear();
+        self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
+        let gen = self.save_bg_seq;
+        self.save_game_modal = Some(SaveGameModal {
+            gen,
+            editing: None,
+            name: String::new(),
+            path: String::new(),
+            cover: String::new(),
+            error: None,
+            focus_pending: false,
+            game_dir: String::new(),
+            name_edit_at: None,
+            auto_done_for: String::new(),
+            ai_busy: false,
+            ai_note: String::new(),
+            cover_busy: false,
+            search_busy: false,
+            path_note: String::new(),
+            cover_note: String::new(),
+            results: Vec::new(),
+            results_open: false,
+            appid: None,
+            delete_armed: false,
+            library: Some(SaveLibraryState {
+                busy: false,
+                token: 0,
+                note: "正在扫描本机游戏库与自定义来源，并匹配社区存档位置…".into(),
+                error: None,
+                items: Vec::new(),
+                scroll: 0.0,
+            }),
+        });
+        self.nav.reset_base();
+        self.nav.focus(ids::LIB_PICK_FOLDER);
+        self.spawn_library_scan(ctx);
+        ctx.request_repaint();
+    }
+
+    fn spawn_library_scan(&mut self, ctx: &Context) {
+        let custom_paths = self.settings.save_library_paths.clone();
+        let Some(m) = self.save_game_modal.as_mut() else {
+            return;
+        };
+        let Some(lib) = m.library.as_mut() else {
+            return;
+        };
+        lib.token = lib.token.wrapping_add(1);
+        lib.busy = true;
+        lib.error = None;
+        lib.note = "正在扫描本机游戏库与自定义来源，并匹配社区存档位置…".into();
+        let gen = m.gen;
+        let token = lib.token;
+        self.spawn_save_job(ctx, move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_library_items(&custom_paths)
+            }))
+            .unwrap_or_else(|_| Err("游戏库扫描异常中断，请重试".to_string()));
+            SaveBgMsg::Library { gen, token, result }
+        });
+        ctx.request_repaint();
+    }
+
+    fn add_custom_library_source(&mut self, raw: String, ctx: &Context) {
+        let norm = sync::normalize_win_path(&raw);
+        if !crate::gamelib::custom_source_allowed(&norm) {
+            if let Some(lib) = self
+                .save_game_modal
+                .as_mut()
+                .and_then(|m| m.library.as_mut())
+            {
+                lib.error = Some("路径无效：请选择游戏文件夹或游戏文件（不要选磁盘根目录 / 系统目录）".into());
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let dup = self
+            .settings
+            .save_library_paths
+            .iter()
+            .any(|x| sync::normalize_win_path(x).eq_ignore_ascii_case(&norm));
+        if !dup {
+            if self.settings.save_library_paths.len() >= 24 {
+                if let Some(lib) = self
+                    .save_game_modal
+                    .as_mut()
+                    .and_then(|m| m.library.as_mut())
+                {
+                    lib.error = Some("自定义来源最多保存 24 个，请先清空后再添加".into());
+                }
+                ctx.request_repaint();
+                return;
+            }
+            self.settings.save_library_paths.push(norm);
+            self.settings.save();
+        }
+        self.spawn_library_scan(ctx);
+    }
+
+    fn open_library_manual(&mut self, idx: usize, ctx: &Context) {
+        let cand = self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.library.as_ref())
+            .and_then(|l| l.items.get(idx))
+            .cloned();
+        let Some(c) = cand else { return };
+        self.native_input.blur();
+        if let Some(m) = self.save_game_modal.as_mut() {
+            m.library = None;
+            m.editing = None;
+            m.name = c.name.clone();
+            m.game_dir = c.dir.clone();
+            m.path = String::new();
+            m.cover = String::new();
+            m.error = None;
+            m.ai_busy = false;
+            m.ai_note = "已从游戏库带入安装目录，可点击「AI 识别并配置」或手动选择存档文件夹".into();
+            m.cover_busy = false;
+            m.search_busy = false;
+            m.path_note.clear();
+            m.cover_note.clear();
+            m.results.clear();
+            m.results_open = false;
+            m.appid = if c.appid.trim().is_empty() {
+                None
+            } else {
+                Some(c.appid.clone())
+            };
+            m.delete_armed = false;
+        }
+        self.nav.reset_base();
+        self.nav.focus(ids::SAVE_EDIT_AI);
+        ctx.request_repaint();
+    }
+
+    fn import_library_selected(&mut self, ctx: &Context) {
+        let chosen: Vec<LibraryCandidate> = self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.library.as_ref())
+            .map(|l| {
+                l.items
+                    .iter()
+                    .filter(|i| i.checked && !i.already_added && !i.save_path.trim().is_empty())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if chosen.is_empty() {
+            if let Some(lib) = self
+                .save_game_modal
+                .as_mut()
+                .and_then(|m| m.library.as_mut())
+            {
+                lib.note = "请先勾选要导入的游戏（带存档位置的条目）".into();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut last_err: Option<String> = None;
+        if let Ok(mut st) = self.save_store.lock() {
+            for c in &chosen {
+                if st.entries.len() >= 256 {
+                    skipped += 1;
+                    last_err = Some("最多添加 256 个游戏".into());
+                    break;
+                }
+                let name = sync::sanitize_save_name(&c.name);
+                if name.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                let appid = sync::sanitize_appid(&c.appid);
+                if st
+                    .entries
+                    .iter()
+                    .any(|e| sync::same_game(&e.appid, &e.name, &appid, &name))
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let path = match sync::ensure_save_folder(&c.save_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        skipped += 1;
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                if st
+                    .entries
+                    .iter()
+                    .any(|e| sync::normalize_win_path(&e.path).eq_ignore_ascii_case(&path))
+                {
+                    skipped += 1;
+                    continue;
+                }
+                st.unignore_game(&name, &appid);
+                st.entries.push(SaveEntry {
+                    name,
+                    path,
+                    kind: SaveKind::Folder,
+                    sync: true,
+                    cover: String::new(),
+                    appid,
+                });
+                imported += 1;
+            }
+            if imported > 0 {
+                st.save();
+            }
+        }
+        let entries = self
+            .save_store
+            .lock()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
+        if let Some(lib) = self
+            .save_game_modal
+            .as_mut()
+            .and_then(|m| m.library.as_mut())
+        {
+            for it in lib.items.iter_mut() {
+                let added = entries.iter().any(|e| {
+                    sync::same_game(&e.appid, &e.name, &it.appid, &it.name)
+                        || (!it.save_path.trim().is_empty()
+                            && sync::normalize_win_path(&e.path)
+                                .eq_ignore_ascii_case(&sync::normalize_win_path(&it.save_path)))
+                });
+                if added {
+                    it.already_added = true;
+                    it.checked = false;
+                }
+            }
+            lib.error = None;
+            lib.note = if imported > 0 {
+                format!(
+                    "已导入 {} 个游戏{}；关闭弹窗后列表会自动补齐封面",
+                    imported,
+                    if skipped > 0 {
+                        format!("（跳过 {} 个）", skipped)
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                last_err.unwrap_or_else(|| "所选游戏已存在或缺少存档位置".into())
+            };
+        }
+        if imported > 0 {
+            self.toast(format!("已导入 {} 个游戏存档", imported), false);
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_library_modal_action(&mut self, id: u64, ctx: &Context) {
+        match id {
+            ids::LIB_CLOSE => {
+                self.native_input.blur();
+                self.close_save_game_modal(ctx);
+            }
+            ids::LIB_PICK_FOLDER => {
+                self.native_input.blur();
+                if let Some(p) = self.pick_folder_guarded() {
+                    self.add_custom_library_source(p, ctx);
+                }
+                ctx.request_repaint();
+            }
+            ids::LIB_PICK_FILE => {
+                self.native_input.blur();
+                if let Some(p) = self.pick_file_guarded() {
+                    self.add_custom_library_source(p, ctx);
+                }
+                ctx.request_repaint();
+            }
+            ids::LIB_RESCAN => {
+                self.spawn_library_scan(ctx);
+            }
+            ids::LIB_CLEAR_CUSTOM => {
+                self.settings.save_library_paths.clear();
+                self.settings.save();
+                self.spawn_library_scan(ctx);
+            }
+            ids::LIB_TOGGLE_ALL => {
+                if let Some(lib) = self
+                    .save_game_modal
+                    .as_mut()
+                    .and_then(|m| m.library.as_mut())
+                {
+                    let selectable: Vec<bool> = lib
+                        .items
+                        .iter()
+                        .filter(|i| !i.already_added && !i.save_path.trim().is_empty())
+                        .map(|i| i.checked)
+                        .collect();
+                    let all_checked = !selectable.is_empty() && selectable.iter().all(|x| *x);
+                    for it in lib.items.iter_mut() {
+                        if !it.already_added && !it.save_path.trim().is_empty() {
+                            it.checked = !all_checked;
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            ids::LIB_IMPORT => {
+                self.native_input.blur();
+                self.import_library_selected(ctx);
+            }
+            _ => {
+                if let Some(idx) = ids::lib_item_idx(id) {
+                    let info = self
+                        .save_game_modal
+                        .as_ref()
+                        .and_then(|m| m.library.as_ref())
+                        .and_then(|l| l.items.get(idx))
+                        .map(|i| (i.already_added, i.save_path.trim().is_empty()));
+                    if let Some((already, no_path)) = info {
+                        if already {
+                            // 已添加：不可再选
+                        } else if no_path {
+                            self.open_library_manual(idx, ctx);
+                            return;
+                        } else if let Some(it) = self
+                            .save_game_modal
+                            .as_mut()
+                            .and_then(|m| m.library.as_mut())
+                            .and_then(|l| l.items.get_mut(idx))
+                        {
+                            it.checked = !it.checked;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
     pub(super) fn open_add_game_modal(&mut self, ctx: &Context) {
         self.native_input.blur();
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
@@ -1153,6 +1723,7 @@ impl App {
             results_open: false,
             appid: None,
             delete_armed: false,
+            library: None,
         });
         self.nav.reset_base();
         self.nav.focus(ids::SAVE_EDIT_AI);
@@ -1198,6 +1769,7 @@ impl App {
                 Some(e.appid.clone())
             },
             delete_armed: false,
+            library: None,
         });
         self.nav.reset_base();
         self.nav.focus(ids::SAVE_EDIT_SAVE);
@@ -1236,6 +1808,15 @@ impl App {
     }
 
     pub(super) fn confirm_save_game_modal(&mut self, ctx: &Context) {
+        if self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.library.as_ref())
+            .is_some()
+        {
+            self.import_library_selected(ctx);
+            return;
+        }
         let Some(m) = self.save_game_modal.as_ref() else { return };
         let name = sync::sanitize_save_name(&m.name);
         if name.is_empty() {
@@ -1369,6 +1950,15 @@ impl App {
     // ============================================================ 弹窗动作
 
     pub(super) fn handle_save_modal_action(&mut self, id: u64, ctx: &Context) {
+        if self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.library.as_ref())
+            .is_some()
+        {
+            self.handle_library_modal_action(id, ctx);
+            return;
+        }
         if id != ids::SAVE_EDIT_DELETE {
             if let Some(m) = self.save_game_modal.as_mut() {
                 m.delete_armed = false;
@@ -1551,10 +2141,11 @@ impl App {
             modal_open || busy || self.list_scroll.click_blocked(SCROLL_SAVES);
         let mut clicks: Vec<u64> = Vec::new();
 
-        // ---------- 顶部：阿里云盘账号卡片 + 刷新封面 + 添加 ----------
+        // ---------- 顶部：阿里云盘账号卡片 + 游戏库 + 刷新封面 + 添加 ----------
         let top_rect = Rect::from_min_size(body.min, egui::vec2(cw, TOP_BAR_H));
         let add_w = 68.0f32;
         let refresh_w = 42.0f32;
+        let library_w = 74.0f32;
         let gap = 6.0f32;
         let add_rect = Rect::from_min_size(
             Pos2::new(top_rect.right() - add_w, top_rect.top()),
@@ -1564,9 +2155,13 @@ impl App {
             Pos2::new(add_rect.left() - gap - refresh_w, top_rect.top()),
             egui::vec2(refresh_w, TOP_BAR_H),
         );
+        let library_rect = Rect::from_min_size(
+            Pos2::new(refresh_rect.left() - gap - library_w, top_rect.top()),
+            egui::vec2(library_w, TOP_BAR_H),
+        );
         let account_rect = Rect::from_min_max(
             top_rect.min,
-            Pos2::new(refresh_rect.left() - gap, top_rect.bottom()),
+            Pos2::new(library_rect.left() - gap, top_rect.bottom()),
         );
         {
             let id = ids::SAVE_CLOUD_ACCOUNT;
@@ -1655,6 +2250,19 @@ impl App {
             ui,
             &p,
             &mut self.nav,
+            ids::SAVE_LIBRARY,
+            library_rect,
+            !modal_open,
+            BtnKind::Ghost,
+            Some("library"),
+            "游戏库",
+        ) {
+            self.pending_actions.push(ids::SAVE_LIBRARY);
+        }
+        if button(
+            ui,
+            &p,
+            &mut self.nav,
             ids::SAVE_ADD,
             add_rect,
             !modal_open,
@@ -1737,7 +2345,7 @@ impl App {
             p.text(
                 Pos2::new(cx, cy + 43.0),
                 Align2::CENTER_CENTER,
-                "点右上角「添加」，选择游戏文件夹让 AI 自动识别",
+                "点右上角「游戏库」自动搜索本机游戏，或点「添加」手动录入",
                 prop(10.2),
                 TEXT3,
             );
@@ -2325,7 +2933,14 @@ impl App {
                     Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
                 );
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF8u64), Sense::click());
-                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.2_f32, alpha(ROG_RED_BRIGHT, 155)));
+                p.line_segment(
+                    [
+                        Pos2::new(card.left() + 12.0, card.top() + 0.8),
+                        Pos2::new(card.right() - 12.0, card.top() + 0.8),
+                    ],
+                    Stroke::new(1.0_f32, alpha(Color32::WHITE, 15)),
+                );
 
                 p.text(
                     Pos2::new(card.left() + 18.0, card.top() + 24.0),
@@ -2492,6 +3107,7 @@ impl App {
     pub(super) fn handle_save_page_action(&mut self, id: u64, ctx: &Context) {
         match id {
             ids::SAVE_ADD => self.open_add_game_modal(ctx),
+            ids::SAVE_LIBRARY => self.open_save_library_modal(ctx),
             ids::SAVE_CLOUD_ACCOUNT => self.open_cloud_login(ctx, None, None),
             ids::SAVE_REFRESH => self.refresh_save_page(ctx),
             ids::SAVE_ACTION_PUSH => {
@@ -2767,6 +3383,10 @@ impl App {
             }
         }
         let Some(m) = self.save_game_modal.as_ref() else { return };
+        if m.library.is_some() {
+            self.draw_save_library_modal(ctx, area);
+            return;
+        }
         let preview_texs: Vec<Option<egui::TextureId>> = self
             .save_preview_tex
             .iter()
@@ -3307,6 +3927,498 @@ impl App {
                     });
                 }
             }
+        }
+        for cid in clicks {
+            self.handle_save_modal_action(cid, ctx);
+        }
+    }    /// 「游戏库」弹窗：自动扫描本机平台游戏库 + 自定义文件夹 / 文件，多选后批量导入。
+    pub(super) fn draw_save_library_modal(&mut self, ctx: &Context, area: Rect) {
+        let (busy, note, error, items, mut scroll) = {
+            let Some(m) = self.save_game_modal.as_ref() else {
+                return;
+            };
+            let Some(lib) = m.library.as_ref() else {
+                return;
+            };
+            (
+                lib.busy,
+                lib.note.clone(),
+                lib.error.clone(),
+                lib.items.clone(),
+                lib.scroll,
+            )
+        };
+        let custom_paths = self.settings.save_library_paths.clone();
+        let anim = animations_enabled();
+        let cw = (area.width() - 24.0).max(300.0);
+        let card_h = (area.height() - 64.0).clamp(360.0, 700.0);
+        let t = if anim && self.modal_kind == 11 {
+            ease_out_cubic((self.modal_open_at.elapsed().as_secs_f32() / 0.14).min(1.0))
+        } else {
+            1.0
+        };
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let card = Rect::from_center_size(
+            area.center() + egui::vec2(0.0, (1.0 - t) * 16.0),
+            egui::vec2(cw, card_h),
+        );
+        let inner_x = card.left() + 14.0;
+        let inner_w = cw - 28.0;
+        let close_r = Rect::from_min_size(
+            Pos2::new(card.right() - 44.0, card.top() + 10.0),
+            egui::vec2(32.0, 32.0),
+        );
+        let btn_y = card.top() + 64.0;
+        let btn_h = 38.0f32;
+        let gap = 6.0f32;
+        let rescan_w = 42.0f32;
+        let bw = ((inner_w - gap * 2.0 - rescan_w) * 0.5).max(86.0);
+        let folder_r = Rect::from_min_size(Pos2::new(inner_x, btn_y), egui::vec2(bw, btn_h));
+        let file_r = Rect::from_min_size(Pos2::new(folder_r.right() + gap, btn_y), egui::vec2(bw, btn_h));
+        let rescan_r = Rect::from_min_size(
+            Pos2::new(file_r.right() + gap, btn_y),
+            egui::vec2(rescan_w, btn_h),
+        );
+        let src_y = card.top() + 113.0;
+        let list_head_y = card.top() + 148.0;
+        let list_top = card.top() + 174.0;
+        let list_bottom = card.bottom() - 58.0;
+        let act_y = card.bottom() - 50.0;
+        let view = Rect::from_min_max(
+            Pos2::new(inner_x, list_top),
+            Pos2::new(inner_x + inner_w - 10.0, list_bottom.max(list_top + 40.0)),
+        );
+        let track = Rect::from_min_max(
+            Pos2::new(inner_x + inner_w - 8.0, list_top),
+            Pos2::new(inner_x + inner_w, list_bottom.max(list_top + 40.0)),
+        );
+        let sel_count = items
+            .iter()
+            .filter(|i| i.checked && !i.already_added && !i.save_path.trim().is_empty())
+            .count();
+        let selectable: Vec<bool> = items
+            .iter()
+            .filter(|i| !i.already_added && !i.save_path.trim().is_empty())
+            .map(|i| i.checked)
+            .collect();
+        let all_checked = !selectable.is_empty() && selectable.iter().all(|x| *x);
+
+        let mut clicks: Vec<u64> = Vec::new();
+        let nav = &mut self.nav;
+        let list_scroll = &mut self.list_scroll;
+        egui::Area::new(Id::new("save_library_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(area.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(area.size());
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    area,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
+                );
+                let _ = ui.interact(area, Id::new(0x3AFF_FFF7u64), Sense::click());
+                p.rect(card, Rounding::same(14.0), CARD, Stroke::new(1.2_f32, alpha(ROG_RED_BRIGHT, 170)));
+                p.line_segment(
+                    [
+                        Pos2::new(card.left() + 14.0, card.top() + 0.8),
+                        Pos2::new(card.right() - 14.0, card.top() + 0.8),
+                    ],
+                    Stroke::new(1.0_f32, alpha(Color32::WHITE, 16)),
+                );
+                p.text(
+                    Pos2::new(inner_x, card.top() + 25.0),
+                    Align2::LEFT_CENTER,
+                    "游戏库",
+                    bold(15.2),
+                    TEXT,
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(inner_x, card.top() + 45.0),
+                    Align2::LEFT_CENTER,
+                    &note,
+                    prop(9.3),
+                    TEXT2,
+                    inner_w - 42.0,
+                );
+                // 关闭
+                {
+                    let resp = ui.interact(close_r, Id::new(ids::LIB_CLOSE), Sense::click());
+                    let focused = nav.register(ids::LIB_CLOSE, close_r);
+                    let hover_t = anim_bool(ui.ctx(), Id::new("lib_close_hover"), resp.hovered(), 0.08);
+                    if hover_t > 0.01 {
+                        p.rect_filled(close_r, Rounding::same(9.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
+                        p.rect(
+                            close_r,
+                            Rounding::same(9.0),
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (170.0 * hover_t) as u8)),
+                        );
+                    }
+                    draw_icon(&p, "close", close_r.center(), 6.4, mix(TEXT2, TEXT, hover_t), 1.9);
+                    if resp.clicked() {
+                        nav.focus(ids::LIB_CLOSE);
+                        clicks.push(ids::LIB_CLOSE);
+                    }
+                    focus_ring(ui, &p, ids::LIB_CLOSE, close_r, 9.0, focused);
+                }
+                // 操作按钮
+                if button(ui, &p, nav, ids::LIB_PICK_FOLDER, folder_r, true, BtnKind::Soft, Some("folder"), "添加文件夹") {
+                    clicks.push(ids::LIB_PICK_FOLDER);
+                }
+                if button(ui, &p, nav, ids::LIB_PICK_FILE, file_r, true, BtnKind::Soft, Some("plus"), "添加游戏文件") {
+                    clicks.push(ids::LIB_PICK_FILE);
+                }
+                if button(ui, &p, nav, ids::LIB_RESCAN, rescan_r, !busy, BtnKind::Ghost, Some("refresh"), "") {
+                    clicks.push(ids::LIB_RESCAN);
+                }
+                // 自定义来源 / 错误提示
+                if !custom_paths.is_empty() {
+                    let clear_r = Rect::from_min_size(
+                        Pos2::new(inner_x + inner_w - 52.0, src_y - 12.0),
+                        egui::vec2(52.0, 24.0),
+                    );
+                    let resp = ui.interact(clear_r, Id::new(ids::LIB_CLEAR_CUSTOM), Sense::click());
+                    let focused = nav.register(ids::LIB_CLEAR_CUSTOM, clear_r);
+                    let hover_t = anim_bool(ui.ctx(), Id::new("lib_clear_hover"), resp.hovered(), 0.08);
+                    p.rect_filled(clear_r, Rounding::same(7.0), mix(CARD2, CARD_HOVER, hover_t));
+                    p.text(
+                        clear_r.center(),
+                        Align2::CENTER_CENTER,
+                        "清空",
+                        prop(9.2),
+                        mix(TEXT3, TEXT, hover_t),
+                    );
+                    if resp.clicked() {
+                        nav.focus(ids::LIB_CLEAR_CUSTOM);
+                        clicks.push(ids::LIB_CLEAR_CUSTOM);
+                    }
+                    focus_ring(ui, &p, ids::LIB_CLEAR_CUSTOM, clear_r, 7.0, focused);
+                    let first = custom_paths.first().cloned().unwrap_or_default();
+                    let label = if custom_paths.len() == 1 {
+                        format!("自定义来源：{}", first)
+                    } else {
+                        format!("自定义来源 {} 个：{} …", custom_paths.len(), first)
+                    };
+                    text_elided(
+                        &p,
+                        Pos2::new(inner_x, src_y),
+                        Align2::LEFT_CENTER,
+                        &label,
+                        prop(9.2),
+                        TEXT2,
+                        inner_w - 58.0,
+                    );
+                } else {
+                    text_elided(
+                        &p,
+                        Pos2::new(inner_x, src_y),
+                        Align2::LEFT_CENTER,
+                        "自动扫描 Steam / Epic / GOG / Xbox / Ubisoft · 可手动添加文件夹或 .exe / .acf 文件",
+                        prop(9.2),
+                        TEXT3,
+                        inner_w,
+                    );
+                }
+                if let Some(err) = error.as_ref() {
+                    text_elided(
+                        &p,
+                        Pos2::new(inner_x, card.top() + 131.0),
+                        Align2::LEFT_CENTER,
+                        err,
+                        prop(9.2),
+                        AMBER,
+                        inner_w,
+                    );
+                }
+                // 列表标题 + 全选
+                p.text(
+                    Pos2::new(inner_x, list_head_y),
+                    Align2::LEFT_CENTER,
+                    "选择要导入的游戏",
+                    bold(11.4),
+                    TEXT,
+                );
+                {
+                    let toggle_r = Rect::from_min_size(
+                        Pos2::new(inner_x + inner_w - 66.0, list_head_y - 12.0),
+                        egui::vec2(66.0, 24.0),
+                    );
+                    let can_toggle = !selectable.is_empty();
+                    let resp = ui.interact(
+                        toggle_r,
+                        Id::new(ids::LIB_TOGGLE_ALL),
+                        if can_toggle { Sense::click() } else { Sense::hover() },
+                    );
+                    let focused = nav.register(ids::LIB_TOGGLE_ALL, toggle_r);
+                    let hover_t = anim_bool(ui.ctx(), Id::new("lib_all_hover"), can_toggle && resp.hovered(), 0.08);
+                    p.rect_filled(toggle_r, Rounding::same(7.0), mix(CARD2, CARD_HOVER, hover_t));
+                    p.rect(
+                        toggle_r,
+                        Rounding::same(7.0),
+                        Color32::TRANSPARENT,
+                        Stroke::new(1.0_f32, alpha(BORDER, 200)),
+                    );
+                    p.text(
+                        toggle_r.center(),
+                        Align2::CENTER_CENTER,
+                        if all_checked { "取消全选" } else { "全选" },
+                        prop(9.0),
+                        if can_toggle { mix(TEXT2, TEXT, hover_t) } else { alpha(TEXT3, 140) },
+                    );
+                    if can_toggle && resp.clicked() {
+                        nav.focus(ids::LIB_TOGGLE_ALL);
+                        clicks.push(ids::LIB_TOGGLE_ALL);
+                    }
+                    focus_ring(ui, &p, ids::LIB_TOGGLE_ALL, toggle_r, 7.0, focused);
+                    text_elided(
+                        &p,
+                        Pos2::new(toggle_r.left() - 8.0, list_head_y),
+                        Align2::RIGHT_CENTER,
+                        &format!("已选 {} / 共 {}", sel_count, items.len()),
+                        prop(9.2),
+                        TEXT3,
+                        (toggle_r.left() - 8.0 - inner_x - 120.0).max(40.0),
+                    );
+                }
+
+                // 列表
+                const ROW_H: f32 = 60.0;
+                const ROW_GAP: f32 = 6.0;
+                let stride = ROW_H + ROW_GAP;
+                let view_h = view.height();
+                let total_h = (items.len() as f32 * stride - ROW_GAP).max(0.0);
+                let max_scroll = (total_h - view_h).max(0.0);
+                if list_scroll.focus_changed(SCROLL_LIBRARY, nav.current()) {
+                    if let Some(idx) = nav.current().and_then(ids::lib_item_idx) {
+                        let top = idx as f32 * stride;
+                        if top < scroll {
+                            scroll = top;
+                        } else if top + ROW_H > scroll + view_h {
+                            scroll = top + ROW_H - view_h;
+                        }
+                    }
+                }
+                scroll_begin(
+                    ui,
+                    list_scroll,
+                    SCROLL_LIBRARY,
+                    view,
+                    track,
+                    &mut scroll,
+                    view_h,
+                    total_h,
+                    !items.is_empty(),
+                );
+                scroll = scroll.clamp(0.0, max_scroll);
+                let blocked_scroll = list_scroll.click_blocked(SCROLL_LIBRARY);
+                if items.is_empty() {
+                    let cx = view.center().x;
+                    let cy = view.center().y - 6.0;
+                    let ic = Rect::from_center_size(Pos2::new(cx, cy - 26.0), egui::vec2(52.0, 52.0));
+                    p.rect_filled(ic, Rounding::same(14.0), BLUE_BG);
+                    draw_icon(&p, "library", ic.center(), 11.0, BLUE, 1.8);
+                    p.text(
+                        Pos2::new(cx, cy + 20.0),
+                        Align2::CENTER_CENTER,
+                        if busy { "正在扫描游戏库…" } else { "还没有发现游戏" },
+                        bold(12.0),
+                        TEXT2,
+                    );
+                    p.text(
+                        Pos2::new(cx, cy + 40.0),
+                        Align2::CENTER_CENTER,
+                        if busy {
+                            "首次扫描会匹配社区存档位置，请稍候"
+                        } else {
+                            "可添加游戏文件夹或游戏文件（如 .exe / appmanifest.acf）"
+                        },
+                        prop(9.2),
+                        TEXT3,
+                    );
+                } else {
+                    let clip = ui.clip_rect().intersect(view);
+                    let cp = p.with_clip_rect(clip);
+                    for (idx, it) in items.iter().enumerate() {
+                        let row = Rect::from_min_size(
+                            Pos2::new(view.left(), view.top() + idx as f32 * stride - scroll),
+                            egui::vec2(view.width(), ROW_H),
+                        );
+                        if row.bottom() < view.top() - 2.0 || row.top() > view.bottom() + 2.0 {
+                            continue;
+                        }
+                        let rid = ids::lib_item_id(idx);
+                        let resp = ui.interact(row, Id::new(rid), Sense::click());
+                        let focused = nav.register(rid, row);
+                        let hovered = resp.hovered() && !blocked_scroll;
+                        let hover_t = anim_bool(ui.ctx(), Id::new(("lib_row_h", rid)), hovered, 0.08);
+                        let has_path = !it.save_path.trim().is_empty();
+                        let selectable = !it.already_added && has_path;
+                        let fill = if it.already_added {
+                            mix(CARD, CARD2, 0.4)
+                        } else if it.checked {
+                            mix(CARD2, ROG_RED_BG, 0.42 + 0.12 * hover_t)
+                        } else {
+                            mix(CARD2, CARD_HOVER, hover_t)
+                        };
+                        let border = if it.already_added {
+                            alpha(BORDER, 150)
+                        } else if it.checked {
+                            alpha(ROG_RED_BRIGHT, 190)
+                        } else if !has_path {
+                            alpha(AMBER, 120 + (60.0 * hover_t) as u8)
+                        } else {
+                            mix(BORDER, BORDER_LIGHT, hover_t)
+                        };
+                        cp.rect(row, Rounding::same(10.0), fill, Stroke::new(1.0_f32, border));
+                        // 勾选框 / 手动配置提示
+                        let cb = Rect::from_min_size(
+                            Pos2::new(row.left() + 11.0, row.center().y - 10.0),
+                            egui::vec2(20.0, 20.0),
+                        );
+                        if it.already_added {
+                            cp.rect(cb, Rounding::same(6.0), GREEN_BG, Stroke::new(1.0_f32, alpha(GREEN, 170)));
+                            draw_icon(&cp, "check", cb.center(), 4.6, GREEN, 1.8);
+                        } else if !has_path {
+                            cp.rect(cb, Rounding::same(6.0), AMBER_BG, Stroke::new(1.0_f32, alpha(AMBER, 190)));
+                            draw_icon(&cp, "edit", cb.center(), 5.0, AMBER, 1.6);
+                        } else if it.checked {
+                            cp.rect(cb, Rounding::same(6.0), ROG_RED, Stroke::new(1.0_f32, ROG_RED_BRIGHT));
+                            draw_icon(&cp, "check", cb.center(), 4.8, Color32::WHITE, 1.9);
+                        } else {
+                            cp.rect(cb, Rounding::same(6.0), CARD3, Stroke::new(1.0_f32, BORDER_LIGHT));
+                        }
+                        let tx = cb.right() + 9.0;
+                        // 已添加标记
+                        let mut right_limit = row.right() - 10.0;
+                        if it.already_added {
+                            text_elided(
+                                &cp,
+                                Pos2::new(row.right() - 10.0, row.top() + 19.0),
+                                Align2::RIGHT_CENTER,
+                                "已添加",
+                                bold(8.6),
+                                GREEN,
+                                48.0,
+                            );
+                            right_limit -= 46.0;
+                        } else if it.community_used {
+                            text_elided(
+                                &cp,
+                                Pos2::new(row.right() - 10.0, row.top() + 19.0),
+                                Align2::RIGHT_CENTER,
+                                "社区库",
+                                bold(8.4),
+                                BLUE,
+                                44.0,
+                            );
+                            right_limit -= 42.0;
+                        }
+                        // 平台标签
+                        let (pcol, pbg) = platform_color(&it.platform);
+                        let plat_label = it.platform.as_str();
+                        let pgal = cp.layout_no_wrap(plat_label.to_string(), bold(8.2), pcol);
+                        let pw = (pgal.size().x + 12.0).min(62.0);
+                        let badge = Rect::from_min_size(
+                            Pos2::new(tx, row.top() + 10.0),
+                            egui::vec2(pw, 17.0),
+                        );
+                        cp.rect(badge, Rounding::same(5.0), pbg, Stroke::new(1.0_f32, alpha(pcol, 90)));
+                        cp.text(badge.center() + egui::vec2(0.0, 0.3), Align2::CENTER_CENTER, plat_label, bold(8.2), pcol);
+                        let name_x = badge.right() + 6.0;
+                        text_elided(
+                            &cp,
+                            Pos2::new(name_x, row.top() + 19.0),
+                            Align2::LEFT_CENTER,
+                            &it.name,
+                            bold(11.0),
+                            if it.already_added { TEXT2 } else { TEXT },
+                            (right_limit - name_x).max(40.0),
+                        );
+                        // 第二行：存档位置 / 手动配置提示
+                        if !has_path {
+                            text_elided(
+                                &cp,
+                                Pos2::new(tx, row.top() + 41.0),
+                                Align2::LEFT_CENTER,
+                                "未找到存档位置 · 点击手动配置（AI 识别 / 选择文件夹）",
+                                prop(9.0),
+                                AMBER,
+                                (row.right() - 10.0 - tx).max(40.0),
+                            );
+                        } else {
+                            let status = if it.path_exists { "本机已有" } else { "将创建" };
+                            let scol = if it.path_exists { GREEN } else { BLUE };
+                            let status_w = 46.0;
+                            text_elided(
+                                &cp,
+                                Pos2::new(row.right() - 10.0, row.top() + 41.0),
+                                Align2::RIGHT_CENTER,
+                                status,
+                                bold(8.4),
+                                scol,
+                                status_w,
+                            );
+                            cp.circle_filled(
+                                Pos2::new(row.right() - 10.0 - status_w - 5.0, row.top() + 41.0),
+                                2.2,
+                                scol,
+                            );
+                            let path_label = format!("存档：{}", it.save_path);
+                            text_elided(
+                                &cp,
+                                Pos2::new(tx, row.top() + 41.0),
+                                Align2::LEFT_CENTER,
+                                &path_label,
+                                prop(8.9),
+                                TEXT3,
+                                (row.right() - 10.0 - status_w - 18.0 - tx).max(40.0),
+                            );
+                        }
+                        if resp.clicked() && !blocked_scroll {
+                            let _ = selectable;
+                            nav.focus(rid);
+                            clicks.push(rid);
+                        }
+                        focus_ring(ui, &cp, rid, row, 10.0, focused);
+                    }
+                    scroll_draw(&p, list_scroll, SCROLL_LIBRARY, track, scroll, view_h, total_h);
+                }
+
+                // 底部按钮
+                let cancel_w = (inner_w * 0.34).max(72.0);
+                let cancel_r = Rect::from_min_size(Pos2::new(inner_x, act_y), egui::vec2(cancel_w, 40.0));
+                let import_r = Rect::from_min_size(
+                    Pos2::new(cancel_r.right() + 8.0, act_y),
+                    egui::vec2((inner_w - cancel_w - 8.0).max(80.0), 40.0),
+                );
+                if button(ui, &p, nav, ids::LIB_CLOSE, cancel_r, true, BtnKind::Ghost, None, "关闭") {
+                    clicks.push(ids::LIB_CLOSE);
+                }
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::LIB_IMPORT,
+                    import_r,
+                    !busy && sel_count > 0,
+                    BtnKind::Primary,
+                    Some("download"),
+                    &format!("导入所选 ({})", sel_count),
+                ) {
+                    clicks.push(ids::LIB_IMPORT);
+                }
+            });
+
+        if let Some(lib) = self
+            .save_game_modal
+            .as_mut()
+            .and_then(|m| m.library.as_mut())
+        {
+            lib.scroll = scroll;
         }
         for cid in clicks {
             self.handle_save_modal_action(cid, ctx);

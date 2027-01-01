@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "0.31.0";
+pub const APP_VERSION: &str = "0.32.0";
 /// 热键默认值版本：v0.9 起手柄呼出默认 菜单 + 查看 + X
 const HOTKEY_REV: u32 = 3;
 pub const MIN_FPS: i32 = 30;
@@ -123,8 +123,8 @@ pub struct Settings {
     pub hotkey_rev: u32,
     /// 界面 / 面板显隐动画开关
     pub animations: bool,
-    /// 界面主题："default"（红黑 ROG 默认主题）/ "video"（程序化自绘红黑动态背景；键名保留兼容旧配置）
-    pub theme: String,
+    /// 用户手动添加的游戏库文件夹 / 游戏文件路径（存档页「游戏库」扫描来源）
+    pub save_library_paths: Vec<String>,
     /// 开机自启（Windows 当前用户 Run 注册表项）
     pub autostart: bool,
     /// 长按冻结进入自动休眠所需秒数（1–10，默认 3）
@@ -162,7 +162,7 @@ impl Default for Settings {
             panel_pad_mask: PAD_START | PAD_BACK | PAD_X,
             hotkey_rev: HOTKEY_REV,
             animations: true,
-            theme: "default".to_string(),
+            save_library_paths: Vec::new(),
             autostart: false,
             freeze_hold_secs: 3,
             sleep_wait_secs: 3,
@@ -193,9 +193,6 @@ impl Settings {
                 }
                 s.freeze_hold_secs = s.freeze_hold_secs.clamp(HOLD_SECS_MIN, HOLD_SECS_MAX);
                 s.sleep_wait_secs = s.sleep_wait_secs.clamp(SLEEP_WAIT_MIN, SLEEP_WAIT_MAX);
-                if s.theme != "video" {
-                    s.theme = "default".to_string();
-                }
                 // 旧默认（LB+RB 或 LB+RB+菜单）迁移到 v0.9 默认：菜单 + 查看 + X；用户自定义过的组合保留
                 if s.hotkey_rev < HOTKEY_REV {
                     let old_lb_rb = PAD_LB | PAD_RB;
@@ -237,10 +234,6 @@ impl Settings {
 
     pub fn hold_duration(&self) -> Duration {
         Duration::from_secs(self.hold_secs() as u64)
-    }
-
-    pub fn theme_video(&self) -> bool {
-        self.theme == "video"
     }
 
     pub fn sleep_wait_secs(&self) -> u32 {

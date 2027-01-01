@@ -159,12 +159,20 @@ pub mod ids {
     pub const SET_CLOUD_LOGIN: u64 = 149;
     pub const SET_CLOUD_LOGOUT: u64 = 150;
     pub const SAVE_CLOUD_CANCEL: u64 = 151;
-    pub const SET_THEME_DEFAULT: u64 = 160;
-    pub const SET_THEME_VIDEO: u64 = 161;
     pub const SAVE_CLOUD_PULL: u64 = 152;
     pub const SAVE_CLOUD_PUSH: u64 = 153;
     pub const SAVE_ACTION_PUSH: u64 = 154;
     pub const SAVE_ACTION_PULL: u64 = 155;
+    /// 存档页「游戏库」入口（自动扫描本机平台游戏库 + 自定义目录/文件扫描）
+    pub const SAVE_LIBRARY: u64 = 156;
+    pub const LIB_CLOSE: u64 = 157;
+    pub const LIB_PICK_FOLDER: u64 = 158;
+    pub const LIB_PICK_FILE: u64 = 159;
+    pub const LIB_RESCAN: u64 = 162;
+    pub const LIB_CLEAR_CUSTOM: u64 = 163;
+    pub const LIB_IMPORT: u64 = 164;
+    pub const LIB_TOGGLE_ALL: u64 = 165;
+    pub const LIB_ITEM_BASE: u64 = 0x5D00_0000;
 
     pub fn save_toggle_id(idx: usize) -> u64 {
         SAVE_TOGGLE_BASE + idx as u64
@@ -195,6 +203,16 @@ pub mod ids {
     }
     pub fn save_cover_result_idx(id: u64) -> Option<usize> {
         dyn_off(id, SAVE_COVER_RESULT_BASE)
+    }
+    pub fn lib_item_id(idx: usize) -> u64 {
+        LIB_ITEM_BASE + idx as u64
+    }
+    pub fn lib_item_idx(id: u64) -> Option<usize> {
+        if id >= LIB_ITEM_BASE && id < LIB_ITEM_BASE + 0x1000 {
+            Some((id - LIB_ITEM_BASE) as usize)
+        } else {
+            None
+        }
     }
     pub fn display_card(idx: usize) -> u64 {
         SET_DISPLAY_BASE + idx as u64
@@ -2758,6 +2776,7 @@ impl App {
             ids::NAV_MACROS => self.goto(Page::Macros),
             ids::NAV_SAVE => self.goto(Page::SaveSync),
             ids::SAVE_ADD
+            | ids::SAVE_LIBRARY
             | ids::SAVE_CLOUD_ACCOUNT
             | ids::SAVE_REFRESH
             | ids::SAVE_ACTION_PUSH
@@ -2958,22 +2977,6 @@ impl App {
                 }
                 ctx.request_repaint();
             }
-            ids::SET_THEME_DEFAULT | ids::SET_THEME_VIDEO => {
-                let new_theme = if id == ids::SET_THEME_VIDEO { "video" } else { "default" };
-                if self.settings.theme != new_theme {
-                    self.settings.theme = new_theme.to_string();
-                    self.settings.save();
-                    self.toast(
-                        if new_theme == "video" {
-                            "已切换为动态背景"
-                        } else {
-                            "已切换为默认主题"
-                        },
-                        false,
-                    );
-                }
-                ctx.request_repaint();
-            }
             ids::SET_HOTKEY_PANEL_KEY => self.start_recording(RecordTarget::PanelKey, ctx),
             ids::SET_HOTKEY_PANEL_PAD => self.start_recording(RecordTarget::PanelPad, ctx),
             ids::SET_ANIMATIONS => {
@@ -3048,15 +3051,7 @@ impl App {
         self.freeze_rect = None;
         let full = ui.max_rect();
         let p = ui.painter().clone();
-        let video_bg = self.settings.theme_video();
-        theme::set_video_bg_active(video_bg);
-        if video_bg {
-            // 程序化自绘动态背景：用 egui 时间驱动（面板隐藏时不渲染，自然暂停）
-            let t = ctx.input(|i| i.time) as f32;
-            theme::panel_background_animated(&p, full, t);
-        } else {
-            theme::panel_background(&p, full);
-        }
+        theme::panel_background(&p, full);
 
         let header_h = 54.0;
         // 7 个标签单排等宽：比两排省 38px 高度，把空间让给内容区
@@ -3145,23 +3140,40 @@ impl App {
 
     fn draw_header(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        if theme::video_bg_active() {
-            // 动态背景：标题栏留一点半透明压暗，背景在标题后若隐若现
-            p.rect_filled(rect, Rounding::ZERO, alpha(BG, 96));
+        // 标题栏底色 + 左侧 ROG 红色渐变底线
+        p.rect_filled(rect, Rounding::ZERO, theme::HEADER_BG);
+        {
+            use egui::epaint::{Vertex, WHITE_UV};
+            let mut m = egui::Mesh::default();
+            let base = m.vertices.len() as u32;
+            let x0 = rect.left() + 14.0;
+            let x1 = (x0 + 190.0).min(rect.right() - 14.0);
+            let y = rect.bottom() - 1.2;
+            m.vertices.push(Vertex { pos: Pos2::new(x0, y - 1.2), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 210) });
+            m.vertices.push(Vertex { pos: Pos2::new(x1, y - 1.2), uv: WHITE_UV, color: Color32::TRANSPARENT });
+            m.vertices.push(Vertex { pos: Pos2::new(x0, y), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 210) });
+            m.vertices.push(Vertex { pos: Pos2::new(x1, y), uv: WHITE_UV, color: Color32::TRANSPARENT });
+            m.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+            p.add(egui::Shape::mesh(m));
         }
         // 左侧 ROG 红竖条 + 标题 + 当前页面标签
-        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), egui::vec2(4.0, 22.0));
-        p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 15.0), egui::vec2(4.5, 24.0));
+        p.rect_filled(bar, Rounding::same(2.2), ROG_RED);
+        p.rect_filled(
+            Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 15.0), egui::vec2(4.5, 5.0)),
+            Rounding::same(2.0),
+            ROG_RED_BRIGHT,
+        );
         let title = "掌机拓展工具箱";
         p.text(
-            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Pos2::new(rect.left() + 27.0, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            bold(15.5),
+            bold(15.8),
             TEXT,
         );
         let title_w = p
-            .layout_no_wrap(title.to_string(), bold(15.5), TEXT)
+            .layout_no_wrap(title.to_string(), bold(15.8), TEXT)
             .size()
             .x;
         let page_label = self.page.label();
@@ -3222,12 +3234,7 @@ impl App {
 
     fn draw_bottom_nav(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        let video = theme::video_bg_active();
-        p.rect_filled(
-            rect,
-            Rounding::ZERO,
-            if video { alpha(nav_bg(), 214) } else { nav_bg() },
-        );
+        p.rect_filled(rect, Rounding::ZERO, nav_bg());
         hairline(&p, rect.left(), rect.right(), rect.top());
         let items: [(u64, &str, &str, Page); 7] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
@@ -3254,29 +3261,29 @@ impl App {
             let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
             let bg_t = active_t.max(hover_t * 0.6);
             if bg_t > 0.01 {
-                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.35) } else { CARD };
+                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.58) } else { CARD };
                 p.rect_filled(r, Rounding::same(12.0), mix(nav_bg(), target_bg, bg_t));
                 if active_t > 0.01 {
                     p.rect(
                         r,
                         Rounding::same(12.0),
                         Color32::TRANSPARENT,
-                        Stroke::new(1.0_f32, alpha(ROG_RED, (95.0 * active_t) as u8)),
+                        Stroke::new(1.0_f32, alpha(ROG_RED_BRIGHT, (125.0 * active_t) as u8)),
                     );
                 }
             }
             if active_t > 0.01 {
-                let bw = 18.0 * (0.4 + 0.6 * active_t);
+                let bw = 22.0 * (0.4 + 0.6 * active_t);
                 let bar = Rect::from_min_size(
-                    Pos2::new(r.center().x - bw / 2.0, r.top() + 1.0),
-                    egui::vec2(bw, 2.6),
+                    Pos2::new(r.center().x - bw / 2.0, r.top() + 0.5),
+                    egui::vec2(bw, 3.0),
                 );
-                p.rect_filled(bar, Rounding::same(1.3), alpha(ROG_RED, (255.0 * active_t) as u8));
+                p.rect_filled(bar, Rounding::same(1.5), alpha(ROG_RED_BRIGHT, (255.0 * active_t) as u8));
             }
             let focus_t = if focused { 1.0 } else { 0.0 };
             let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.55);
-            let color = mix(TEXT3, TEXT, text_t);
-            let icon_color = mix(color, ROG_RED, active_t);
+            let color = mix(mix(TEXT3, TEXT2, 0.55), TEXT, text_t);
+            let icon_color = mix(color, ROG_RED_BRIGHT, active_t);
             draw_icon(
                 &p,
                 icon,
@@ -3829,16 +3836,6 @@ impl App {
             200
         } else {
             600
-        };
-        // 动态背景（程序化自绘「赤红流光」）播放中：约 22fps 刷新，动画本身是 12 秒慢速循环且逐帧绘制量很小
-        let delay = if self.settings.theme_video()
-            && self.visible
-            && !self.closing
-            && !self.splash_mode
-        {
-            delay.min(45)
-        } else {
-            delay
         };
         ctx.request_repaint_after(Duration::from_millis(delay));
     }

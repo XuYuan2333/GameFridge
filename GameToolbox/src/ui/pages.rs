@@ -103,16 +103,21 @@ fn target_meta(e: &crate::native::WindowEntry) -> String {
 
 pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
     let radius = theme::RADIUS_CARD;
-    // 动态背景主题下卡片略微半透明（约 89% 不透明），背景画面从卡片后透出一点层次，文字仍清晰
-    let fill = if theme::video_bg_active() { alpha(fill, 228) } else { fill };
     p.rect(r, Rounding::same(radius), fill, Stroke::new(1.0_f32, stroke));
-    // 顶部 1px 内高光：纯线条，给深色卡片一点层次（几乎零开销）
+    // 顶部 1px 内高光 + 底部 1px 压暗边：给不透明深色卡片更清晰的层次（纯线条，几乎零开销）
     p.line_segment(
         [
             Pos2::new(r.left() + radius, r.top() + 0.8),
             Pos2::new(r.right() - radius, r.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 7)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 14)),
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.left() + radius, r.bottom() - 0.8),
+            Pos2::new(r.right() - radius, r.bottom() - 0.8),
+        ],
+        Stroke::new(1.0_f32, alpha(Color32::BLACK, 42)),
     );
 }
 
@@ -1070,8 +1075,7 @@ impl App {
         let view_h = viewport.height();
         // 显示器选择：直接列出每块屏幕的示意图卡片，点击选中（不再单行循环切换）
         const CARD_GAP: f32 = 6.0;
-        const THEME_H: f32 = 116.0;
-        const OPEN_TOP: f32 = THEME_H + CARD_GAP;
+        const OPEN_TOP: f32 = 0.0;
         const OPEN_H: f32 = 120.0;
         const BEH_TOP: f32 = OPEN_TOP + OPEN_H + CARD_GAP;
         const BEH_H: f32 = 150.0;
@@ -1120,7 +1124,6 @@ impl App {
         if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
             if let Some(cur) = self.nav.current() {
                 let focus_target = match cur {
-                    ids::SET_THEME_DEFAULT | ids::SET_THEME_VIDEO => Some((38.0f32, 66.0f32)),
                     ids::SET_HOTKEY_PANEL_KEY | ids::SET_HOTKEY_PANEL_VK => Some((OPEN_TOP + 6.0, 46.0)),
                     ids::SET_HOTKEY_PANEL_PAD => Some((OPEN_TOP + 58.0, 46.0)),
                     ids::SET_ANIMATIONS => Some((BEH_TOP + 4.0, 46.0)),
@@ -1172,157 +1175,6 @@ impl App {
         let p = ui.painter().with_clip_rect(clip);
         // 不画顶部标题行：直接就是主体内容
         let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
-
-        // ---------- 界面主题：默认（最早的红黑 ROG 风格）/ 动态背景（自绘「轨道核心」） ----------
-        let theme_card = Rect::from_min_size(body.min, egui::vec2(cw, THEME_H));
-        panel_card(&p, theme_card, CARD2, BORDER);
-        let gth = Rect::from_min_size(
-            Pos2::new(theme_card.left() + 10.0, theme_card.top() + 7.0),
-            egui::vec2(28.0, 28.0),
-        );
-        p.rect_filled(gth, Rounding::same(8.0), ROG_RED_BG);
-        draw_icon(&p, "image", gth.center(), 6.8, ROG_RED, 1.8);
-        p.text(
-            Pos2::new(theme_card.left() + 46.0, theme_card.top() + 16.0),
-            Align2::LEFT_CENTER,
-            "界面主题",
-            bold(12.5),
-            TEXT,
-        );
-        p.text(
-            Pos2::new(theme_card.right() - 12.0, theme_card.top() + 16.0),
-            Align2::RIGHT_CENTER,
-            "选择后立即生效",
-            prop(9.2),
-            TEXT3,
-        );
-        {
-            let inner_w = cw - 16.0;
-            let gap = 8.0;
-            let tw = ((inner_w - gap) * 0.5).max(110.0);
-            let th = 62.0;
-            let tiles_top = theme_card.top() + 38.0;
-            let current_video = self.settings.theme_video();
-            let opts: [(u64, &str, &str, bool, Color32, Color32, bool); 2] = [
-                (ids::SET_THEME_DEFAULT, "默认", "经典红黑", !current_video, BLUE, BLUE_BG, false),
-                (ids::SET_THEME_VIDEO, "动态背景", "赤红流光", current_video, ROG_RED, ROG_RED_BG, true),
-            ];
-            for (i, (tid, label, sub, selected, accent, accent_bg, is_video)) in opts.iter().enumerate() {
-                let r = Rect::from_min_size(
-                    Pos2::new(theme_card.left() + 8.0 + i as f32 * (tw + gap), tiles_top),
-                    egui::vec2(tw, th),
-                );
-                let resp = ui.interact(r, Id::new(*tid), Sense::click());
-                let focused = self.nav.register(*tid, r);
-                let hovered = resp.hovered() && !blocked;
-                let hover_t = anim_bool(ui.ctx(), Id::new(("theme_hover", *tid)), hovered, 0.10);
-                let sel_t = anim_bool(ui.ctx(), Id::new(("theme_sel", *tid)), *selected, 0.14);
-                let fill = mix(mix(CARD3, CARD_HOVER, hover_t), *accent, 0.18 * sel_t);
-                let stroke = mix(
-                    mix(BORDER, BORDER_LIGHT, hover_t.max(if focused { 1.0 } else { 0.0 })),
-                    *accent,
-                    sel_t,
-                );
-                p.rect(r, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
-                // 左侧缩略预览
-                let pv = Rect::from_min_size(
-                    Pos2::new(r.left() + 8.0, r.center().y - 21.0),
-                    egui::vec2(34.0, 42.0),
-                );
-                p.rect_filled(pv, Rounding::same(7.0), BG);
-                if *is_video {
-                    // 动态背景预览：深黑底 + 红色斜向光带 + 细线红色 HUD 轨道（对应「赤红流光」）
-                    let top = Color32::from_rgb(0x0C, 0x0D, 0x14);
-                    let bot = Color32::from_rgb(0x05, 0x06, 0x0A);
-                    let mut m = egui::Mesh::default();
-                    let k = m.vertices.len() as u32;
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: top });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
-                    m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
-                    p.add(egui::Shape::mesh(m));
-                    // 红色柔光带（斜向）
-                    let clip_p = p.with_clip_rect(pv);
-                    let c = pv.center();
-                    let aw = pv.width() * 0.55;
-                    clip_p.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(c.x - aw, c.y + 18.0),
-                            Pos2::new(c.x - aw + 12.0, c.y + 18.0),
-                            Pos2::new(c.x + aw + 12.0, c.y - 18.0),
-                            Pos2::new(c.x + aw, c.y - 18.0),
-                        ],
-                        alpha(ROG_RED, 34),
-                        Stroke::NONE,
-                    ));
-                    // 细线 HUD 轨道 + 亮弧点
-                    let rc = Pos2::new(pv.center().x, pv.top() + pv.height() * 0.46);
-                    let ring = |a: f32, b: f32, rot: f32, col: Color32, w: f32| -> egui::Shape {
-                        let mut pts = Vec::with_capacity(21);
-                        for j in 0..=20 {
-                            let phi = j as f32 / 20.0 * std::f32::consts::TAU;
-                            let (cp, sp) = phi.sin_cos();
-                            let (x, y) = (a * cp, b * sp);
-                            let (cr, sr) = rot.sin_cos();
-                            pts.push(Pos2::new(rc.x + x * cr - y * sr, rc.y + x * sr + y * cr));
-                        }
-                        egui::Shape::line(pts, Stroke::new(w, col))
-                    };
-                    clip_p.add(ring(16.0, 5.8, -0.42, alpha(Color32::from_rgb(0xFF, 0x4D, 0x5E), 165), 1.0));
-                    clip_p.add(ring(10.5, 4.2, 0.55, alpha(Color32::from_rgb(0x5E, 0xA8, 0xFF), 130), 0.9));
-                    clip_p.circle_filled(Pos2::new(rc.x + 11.0, rc.y - 3.0), 1.7, alpha(Color32::from_rgb(0xFF, 0xE4, 0xDC), 235));
-                    clip_p.circle_filled(Pos2::new(rc.x - 7.0, rc.y + 3.4), 1.2, alpha(Color32::from_rgb(0xC6, 0xE4, 0xFF), 210));
-                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(ROG_RED, 150)));
-                } else {
-                    let top = mix(BG_TOP, BLUE, 0.10);
-                    let bot = BG;
-                    let mut m = egui::Mesh::default();
-                    let k = m.vertices.len() as u32;
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_top(), uv: egui::epaint::WHITE_UV, color: top });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_top(), uv: egui::epaint::WHITE_UV, color: top });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.left_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
-                    m.vertices.push(egui::epaint::Vertex { pos: pv.right_bottom(), uv: egui::epaint::WHITE_UV, color: bot });
-                    m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
-                    p.add(egui::Shape::mesh(m));
-                    p.rect_stroke(pv, Rounding::same(7.0), Stroke::new(1.0_f32, alpha(BLUE, 140)));
-                    p.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 9.0), 3.0, alpha(ROG_RED, 220));
-                    let l1 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 19.0), egui::vec2(20.0, 3.0));
-                    let l2 = Rect::from_min_size(Pos2::new(pv.left() + 7.0, pv.top() + 26.0), egui::vec2(14.0, 3.0));
-                    p.rect_filled(l1, Rounding::same(1.5), alpha(TEXT2, 150));
-                    p.rect_filled(l2, Rounding::same(1.5), alpha(TEXT3, 170));
-                }
-                // 文字
-                p.text(
-                    Pos2::new(pv.right() + 10.0, r.center().y - 8.0),
-                    Align2::LEFT_CENTER,
-                    *label,
-                    bold(11.8),
-                    if *selected { TEXT } else { mix(TEXT2, TEXT, hover_t) },
-                );
-                text_elided(
-                    &p,
-                    Pos2::new(pv.right() + 10.0, r.center().y + 9.5),
-                    Align2::LEFT_CENTER,
-                    sub,
-                    prop(9.2),
-                    if *selected { mix(TEXT2, *accent, 0.35) } else { TEXT3 },
-                    (r.right() - 26.0 - (pv.right() + 10.0)).max(30.0),
-                );
-                if sel_t > 0.02 {
-                    let a = (sel_t * 255.0) as u8;
-                    let badge = Pos2::new(r.right() - 13.0, r.center().y);
-                    p.circle_filled(badge, 7.0, alpha(*accent, a));
-                    draw_icon(&p, "check", badge, 3.0, alpha(Color32::WHITE, a), 1.6);
-                }
-                let _ = accent_bg;
-                if resp.clicked() && !blocked {
-                    self.nav.focus(*tid);
-                    self.pending_actions.push(*tid);
-                }
-                focus_ring(ui, &p, *tid, r, 10.0, focused);
-            }
-        }
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键（手柄只保留一套） ----------
         let open_card = Rect::from_min_size(
