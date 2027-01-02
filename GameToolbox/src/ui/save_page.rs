@@ -129,6 +129,70 @@ fn folder_summary(path: &str) -> (bool, usize, u64) {
     (true, files, bytes)
 }
 
+/// 把 AI 联网搜索返回的来源 URL 归纳成简短的中文来源摘要，便于状态行提示可信度。
+fn summarize_web_sources(sources: &[String]) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    for u in sources.iter() {
+        let l = u.to_lowercase();
+        let label = if l.contains("pcgamingwiki.com") {
+            "PCGamingWiki"
+        } else if l.contains("steamcommunity.com") {
+            "Steam 社区"
+        } else if l.contains("ludusavi") {
+            "Ludusavi"
+        } else if l.contains("powerpyx.com") {
+            "PowerPyx"
+        } else if l.contains("game8.co") {
+            "Game8"
+        } else if l.contains("gamewith.net") {
+            "GameWith"
+        } else if l.contains("trueachievements.com") {
+            "TrueAchievements"
+        } else if l.contains("savegame.pro") {
+            "SaveGame.pro"
+        } else if l.contains("gamepressure.com") {
+            "GamePressure"
+        } else if l.contains("gamesradar.com") {
+            "GamesRadar"
+        } else if l.contains("gamefaqs.gamespot.com") {
+            "GameFAQs"
+        } else if l.contains("ign.com") {
+            "IGN"
+        } else if l.contains("gamespot.com") {
+            "GameSpot"
+        } else if l.contains("pcgamer.com") {
+            "PC Gamer"
+        } else if l.contains("3dmgame.com") {
+            "3DM"
+        } else if l.contains("ali213.net") {
+            "游侠网"
+        } else if l.contains("gamersky.com") {
+            "游民星空"
+        } else if l.contains("bilibili.com") {
+            "Bilibili"
+        } else if l.contains("zhihu.com") {
+            "知乎"
+        } else if l.contains("reddit.com") {
+            "Reddit"
+        } else if l.contains("nexusmods.com") {
+            "Nexus Mods"
+        } else {
+            continue;
+        };
+        if !labels.iter().any(|x| x == label) {
+            labels.push(label.to_string());
+        }
+        if labels.len() >= 3 {
+            break;
+        }
+    }
+    if labels.is_empty() {
+        format!("{} 个来源", sources.len())
+    } else {
+        format!("{} 个来源：{}", sources.len(), labels.join(" / "))
+    }
+}
+
 fn infer_platform(appid: &str, install_dir: &str) -> String {
     if !sync::sanitize_appid(appid).is_empty() {
         "Steam".to_string()
@@ -619,6 +683,7 @@ pub(crate) fn is_save_modal_item(id: u64) -> bool {
         ids::SAVE_EDIT_CANCEL
             | ids::SAVE_EDIT_SAVE
             | ids::SAVE_EDIT_AI
+            | ids::SAVE_EDIT_AI_WEB
             | ids::SAVE_EDIT_PICK_GAME_DIR
             | ids::SAVE_EDIT_PICK_FOLDER
             | ids::SAVE_EDIT_COVER_SCRAPE
@@ -882,6 +947,78 @@ impl App {
                 }
             }))
             .unwrap_or_else(|_| Err("识别过程异常中断，请重试或手动填写".to_string()));
+            SaveBgMsg::Ai { gen, result }
+        });
+        ctx.request_repaint();
+    }
+
+    /// 编辑页「AI 联网搜索」：强制走 AI + 联网搜索（Bing/DDG 检索 PCGamingWiki / Steam 社区指南 / 攻略站摘录），
+    /// 即使社区存档库已命中也可用它对高可信来源做交叉印证；没有游戏目录时按名称 + AppID 搜索。
+    fn launch_ai_web_job(&mut self, ctx: &Context) {
+        let Some(m) = self.save_game_modal.as_mut() else { return };
+        if m.ai_busy {
+            return;
+        }
+        let cfg = crate::ai::AiConfig::new(
+            &self.settings.ai_base_url,
+            &self.settings.ai_model,
+            &self.settings.ai_api_key,
+        );
+        if !cfg.is_configured() {
+            let hint = cfg.missing_hint();
+            if let Some(m) = self.save_game_modal.as_mut() {
+                m.error = Some(hint);
+                m.ai_note.clear();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let mut game_dir = sync::normalize_win_path(m.game_dir.trim());
+        if game_dir.is_empty() || !std::path::Path::new(&game_dir).is_dir() {
+            let name_now = m.name.clone();
+            let appid_now = m.appid.clone().unwrap_or_default();
+            if let Some(g) = lookup_installed_game(&name_now, &appid_now) {
+                let dir = sync::normalize_win_path(&g.install_dir);
+                if !dir.is_empty() && std::path::Path::new(&dir).is_dir() {
+                    m.game_dir = dir.clone();
+                    game_dir = dir;
+                    if m.appid.as_deref().unwrap_or("").trim().is_empty() && g.platform == "Steam" {
+                        let id = sync::sanitize_appid(&g.id);
+                        if !id.is_empty() {
+                            m.appid = Some(id);
+                        }
+                    }
+                    m.error = None;
+                }
+            }
+        }
+        let name_hint = m.name.trim().to_string();
+        let appid_hint = m.appid.clone().unwrap_or_default();
+        let dir_ok = !game_dir.is_empty() && std::path::Path::new(&game_dir).is_dir();
+        if name_hint.is_empty() && !dir_ok {
+            m.error = Some("请先填写游戏名称，或点「选择」指定游戏安装文件夹".into());
+            m.ai_note.clear();
+            ctx.request_repaint();
+            return;
+        }
+        let game_dir_persist = m.game_dir.clone();
+        self.persist_edit_game_dir(&game_dir_persist, ctx);
+        let Some(m) = self.save_game_modal.as_mut() else { return };
+        let gen = m.gen;
+        m.ai_busy = true;
+        m.error = None;
+        m.ai_note = "AI 正在联网搜索高可信存档位置（PCGamingWiki / Steam 社区 / 攻略站交叉印证）…".into();
+        m.delete_armed = false;
+        self.spawn_save_job(ctx, move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::ai::ai_web_search_save(
+                    &cfg,
+                    &name_hint,
+                    &appid_hint,
+                    if dir_ok { &game_dir } else { "" },
+                )
+            }))
+            .unwrap_or_else(|_| Err("AI 联网搜索异常中断，请重试或手动填写".to_string()));
             SaveBgMsg::Ai { gen, result }
         });
         ctx.request_repaint();
@@ -1239,7 +1376,12 @@ impl App {
                                     format!("AI 已识别「{}」并填好名称与推荐存档位置；封面未找到，可点搜索封面或上传", m.name)
                                 }
                             };
-                            if !r.search_used && !r.community_used {
+                            if r.search_used && !r.sources.is_empty() {
+                                n.push_str(&format!(
+                                    "（AI 联网搜索 {}）",
+                                    summarize_web_sources(&r.sources)
+                                ));
+                            } else if !r.search_used && !r.community_used {
                                 n.push_str("（未获取到网页搜索）");
                             } else if r.community_used {
                                 n.push_str("（已匹配社区存档库）");
@@ -2581,6 +2723,10 @@ impl App {
             ids::SAVE_EDIT_AI => {
                 self.native_input.blur();
                 self.launch_ai_job(ctx);
+            }
+            ids::SAVE_EDIT_AI_WEB => {
+                self.native_input.blur();
+                self.launch_ai_web_job(ctx);
             }
             ids::SAVE_EDIT_PICK_GAME_DIR => {
                 self.native_input.blur();
@@ -5126,11 +5272,15 @@ impl App {
                 // ---------- AI 识别并配置 / 手动选择存档文件夹 ----------
                 let btn_y = card.top() + 142.0;
                 let gap = 6.0f32;
-                let ai_w = ((inner_w - gap) * 0.56).max(100.0);
-                let ai_b = Rect::from_min_size(Pos2::new(inner_x, btn_y), egui::vec2(ai_w, 38.0));
-                let pick_b = Rect::from_min_size(
+                let third_w = ((inner_w - gap * 2.0) / 3.0).max(92.0);
+                let ai_b = Rect::from_min_size(Pos2::new(inner_x, btn_y), egui::vec2(third_w, 38.0));
+                let web_b = Rect::from_min_size(
                     Pos2::new(ai_b.right() + gap, btn_y),
-                    egui::vec2(inner_w - ai_w - gap, 38.0),
+                    egui::vec2(third_w, 38.0),
+                );
+                let pick_b = Rect::from_min_size(
+                    Pos2::new(web_b.right() + gap, btn_y),
+                    egui::vec2((inner_w - third_w * 2.0 - gap * 2.0).max(92.0), 38.0),
                 );
                 if button(
                     ui,
@@ -5139,17 +5289,30 @@ impl App {
                     ids::SAVE_EDIT_AI,
                     ai_b,
                     !ai_busy,
-                    if ai_ready { BtnKind::Primary } else { BtnKind::Soft },
-                    Some("cpu"),
+                    BtnKind::Primary,
+                    Some("library"),
                     if ai_busy {
-                        if is_edit { "正在重新识别…" } else { "正在识别…" }
+                        "识别中…"
                     } else if is_edit {
-                        "重新识别存档位置"
+                        "识别存档位置"
                     } else {
                         "自动识别并配置"
                     },
                 ) {
                     clicks.push(ids::SAVE_EDIT_AI);
+                }
+                if button(
+                    ui,
+                    &p,
+                    nav,
+                    ids::SAVE_EDIT_AI_WEB,
+                    web_b,
+                    !ai_busy,
+                    if ai_ready { BtnKind::Soft } else { BtnKind::Ghost },
+                    Some("search"),
+                    if ai_busy { "搜索中…" } else { "AI 联网搜索" },
+                ) {
+                    clicks.push(ids::SAVE_EDIT_AI_WEB);
                 }
                 if button(
                     ui,

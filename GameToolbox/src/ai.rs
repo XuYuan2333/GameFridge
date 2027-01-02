@@ -1320,58 +1320,96 @@ fn build_search_context(info: &FolderInfo) -> (String, Vec<String>, bool) {
     search_from_queries(&info.queries)
 }
 
-fn save_guide_page_score(url: &str, snippet: &str) -> i32 {
+/// 联网搜索结果的可信度分层：
+/// 5 = 权威数据库 / 官方（PCGamingWiki、Ludusavi、厂商官方帮助）
+/// 4 = 大型攻略站 / 垂直存档站 / 知名社区指南（Steam 社区指南、PowerPyx、Game8、TrueAchievements 等）
+/// 3 = 综合游戏媒体 / 中文攻略站
+/// 2 = 论坛 / 视频 / 百科等参考来源（仅作辅助，不单独采信）
+pub fn source_credibility(url: &str) -> (i32, &'static str) {
     let u = url.to_lowercase();
-    let s = snippet.to_lowercase();
-    let mut score = 0;
-    for needle in [
+    let tier1 = [
         "pcgamingwiki.com",
-        "steamcommunity.com",
+        "ludusavi",
+        "support.steampowered.com",
+        "help.steampowered.com",
+        "steamcommunity.com/app/",
+    ];
+    if tier1.iter().any(|n| u.contains(n)) {
+        // Steam 社区讨论区只有指南（/sharedfiles/filedetails）算高可信，普通讨论帖按论坛处理
+        if u.contains("steamcommunity.com") && !u.contains("/sharedfiles/") {
+            return (2, "社区讨论");
+        }
+        return (5, "权威来源");
+    }
+    let tier4 = [
+        "steamcommunity.com/sharedfiles",
+        "powerpyx.com",
+        "game8.co",
+        "gamewith.net",
+        "trueachievements.com",
+        "savegame.pro",
         "gamepressure.com",
         "gamesradar.com",
         "gamefaqs.gamespot.com",
-        "thegamer.com",
-        "gameskinny.com",
-        "savegame.pro",
-        "powerpyx.com",
+        "ign.com/wikis",
         "segmentnext.com",
         "gamerpillar.com",
-        "game8.co",
-        "gamewith.net",
         "altarofgaming.com",
-        "wotpack.ru",
         "pushsquare.com",
-        "trueachievements.com",
+    ];
+    if tier4.iter().any(|n| u.contains(n)) {
+        return (4, "攻略站点");
+    }
+    let tier3 = [
         "gamespot.com",
         "ign.com",
         "pcgamer.com",
+        "thegamer.com",
+        "gameskinny.com",
+        "wotpack.ru",
         "3dmgame.com",
         "ali213.net",
         "gamersky.com",
+        "gamersky",
+        "nexusmods.com",
+    ];
+    if tier3.iter().any(|n| u.contains(n)) {
+        return (3, "游戏媒体");
+    }
+    let tier2 = [
+        "reddit.com",
         "bilibili.com",
         "zhihu.com",
         "baike.baidu.com",
-        "reddit.com",
-        "nexusmods.com",
-    ] {
-        if u.contains(needle) {
-            score += 3;
-            break;
-        }
+        "tieba.baidu.com",
+        "youtube.com",
+        "youtu.be",
+    ];
+    if tier2.iter().any(|n| u.contains(n)) {
+        return (2, "社区参考");
     }
+    (1, "一般网页")
+}
+
+fn save_guide_page_score(url: &str, snippet: &str) -> i32 {
+    let (tier, _) = source_credibility(url);
+    let mut score = tier * 2;
+    let s = snippet.to_lowercase();
     if s.contains("appdata")
         || s.contains("%userprofile%")
         || s.contains("saved games")
         || s.contains("save location")
         || s.contains("save file")
+        || s.contains("save game data")
         || s.contains("存档位置")
         || s.contains("存档路径")
         || s.contains(".sav")
     {
-        score += 2;
+        score += 3;
     }
+    let u = url.to_lowercase();
     if u.ends_with(".pdf") || u.contains("youtube.com") || u.contains("youtu.be") {
-        score -= 4;
+        score -= 5;
     }
     score
 }
@@ -1399,11 +1437,13 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
     let mut sources = Vec::new();
     for (i, h) in hits.iter().enumerate() {
         sources.push(h.url.clone());
+        let (_, label) = source_credibility(&h.url);
         ctx.push_str(&format!(
-            "[{}] {} | {}\n{}\n\n",
+            "[{}] {} | {} | 可信度：{}\n{}\n\n",
             i + 1,
             h.title,
             h.url,
+            label,
             h.snippet
         ));
     }
@@ -1422,7 +1462,8 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
         }
         let h = &hits[i];
         if let Some(ex) = fetch_page_excerpt(&h.url) {
-            ctx.push_str(&format!("页面摘录（{}）：\n{}\n\n", h.url, ex));
+            let (_, label) = source_credibility(&h.url);
+            ctx.push_str(&format!("页面摘录（{}，可信度：{}）：\n{}\n\n", h.url, label, ex));
             fetched += 1;
         }
     }
@@ -2943,7 +2984,7 @@ fn build_prompt(
 4. 判断顺序（重要）：\n\
    - 若摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接写 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
    - 若给出了「社区存档数据库」条目，它是社区（PCGamingWiki）维护的权威位置，必须优先采用其中的 Windows 目录模板（保留 `<gamedir>` 与 `*` 通配符写法），再补充联网搜索/常识；不要用猜测覆盖社区条目。\n\
-   - 多个来源冲突时可信度：本机真实存在目录 ≈ 社区存档数据库 > 搜索结果页面 > 常识推测；在每项 note 里简述依据（如「本机检测」「社区存档库」「网页搜索」）。\n\
+   - 多个来源冲突时可信度：本机真实存在目录 ≈ 社区存档数据库 > 权威来源 / 攻略站点（PCGamingWiki、Steam 社区指南、PowerPyx、Game8、GamePressure 等）> 游戏媒体 / 中文攻略站 > 社区讨论 / 视频 > 常识推测；优先采用多个独立高可信来源相互印证的路径，并降低 Reddit / 视频 / 百科等参考来源的权重；在每项 note 里写明依据来源与域名（如「本机检测」「Ludusavi/PCGamingWiki」「PowerPyx + 攻略站交叉印证」「仅常识推测」）。\n\
 5. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件；资料给的是文件或通配文件名时取其所在文件夹；如果取完只剩整个游戏安装目录，就不要采用该条）。\n\
 6. 只给 Windows 路径，优先使用跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%USERPROFILE%\\AppData\\LocalLow\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 写 `<steam>\\userdata\\*\\<appid>\\...`。不要输出 macOS 的 Library 或 Linux 的 .config 路径。\n\
 7. 动态账号目录（SteamID64、用户 ID、用户名等）必须写成 `*` 通配符，例如 `<gamedir>\\PBZ\\ProjectPBZ\\Saved\\SaveGames\\Steam\\*`；绝对不要写成 `<SteamID64>` 这种尖括号占位符。\n\
@@ -3452,6 +3493,221 @@ pub fn recognize_and_configure_ex(
         community_used,
         sources,
         install_dir: sync::normalize_win_path(&info.dir),
+        direct_db: false,
+    })
+}
+
+/// AI 联网搜索高可信存档位置（编辑页「AI 联网搜索」专用入口）：
+/// - 有有效游戏安装目录时：走完整 AI 识别流程（目录摘要 + Ludusavi 社区库 + Bing/DDG 联网搜索 PCGamingWiki / Steam 社区指南 / 攻略站摘录 + 模型交叉印证）；
+/// - 没有有效安装目录时：仅按游戏名 + AppID 做联网搜索与社区库查询，仍可给出高可信路径（不依赖 <gamedir> 的模板）。
+/// 返回的 `search_used` / `sources` 用于界面提示搜索到的来源。
+pub fn ai_web_search_save(
+    cfg: &AiConfig,
+    name_hint: &str,
+    appid_hint: &str,
+    game_dir_hint: &str,
+) -> Result<AiSaveResult, String> {
+    if !cfg.is_configured() {
+        return Err(cfg.missing_hint());
+    }
+    let mut name = name_hint.trim().to_string();
+    let mut appid = sync::sanitize_appid(appid_hint);
+    let mut game_dir = sync::normalize_win_path(game_dir_hint);
+    let mut dir_ok = !game_dir.is_empty() && Path::new(&game_dir).is_dir();
+    // 安装目录缺失时先按 AppID / 名称从本机已安装游戏库找回（用于读取目录摘要与 <base>/<root> 模板）
+    if !dir_ok {
+        let lib = crate::gamelib::scan_library();
+        let nk = normalize_game_key(&name);
+        let mut found: Option<&crate::gamelib::GameInstall> = None;
+        if !appid.is_empty() {
+            found = lib
+                .games
+                .iter()
+                .find(|g| g.platform == "Steam" && sync::sanitize_appid(&g.id) == appid);
+        }
+        if found.is_none() && !nk.is_empty() {
+            found = lib.games.iter().find(|g| normalize_game_key(&g.name) == nk);
+        }
+        if let Some(g) = found {
+            let gd = sync::normalize_win_path(&g.install_dir);
+            if !gd.is_empty() && Path::new(&gd).is_dir() {
+                game_dir = gd;
+                dir_ok = true;
+                if name.is_empty() {
+                    name = g.name.clone();
+                }
+                if appid.is_empty() && g.platform == "Steam" {
+                    let id = sync::sanitize_appid(&g.id);
+                    if !id.is_empty() {
+                        appid = id;
+                    }
+                }
+            }
+        }
+    }
+    if dir_ok {
+        let mut r = recognize_and_configure_ex(cfg, &game_dir, &name, &appid)?;
+        if r.install_dir.trim().is_empty() {
+            r.install_dir = game_dir;
+        }
+        return Ok(r);
+    }
+    // 没有安装目录：按游戏名 + AppID 做联网搜索 + 社区库 + AI 解析（跳过依赖安装目录的模板）
+    if name.is_empty() && appid.is_empty() {
+        return Err("请先填写游戏名称或选择游戏安装文件夹，再使用 AI 联网搜索".into());
+    }
+    let queries = if !name.is_empty() {
+        vec![
+            format!("\"{}\" save file location PC", name),
+            format!("\"{}\" PCGamingWiki save game data location", name),
+            format!("\"{}\" 存档位置", name),
+        ]
+    } else {
+        vec![format!("Steam AppID {} save file location", appid)]
+    };
+    let (search_ctx, sources, search_used) = search_from_queries(&queries);
+    if !search_used {
+        return Err("联网搜索没有返回结果（Bing / DuckDuckGo 不可达），无法进行 AI 联网搜索；请检查网络或手动选择存档文件夹".into());
+    }
+    let names: Vec<String> = if name.is_empty() {
+        Vec::new()
+    } else {
+        vec![name.clone()]
+    };
+    let mut community = lookup_community_save_templates("", &appid, &names);
+    let community_block = format_community_block(&community);
+    let summary = format!(
+        "游戏名称：{}\nSteam AppID：{}\n注意：本机没有可用的游戏安装文件夹，无法读取目录内文件；请依据社区存档数据库与联网搜索结果判断存档位置。\n",
+        if name.is_empty() { "（未填写）" } else { name.as_str() },
+        if appid.is_empty() { "（未知）" } else { appid.as_str() },
+    );
+    let info = FolderInfo {
+        dir: String::new(),
+        folder_name: String::new(),
+        derived_name: name.clone(),
+        steam_appid: appid.clone(),
+        steam_title: name.clone(),
+        summary,
+        queries: Vec::new(),
+        detected_saves: Vec::new(),
+    };
+    let system = "你是 PC 游戏存档位置专家，熟悉 Steam、Epic、GOG 与 Windows 常见存档目录。你只输出严格 JSON。";
+    let user_prompt = build_prompt(&info, &search_ctx, &community_block, "");
+    let reply = chat_completion_for_recognition(cfg, system, &user_prompt)?;
+    let v = parse_ai_json(&reply)?;
+    let ai_name = v
+        .get("game_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let ai_appid = sync::sanitize_appid(v.get("appid").and_then(|x| x.as_str()).unwrap_or(""));
+    let cover_query = v
+        .get("cover_query")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let notes = v
+        .get("notes")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect::<String>();
+    let final_name = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else if !ai_name.trim().is_empty() {
+        ai_name.clone()
+    } else {
+        "未知游戏".to_string()
+    };
+    let final_appid = if !appid.trim().is_empty() {
+        appid.clone()
+    } else {
+        ai_appid
+    };
+    let mut ai_templates: Vec<String> = Vec::new();
+    if let Some(arr) = v.get("save_paths").and_then(|x| x.as_array()) {
+        for it in arr.iter().take(6) {
+            let raw = if let Some(s) = it.as_str() {
+                s.to_string()
+            } else {
+                it.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string()
+            };
+            if !raw.trim().is_empty() {
+                ai_templates.push(raw);
+            }
+        }
+    }
+    // 如果 AI 识别出新的名称/AppID，再按新身份补查一次社区库
+    let mut extra_names = names.clone();
+    if !ai_name.is_empty() && !extra_names.iter().any(|x| x.eq_ignore_ascii_case(&ai_name)) {
+        extra_names.push(ai_name.clone());
+    }
+    if !cover_query.is_empty() && !extra_names.iter().any(|x| x.eq_ignore_ascii_case(&cover_query)) {
+        extra_names.push(cover_query.clone());
+    }
+    if extra_names.len() != names.len() || (final_appid != appid) {
+        let more = lookup_community_save_templates("", &final_appid, &extra_names);
+        for t in more {
+            if !community.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                community.push(t);
+            }
+        }
+    }
+    let community_used = !community.is_empty();
+    let mut templates = community;
+    for raw in ai_templates {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(&raw)) {
+            templates.push(raw);
+        }
+    }
+    let path = pick_predicted_save_candidate(&templates, "");
+    if path.trim().is_empty() {
+        return Err("联网搜索与 AI 解析没有得到有效的 Windows 存档路径；请手动选择存档文件夹（或先选择游戏安装目录后再试）".into());
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in &templates {
+        for p in resolve_save_template(raw, "") {
+            if let Some(t) = sync::to_token_path(&p) {
+                if !tokens.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                    tokens.push(t);
+                }
+            }
+        }
+        if tokens.len() >= 6 {
+            break;
+        }
+    }
+    let cover_search_name = if !ai_name.trim().is_empty() {
+        ai_name.as_str()
+    } else {
+        final_name.as_str()
+    };
+    let alias = if cover_query.is_empty() || cover_query.eq_ignore_ascii_case(cover_search_name) {
+        None
+    } else {
+        Some(cover_query.as_str())
+    };
+    let cover = cover::scrape_cover(
+        cover_search_name,
+        if final_appid.is_empty() { None } else { Some(&final_appid) },
+        alias,
+    )
+    .unwrap_or_default();
+    Ok(AiSaveResult {
+        game_name: if !name.trim().is_empty() { name } else { final_name },
+        appid: final_appid,
+        path,
+        path_exists: false,
+        cover,
+        tokens,
+        notes,
+        search_used,
+        community_used,
+        sources,
+        install_dir: String::new(),
         direct_db: false,
     })
 }

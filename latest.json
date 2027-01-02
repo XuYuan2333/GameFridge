@@ -1,9 +1,9 @@
 {
-  "version": "0.38.0",
+  "version": "0.39.0",
   "asset": "GameToolbox.exe",
-  "sha256": "f4a8c3bd5a23c5a60717f971aa4b96f34f923ae6a4665e0872f940bb5e1658ba",
-  "size": 5266432,
-  "tag": "v0.38.0",
-  "notes": "存档位置改为直接拉取社区存档数据库：进入游戏库后台预取 Ludusavi Manifest（PCGamingWiki 维护，含数万款游戏的 AppID/别名/Windows 存档路径模板）；编辑页「重新识别存档位置」与添加页「自动识别并配置」优先直接查库，不需要 AI 模型/API Key，社区库命中直接回填存档路径并提示；已知游戏名/AppID/安装目录任意组合可查，缺少安装目录时按 AppID/名称从本机游戏库找回，缺 AppID 时按安装目录反查游戏库；社区库未收录或暂不可用时才用已配置 AI 兜底；新增多个下载镜像与失败冷却。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.38.0"
+  "sha256": "2c0755dbb5c1f4bee71e8b719e18229797da5c268bfb429bb5525d7125ea9200",
+  "size": 5293056,
+  "tag": "v0.39.0",
+  "notes": "新增「AI 联网搜索」高可信存档位置：编辑/添加弹窗并列提供「识别存档位置（社区库优先，未收录自动落 AI）」与「AI 联网搜索」按钮；AI 联网搜索按来源可信度分层（PCGamingWiki/Ludusavi/Steam 官方 > Steam 社区指南/PowerPyx/Game8/GamePressure 等攻略站 > 游戏媒体/中文攻略站 > 论坛视频参考），Bing RSS / DuckDuckGo 检索并抓取高可信页面存档段落，提示词要求高可信来源交叉印证并标注依据；没有游戏目录时也可仅按游戏名+AppID 联网搜索；状态行显示命中的来源摘要。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.39.0"
 }

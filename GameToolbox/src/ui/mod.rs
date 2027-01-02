@@ -190,6 +190,7 @@ pub mod ids {
     pub const SAVE_EMPTY_MANUAL: u64 = 174;
     pub const SAVE_DETAIL_EDIT_INFO: u64 = 176;
     pub const SAVE_RESET_FILTER: u64 = 177;
+    pub const SAVE_EDIT_AI_WEB: u64 = 178;
 
     pub fn save_filter_id(idx: usize) -> u64 {
         SAVE_FILTER_BASE + idx as u64
