@@ -2624,35 +2624,115 @@ pub fn resolve_save_template(raw: &str, game_dir: &str) -> Vec<String> {
 
 fn dir_file_count(p: &str) -> usize {
     fs::read_dir(p)
-        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .take(4096)
+                .count()
+        })
         .unwrap_or(0)
 }
 
-fn pick_local_save_candidate(paths: &[String], game_dir: &str) -> Option<String> {
-    let mut valid: Vec<(String, usize)> = Vec::new();
-    for raw in paths {
-        for p in resolve_save_template(raw, game_dir) {
-            if sync::validate_save_folder(&p).is_ok() {
-                let count = dir_file_count(&p);
-                if !valid.iter().any(|(x, _)| x.eq_ignore_ascii_case(&p)) {
-                    valid.push((p, count));
+/// 目录内最近修改的文件时间（秒；限制遍历规模避免卡顿），用于从多个候选存档目录里挑出真正在用的那个。
+fn dir_latest_mtime_secs(p: &str) -> u64 {
+    let mut latest = 0u64;
+    let mut stack: Vec<PathBuf> = vec![PathBuf::from(p)];
+    let mut visited = 0usize;
+    let mut files = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited >= 32 || files >= 256 {
+            break;
+        }
+        visited += 1;
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            if files >= 256 {
+                break;
+            }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(ent.path());
+            } else if ft.is_file() {
+                files += 1;
+                if let Ok(m) = ent.metadata() {
+                    if let Ok(t) = m.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            latest = latest.max(d.as_secs());
+                        }
+                    }
                 }
             }
         }
     }
-    // 优先有文件的目录；但若模型首推候选为空目录（游戏尚未启动），也接受目录本身存在
+    latest
+}
+
+/// 根据候选路径文本给「更像是真正的存档目录」打分：
+/// 含 save / profile / userdata / remote 等加分，含 config / cache / logs 等减分。
+fn template_text_score(raw: &str) -> i32 {
+    let l = raw.to_lowercase();
+    let mut score = 0i32;
+    for kw in [
+        "savegame", "savedgame", "saved game", "saves", "save", "slot", "profile", "userdata",
+        "remote", "存档",
+    ] {
+        if l.contains(kw) {
+            score += 4;
+        }
+    }
+    for kw in [
+        "config", "setting", "option", "cache", "logs", "log", "crash", "shader", "temp",
+        "screenshot", "keybind", "graphic", "pref", "backup",
+    ] {
+        if l.contains(kw) {
+            score -= 6;
+        }
+    }
+    if l.contains("<gamedir>") {
+        score -= 1;
+    }
+    score
+}
+
+fn pick_local_save_candidate(paths: &[String], game_dir: &str) -> Option<String> {
+    // (路径, 文件数, 最近修改时间, 文本得分, 原始顺序)
+    let mut valid: Vec<(String, usize, u64, i32, usize)> = Vec::new();
+    for (order, raw) in paths.iter().enumerate() {
+        let score = template_text_score(raw);
+        for p in resolve_save_template(raw, game_dir) {
+            if sync::validate_save_folder(&p).is_ok() {
+                let count = dir_file_count(&p);
+                if let Some(existing) = valid.iter_mut().find(|(x, ..)| x.eq_ignore_ascii_case(&p)) {
+                    if count > existing.1 || score > existing.3 {
+                        existing.1 = existing.1.max(count);
+                        existing.3 = existing.3.max(score);
+                        existing.2 = existing.2.max(dir_latest_mtime_secs(&p));
+                    }
+                } else {
+                    let mtime = if count > 0 { dir_latest_mtime_secs(&p) } else { 0 };
+                    valid.push((p, count, mtime, score, order));
+                }
+            }
+        }
+    }
+    // 优先选有文件且非 config/cache/logs 的目录；再按最近修改时间 → 文件数 → 路径得分 → 原始顺序
+    // 这样多个候选同时存在时会落到最近真正被游戏写过的存档目录，而不是清单里排第一的配置目录。
     valid.sort_by(|a, b| {
         let af = a.1 > 0;
         let bf = b.1 > 0;
         bf.cmp(&af)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.4.cmp(&b.4))
     });
-    valid.into_iter().next().map(|(p, _)| p)
+    valid.into_iter().next().map(|(p, ..)| p)
 }
 
-/// 把 AI 给出的候选模板变成“即使当前不存在也能填进 UI”的具体路径：
+/// 把候选模板变成“即使当前不存在也能填进 UI”的具体路径：
 /// - 无通配符：直接返回展开后的绝对路径（保存时再自动创建文件夹）
-/// - 带 `*` 通配符（如 SteamID64）：退回到通配符前的具体目录（如 ...\SaveGames\Steam），
-///   不至于把星号原样塞进输入框。
+/// - 带 `*` 通配符（如 Steam 账号目录 / SteamID64）：只枚举本机已存在的真实子目录来替换通配段；
+///   查不到具体目录时返回 None，绝不截断成 `...\userdata` 这类过宽父目录（否则会把其他游戏存档一起同步）。
 fn predicted_save_candidate(raw: &str, game_dir: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
@@ -2670,18 +2750,69 @@ fn predicted_save_candidate(raw: &str, game_dir: &str) -> Option<String> {
     if segs.len() < 2 || segs.iter().any(|x| *x == "..") {
         return None;
     }
-    let wild_pos = segs.iter().position(|x| x.contains('*'));
-    let mut concrete: String = match wild_pos {
-        Some(0) => return None,
-        Some(pos) => segs[..pos].join("\\"),
-        None => norm.clone(),
-    };
-    if concrete.len() < 3 || concrete.as_bytes().get(1) != Some(&b':') {
+    if segs[0].len() != 2 || segs[0].as_bytes()[1] != b':' {
         return None;
     }
-    if concrete.as_bytes().get(2) != Some(&b'\\') {
-        // split 后盘符会变成 `E:game...`，补回反斜杠
-        concrete.insert(2, '\\');
+    // 逐段构建；遇到通配段时枚举真实存在的目录并选最合适的那个
+    let mut cur = format!("{}\\", segs[0]);
+    let mut concrete_segs: Vec<String> = vec![segs[0].to_string()];
+    let mut wildcard_resolved = false;
+    for (idx, seg) in segs.iter().enumerate().skip(1) {
+        if seg.contains('*') {
+            let parent = Path::new(&cur);
+            if !parent.is_dir() {
+                return None;
+            }
+            let mut best: Option<(String, bool, u64, bool)> = None;
+            if let Ok(rd) = fs::read_dir(parent) {
+                for ent in rd.flatten().take(256) {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if !wildcard_match(&name, seg) {
+                        continue;
+                    }
+                    let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let mtime = ent
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let has_next = if is_dir && idx + 1 < segs.len() && !segs[idx + 1].contains('*') {
+                        ent.path().join(segs[idx + 1]).exists()
+                    } else {
+                        false
+                    };
+                    let better = match &best {
+                        None => true,
+                        Some((_, bd, bm, bn)) => {
+                            (is_dir && !*bd)
+                                || (is_dir == *bd
+                                    && ((has_next && !*bn)
+                                        || (has_next == *bn && mtime > *bm)))
+                        }
+                    };
+                    if better {
+                        best = Some((name, is_dir, mtime, has_next));
+                    }
+                }
+            }
+            let (name, _, _, _) = best?;
+            cur.push_str(&name);
+            concrete_segs.push(name);
+            wildcard_resolved = true;
+        } else {
+            cur.push_str(seg);
+            concrete_segs.push(seg.to_string());
+        }
+        if idx + 1 < segs.len() {
+            cur.push('\\');
+        }
+    }
+    let _ = wildcard_resolved;
+    let concrete = concrete_segs.join("\\");
+    if concrete.len() < 3 || concrete.as_bytes().get(1) != Some(&b':') {
+        return None;
     }
     if concrete.len() <= 3 {
         return None;
@@ -2695,12 +2826,21 @@ fn predicted_save_candidate(raw: &str, game_dir: &str) -> Option<String> {
 }
 
 fn pick_predicted_save_candidate(paths: &[String], game_dir: &str) -> String {
-    for raw in paths {
+    // 多个候选都不存在时优先选择看起来像真正存档目录的模板（避开 config / settings / logs 等）
+    let mut best: Option<(String, i32, usize)> = None;
+    for (order, raw) in paths.iter().enumerate() {
         if let Some(p) = predicted_save_candidate(raw, game_dir) {
-            return p;
+            let score = template_text_score(raw);
+            let take = match &best {
+                None => true,
+                Some((_, bs, bo)) => score > *bs || (score == *bs && order < *bo),
+            };
+            if take {
+                best = Some((p, score, order));
+            }
         }
     }
-    String::new()
+    best.map(|(p, ..)| p).unwrap_or_default()
 }
 
 fn parse_ai_json(text: &str) -> Result<Value, String> {
@@ -2804,12 +2944,32 @@ pub fn recognize_and_configure(
     game_dir: &str,
     user_name: &str,
 ) -> Result<AiSaveResult, String> {
+    recognize_and_configure_ex(cfg, game_dir, user_name, "")
+}
+
+/// 与 `recognize_and_configure` 相同，但允许传入已保存条目的 AppID / 游戏名：
+/// 编辑已有游戏重新识别时，即使安装目录里没有 steam_appid.txt / 清单，也能用已知 AppID 与游戏名精确命中社区存档库。
+pub fn recognize_and_configure_ex(
+    cfg: &AiConfig,
+    game_dir: &str,
+    user_name: &str,
+    known_appid: &str,
+) -> Result<AiSaveResult, String> {
     if !cfg.is_configured() {
         return Err(cfg.missing_hint());
     }
-    let info = inspect_game_folder(game_dir)?;
+    let mut info = inspect_game_folder(game_dir)?;
+    let known_aid = sync::sanitize_appid(known_appid);
+    if info.steam_appid.trim().is_empty() && !known_aid.is_empty() {
+        info.steam_appid = known_aid;
+    }
     let mut lookup_names: Vec<String> = Vec::new();
-    for n in [&info.steam_title, &info.derived_name, &info.folder_name] {
+    for n in [
+        info.steam_title.as_str(),
+        info.derived_name.as_str(),
+        info.folder_name.as_str(),
+        user_name.trim(),
+    ] {
         let t = n.trim();
         if !t.is_empty() && !lookup_names.iter().any(|x| x.eq_ignore_ascii_case(t)) {
             lookup_names.push(t.to_string());

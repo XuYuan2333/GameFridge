@@ -139,6 +139,73 @@ fn infer_platform(appid: &str, install_dir: &str) -> String {
     }
 }
 
+/// 在本机已安装游戏库里为存档条目找同名 / 同 AppID 的游戏：AppID 精确优先，其次规范化标题，最后唯一的包含匹配。
+fn find_library_match<'a>(
+    games: &'a [crate::gamelib::GameInstall],
+    name: &str,
+    appid: &str,
+) -> Option<&'a crate::gamelib::GameInstall> {
+    let aid = sync::sanitize_appid(appid);
+    if !aid.is_empty() {
+        if let Some(g) = games
+            .iter()
+            .find(|g| g.platform == "Steam" && sync::sanitize_appid(&g.id) == aid)
+        {
+            return Some(g);
+        }
+    }
+    let nk = title_key(name);
+    if nk.is_empty() {
+        return None;
+    }
+    if let Some(g) = games.iter().find(|g| title_key(&g.name) == nk) {
+        return Some(g);
+    }
+    let loose: Vec<&crate::gamelib::GameInstall> = games
+        .iter()
+        .filter(|g| {
+            let gk = title_key(&g.name);
+            gk.len() >= 4 && nk.len() >= 4 && (gk.contains(&nk) || nk.contains(&gk))
+        })
+        .collect();
+    if loose.len() == 1 {
+        Some(loose[0])
+    } else {
+        None
+    }
+}
+
+fn lookup_installed_game(name: &str, appid: &str) -> Option<crate::gamelib::GameInstall> {
+    let lib = crate::gamelib::scan_library();
+    find_library_match(&lib.games, name, appid).cloned()
+}
+
+/// 把本机游戏库匹配到的安装目录 / 平台 / AppID 回填进条目；返回是否有改动。
+/// 安装目录为空、或已保存目录在当前磁盘上不存在时都会用游戏库路径修复。
+fn apply_install_from_game(e: &mut SaveEntry, g: &crate::gamelib::GameInstall) -> bool {
+    let mut changed = false;
+    let dir = sync::normalize_win_path(&g.install_dir);
+    let current_missing =
+        e.install_dir.trim().is_empty() || !std::path::Path::new(&e.install_dir).exists();
+    if current_missing && !dir.is_empty() && !e.install_dir.eq_ignore_ascii_case(&dir) {
+        e.install_dir = dir;
+        changed = true;
+    }
+    let plat = g.platform.trim();
+    if !plat.is_empty() && e.platform.trim() != plat {
+        e.platform = plat.to_string();
+        changed = true;
+    }
+    if e.appid.trim().is_empty() && g.platform == "Steam" {
+        let id = sync::sanitize_appid(&g.id);
+        if !id.is_empty() {
+            e.appid = id;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn cover_key(appid: &str, name: &str) -> String {
     let a = sync::sanitize_appid(appid);
     if a.is_empty() {
@@ -178,6 +245,10 @@ pub(crate) enum SaveAutoMsg {
         name: String,
         result: Result<Option<crate::cloud::CloudCompare>, String>,
         auth: crate::cloud::CloudAuth,
+    },
+    /// 游戏库条目元数据后台回填完成（从已安装游戏库补齐安装目录 / 平台 / AppID）
+    MetaDone {
+        changed: bool,
     },
 }
 
@@ -720,15 +791,34 @@ impl App {
         if m.ai_busy {
             return;
         }
-        let game_dir = sync::normalize_win_path(m.game_dir.trim());
+        let mut game_dir = sync::normalize_win_path(m.game_dir.trim());
+        // 编辑旧条目时游戏目录可能没保存：先按 AppID / 游戏名从本机已安装游戏库找回安装目录
+        if game_dir.is_empty() || !std::path::Path::new(&game_dir).is_dir() {
+            let name_now = m.name.clone();
+            let appid_now = m.appid.clone().unwrap_or_default();
+            if let Some(g) = lookup_installed_game(&name_now, &appid_now) {
+                let dir = sync::normalize_win_path(&g.install_dir);
+                if !dir.is_empty() && std::path::Path::new(&dir).is_dir() {
+                    m.game_dir = dir.clone();
+                    game_dir = dir;
+                    if m.appid.as_deref().unwrap_or("").trim().is_empty() && g.platform == "Steam" {
+                        let id = sync::sanitize_appid(&g.id);
+                        if !id.is_empty() {
+                            m.appid = Some(id);
+                        }
+                    }
+                    m.error = None;
+                }
+            }
+        }
         if game_dir.is_empty() {
-            m.error = Some("请先选择游戏安装文件夹".into());
+            m.error = Some("请先选择游戏安装文件夹，或点「选择」定位已安装游戏".into());
             m.ai_note.clear();
             ctx.request_repaint();
             return;
         }
         if !std::path::Path::new(&game_dir).is_dir() {
-            m.error = Some("游戏安装文件夹不存在，请重新选择".into());
+            m.error = Some("游戏安装文件夹不存在，请重新选择后再识别".into());
             m.ai_note.clear();
             ctx.request_repaint();
             return;
@@ -748,6 +838,7 @@ impl App {
             return;
         }
         let name_hint = m.name.trim().to_string();
+        let appid_hint = m.appid.clone().unwrap_or_default();
         let gen = m.gen;
         m.ai_busy = true;
         m.error = None;
@@ -755,7 +846,7 @@ impl App {
         m.delete_armed = false;
         self.spawn_save_job(ctx, move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::ai::recognize_and_configure(&cfg, &game_dir, &name_hint)
+                crate::ai::recognize_and_configure_ex(&cfg, &game_dir, &name_hint, &appid_hint)
             }))
             .unwrap_or_else(|_| Err("AI 识别过程异常中断，请重试或手动填写".to_string()));
             SaveBgMsg::Ai { gen, result }
@@ -1033,8 +1124,12 @@ impl App {
                                 } else {
                                     "AI 推荐存档位置（保存时自动创建文件夹）".into()
                                 };
-                            } else if m.path.trim().is_empty() {
-                                m.path_note = "AI 未给出存档位置，请手动选择存档文件夹".into();
+                            } else {
+                                m.path_note = if m.path.trim().is_empty() {
+                                    "AI 未给出存档位置，请手动选择存档文件夹".into()
+                                } else {
+                                    "AI 未给出新的存档位置，已保留原路径".into()
+                                };
                             }
                             m.error = None;
                             if !r.appid.trim().is_empty() {
@@ -1210,6 +1305,47 @@ impl App {
         }
     }
 
+    /// 旧版本条目（v0.34 及以前）没有保存安装目录 / 平台；进入游戏库时后台扫描本机已安装游戏库并回填，
+    /// 按 AppID / 游戏名匹配，写回 saves.json。只补齐缺失信息，不覆盖已有的有效路径。
+    fn ensure_save_metadata(&mut self, ctx: &Context, entries: &[SaveEntry]) {
+        if self.save_meta_backfill || self.save_meta_backfill_tried || entries.is_empty() {
+            return;
+        }
+        self.save_meta_backfill_tried = true;
+        let need = entries.iter().any(|e| {
+            e.install_dir.trim().is_empty()
+                || !std::path::Path::new(&e.install_dir).exists()
+                || e.platform.trim().is_empty()
+        });
+        if !need {
+            return;
+        }
+        self.save_meta_backfill = true;
+        let store = self.save_store.clone();
+        let tx = self.save_auto_tx.clone();
+        let ctx2 = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("gt-save-meta".into())
+            .spawn(move || {
+                let lib = crate::gamelib::scan_library();
+                let mut changed = false;
+                if let Ok(mut st) = store.lock() {
+                    for e in st.entries.iter_mut() {
+                        if let Some(g) = find_library_match(&lib.games, &e.name, &e.appid) {
+                            if apply_install_from_game(e, g) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        st.save();
+                    }
+                }
+                let _ = tx.send(SaveAutoMsg::MetaDone { changed });
+                ctx2.request_repaint();
+            });
+    }
+
     /// 云同步成功后记录该游戏的最近同步时间与类型（仅本地展示元数据，不改动云同步协议）。
     fn mark_save_synced(&mut self, idx: usize, name: &str, kind: &str) {
         let ts = now_unix_ms();
@@ -1243,6 +1379,13 @@ impl App {
     pub(super) fn poll_save_auto(&mut self, ctx: &Context) {
         while let Ok(msg) = self.save_auto_rx.try_recv() {
             match msg {
+                SaveAutoMsg::MetaDone { changed } => {
+                    self.save_meta_backfill = false;
+                    if changed {
+                        self.save_ui.detail_info_key.clear();
+                    }
+                    ctx.request_repaint();
+                }
                 SaveAutoMsg::Cover {
                     appid,
                     name,
@@ -1951,9 +2094,55 @@ impl App {
             .lock()
             .ok()
             .and_then(|s| s.entries.get(idx).cloned());
-        let Some(e) = entry else { return };
+        let Some(mut e) = entry else { return };
         self.native_input.blur();
         self.save_ui.detail_delete_armed = false;
+        // 旧条目可能没有保存游戏目录 / 平台 / AppID：打开编辑时先按 AppID / 游戏名从本机游戏库补全并持久化
+        let dir_missing = e.install_dir.trim().is_empty()
+            || !std::path::Path::new(&e.install_dir).exists();
+        if dir_missing || e.platform.trim().is_empty() {
+            if let Some(g) = lookup_installed_game(&e.name, &e.appid) {
+                if apply_install_from_game(&mut e, &g) {
+                    let key = norm_name(&e.name);
+                    let patch = (
+                        e.install_dir.clone(),
+                        e.platform.clone(),
+                        e.appid.clone(),
+                    );
+                    if let Ok(mut st) = self.save_store.lock() {
+                        if let Some(it) = st
+                            .entries
+                            .iter_mut()
+                            .find(|it| norm_name(&it.name) == key)
+                        {
+                            it.install_dir = patch.0;
+                            it.platform = patch.1;
+                            it.appid = patch.2;
+                            st.save();
+                        }
+                    }
+                }
+            }
+        }
+        // 存档路径为空 / 文件夹不存在 / 文件夹为空（可能是之前预测错的位置）：进入编辑页时自动重新识别一次
+        let save_folder_empty = folder_summary(&e.path).1 == 0;
+        // 过宽路径（例如通配符被截断成 ...\userdata / steamapps / common）也视为疑似错误，自动重新识别
+        let pl = e.path.trim().trim_end_matches(['\\', '/']).to_lowercase();
+        let path_broad = pl.ends_with("\\userdata")
+            || pl.ends_with("\\steamapps")
+            || pl.ends_with("\\common")
+            || pl.ends_with("\\documents")
+            || pl.ends_with("\\saved games")
+            || pl.ends_with("\\appdata\\local")
+            || pl.ends_with("\\appdata\\roaming")
+            || pl.ends_with("\\appdata\\locallow")
+            || pl.ends_with(":\\steam");
+        let game_dir_ok = !e.install_dir.trim().is_empty()
+            && std::path::Path::new(&e.install_dir).is_dir();
+        let ai_ready = !self.settings.ai_base_url.trim().is_empty()
+            && !self.settings.ai_model.trim().is_empty()
+            && !self.settings.ai_api_key.trim().is_empty();
+        let auto_reidentify = (save_folder_empty || path_broad) && game_dir_ok && ai_ready;
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
         let gen = self.save_bg_seq;
         self.save_game_modal = Some(SaveGameModal {
@@ -1972,7 +2161,11 @@ impl App {
             name_edit_at: None,
             auto_done_for: title_key(&e.name),
             ai_busy: false,
-            ai_note: String::new(),
+            ai_note: if auto_reidentify {
+                "存档位置为空或不存在，正在自动重新识别…".into()
+            } else {
+                String::new()
+            },
             cover_busy: false,
             search_busy: false,
             path_note: String::new(),
@@ -1988,7 +2181,12 @@ impl App {
             library: None,
         });
         self.nav.reset_base();
-        self.nav.focus(ids::SAVE_EDIT_SAVE);
+        if auto_reidentify {
+            self.nav.focus(ids::SAVE_EDIT_AI);
+            self.launch_ai_job(ctx);
+        } else {
+            self.nav.focus(ids::SAVE_EDIT_SAVE);
+        }
         ctx.request_repaint();
     }
 
@@ -2068,8 +2266,8 @@ impl App {
         let cover = m.cover.trim().to_string();
         let new_appid = sync::sanitize_appid(m.appid.as_deref().unwrap_or(""));
         let install_dir = sync::normalize_win_path(&m.game_dir);
-        let has_install_dir = !install_dir.is_empty() && std::path::Path::new(&install_dir).is_dir();
-        let fallback_platform = infer_platform(&new_appid, if has_install_dir { &install_dir } else { "" });
+        // 游戏目录无论当前是否存在都原样保存（游戏可能暂时未安装 / 移动盘未插入），不再静默丢弃
+        let fallback_platform = infer_platform(&new_appid, &install_dir);
         let save_res: Result<(String, Vec<SaveEntry>), String> = (|| {
             let mut st = self.save_store.lock().map_err(|_| "存档数据忙".to_string())?;
             let edit_key = editing.as_deref().map(norm_name);
@@ -2101,9 +2299,7 @@ impl App {
                     e.kind = SaveKind::Folder;
                     e.cover = cover.clone();
                     e.appid = new_appid.clone();
-                    if has_install_dir {
-                        e.install_dir = install_dir.clone();
-                    }
+                    e.install_dir = install_dir.clone();
                     if !fallback_platform.is_empty() && (e.platform.trim().is_empty() || fallback_platform == "Steam") {
                         e.platform = fallback_platform.clone();
                     }
@@ -2120,7 +2316,7 @@ impl App {
                         cover: cover.clone(),
                         appid: new_appid.clone(),
                         platform: fallback_platform.clone(),
-                        install_dir: if has_install_dir { install_dir.clone() } else { String::new() },
+                        install_dir: install_dir.clone(),
                         added_at: now_unix_ms(),
                         last_sync_at: 0,
                         last_sync_kind: String::new(),
@@ -2136,7 +2332,7 @@ impl App {
                     cover: cover.clone(),
                     appid: new_appid.clone(),
                     platform: fallback_platform.clone(),
-                    install_dir: if has_install_dir { install_dir.clone() } else { String::new() },
+                    install_dir: install_dir.clone(),
                     added_at: now_unix_ms(),
                     last_sync_at: 0,
                     last_sync_kind: String::new(),
@@ -2370,6 +2566,7 @@ impl App {
         if self.save_game_modal.is_none() {
             self.ensure_save_covers(&ctx, &entries);
         }
+        self.ensure_save_metadata(&ctx, &entries);
         // 详情页绑定到真实条目（按规范化名称键），条目被改名/删除时自动返回游戏库列表
         let detail_idx = self
             .save_ui
@@ -3629,11 +3826,16 @@ impl App {
             status_col,
             w - 42.0,
         );
+        let hint_line = if e.install_dir.trim().is_empty() {
+            "尚未保存游戏目录 · 点右上角「编辑」可自动重新识别存档位置".to_string()
+        } else {
+            format!("游戏目录：{}", e.install_dir.trim())
+        };
         text_elided(
             &clipped,
             Pos2::new(local_card.left() + 14.0, local_card.top() + 95.0),
             Align2::LEFT_CENTER,
-            "需要改路径或换封面？点右上角「编辑」",
+            &hint_line,
             prop(8.6),
             TEXT3,
             w - 28.0,
@@ -4787,7 +4989,13 @@ impl App {
                     !ai_busy,
                     if ai_ready { BtnKind::Primary } else { BtnKind::Soft },
                     Some("cpu"),
-                    if ai_busy { "AI 识别中…" } else { "AI 识别并配置" },
+                    if ai_busy {
+                        if is_edit { "正在重新识别…" } else { "AI 识别中…" }
+                    } else if is_edit {
+                        "AI 重新识别存档位置"
+                    } else {
+                        "AI 识别并配置"
+                    },
                 ) {
                     clicks.push(ids::SAVE_EDIT_AI);
                 }

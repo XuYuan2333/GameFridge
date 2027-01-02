@@ -1,9 +1,9 @@
 {
-  "version": "0.35.0",
+  "version": "0.36.0",
   "asset": "GameToolbox.exe",
-  "sha256": "cc173cc294739ea7266a1417f33d4fdede4d1e32f5d0b5efb849e665c892a7b3",
-  "size": 5221376,
-  "tag": "v0.35.0",
-  "notes": "存档页全面重构为「游戏库」：游戏库首页支持原生搜索、筛选（全部/Steam/其他平台/已同步）、排序（名称/平台/最近加入）、2列16:9封面卡片与空库引导；点击卡片进入游戏详情页，展示大封面、平台/AppID/加入时间、本机存档路径与文件统计、最近云同步状态，并提供上传/拉取存档、编辑、打开安装目录与两步确认删除；上传/拉取存档逻辑保持不变。saves.json 新增可选元数据字段并兼容旧数据。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.35.0"
+  "sha256": "1568387102eca5a572f8b9cef7f969b84d0f0ec2d7b9b5d16f03b0b223423253",
+  "size": 5242880,
+  "tag": "v0.36.0",
+  "notes": "修复游戏目录不保存：编辑/添加保存时游戏安装目录一律写入 saves.json，旧条目进入游戏库后台按 AppID/游戏名从本机已安装游戏库回填安装目录、平台与 AppID，详情页显示游戏目录。编辑页支持「AI 重新识别存档位置」：存档路径为空、文件夹不存在/为空或路径过宽（userdata/steamapps/common 等）时打开编辑页自动重新识别，游戏目录缺失时自动从本机游戏库定位。修复带 * 通配符的存档模板被截断成 userdata 等过宽父目录的问题，多候选按路径语义/最近修改时间/文件数择优。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.36.0"
 }

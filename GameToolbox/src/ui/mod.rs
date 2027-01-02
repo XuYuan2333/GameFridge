@@ -589,6 +589,10 @@ pub struct App {
     pub cloud_pending_action: Option<save_page::SaveCloudAction>,
     pub save_cover_failed: std::collections::HashSet<String>,
     pub save_cover_inflight: std::collections::HashSet<String>,
+    /// 游戏库条目元数据（安装目录 / 平台 / AppID）后台回填进行中
+    pub save_meta_backfill: bool,
+    /// 本次会话已尝试过元数据后台回填（避免未匹配条目反复触发扫描）
+    pub save_meta_backfill_tried: bool,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
     pub native_input: native_input::NativeInput,
     /// AI 设置测试连接后台状态
@@ -785,6 +789,8 @@ impl App {
             cloud_pending_action: None,
             save_cover_failed: std::collections::HashSet::new(),
             save_cover_inflight: std::collections::HashSet::new(),
+            save_meta_backfill: false,
+            save_meta_backfill_tried: false,
             native_input: native_input::NativeInput::new(hwnd),
             ai_test_busy: false,
             ai_test_msg: None,
