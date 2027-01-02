@@ -271,7 +271,8 @@ pub(crate) fn norm_name(s: &str) -> String {
 }
 
 pub fn normalize_win_path(p: &str) -> String {
-    let mut s = p.trim().replace('/', "\\");
+    // 资源管理器「复制路径」可能带首尾引号，统一去掉；Windows 路径本身不允许引号
+    let mut s = p.trim().trim_matches('"').replace('/', "\\");
     if let Some(rest) = s.strip_prefix("\\\\?\\") {
         if rest.len() >= 3 && rest.as_bytes()[1] == b':' {
             s = rest.to_string();

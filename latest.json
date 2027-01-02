@@ -1,9 +1,9 @@
 {
-  "version": "0.36.0",
+  "version": "0.37.0",
   "asset": "GameToolbox.exe",
-  "sha256": "1568387102eca5a572f8b9cef7f969b84d0f0ec2d7b9b5d16f03b0b223423253",
-  "size": 5242880,
-  "tag": "v0.36.0",
-  "notes": "修复游戏目录不保存：编辑/添加保存时游戏安装目录一律写入 saves.json，旧条目进入游戏库后台按 AppID/游戏名从本机已安装游戏库回填安装目录、平台与 AppID，详情页显示游戏目录。编辑页支持「AI 重新识别存档位置」：存档路径为空、文件夹不存在/为空或路径过宽（userdata/steamapps/common 等）时打开编辑页自动重新识别，游戏目录缺失时自动从本机游戏库定位。修复带 * 通配符的存档模板被截断成 userdata 等过宽父目录的问题，多候选按路径语义/最近修改时间/文件数择优。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.36.0"
+  "sha256": "7ddfda7a61d35b8f3d9af5837d179745e1810a1f6e4d5b6ecde0033e79e9aed3",
+  "size": 5246464,
+  "tag": "v0.37.0",
+  "notes": "修复游戏目录保存：编辑已有游戏时选择/修改游戏安装文件夹会立即写回 saves.json，点击 AI 重新识别前也会先落盘，保存时即使存档文件夹路径无效也会单独保存游戏目录并在提示中说明；旧条目回填只补全从未保存过游戏目录的条目，绝不覆盖用户已保存路径；匹配收紧为 AppID 精确或标题精确（含括号前主标题），去除宽松包含匹配避免回填错游戏；路径规范化去掉首尾引号。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.37.0"
 }

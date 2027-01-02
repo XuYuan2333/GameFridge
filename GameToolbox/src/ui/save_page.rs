@@ -161,18 +161,22 @@ fn find_library_match<'a>(
     if let Some(g) = games.iter().find(|g| title_key(&g.name) == nk) {
         return Some(g);
     }
-    let loose: Vec<&crate::gamelib::GameInstall> = games
-        .iter()
-        .filter(|g| {
-            let gk = title_key(&g.name);
-            gk.len() >= 4 && nk.len() >= 4 && (gk.contains(&nk) || nk.contains(&gk))
-        })
-        .collect();
-    if loose.len() == 1 {
-        Some(loose[0])
-    } else {
-        None
+    // 允许「英文名（中文名）」这类双语标题：取括号前主标题再精确匹配；不做宽松的包含匹配，避免回填到别的游戏目录
+    let main_name = |s: &str| -> String {
+        let head = s
+            .split(['(', '（', '['])
+            .next()
+            .unwrap_or(s)
+            .trim();
+        title_key(head)
+    };
+    let nm = main_name(name);
+    if nm.len() >= 3 {
+        if let Some(g) = games.iter().find(|g| main_name(&g.name) == nm) {
+            return Some(g);
+        }
     }
+    None
 }
 
 fn lookup_installed_game(name: &str, appid: &str) -> Option<crate::gamelib::GameInstall> {
@@ -181,13 +185,11 @@ fn lookup_installed_game(name: &str, appid: &str) -> Option<crate::gamelib::Game
 }
 
 /// 把本机游戏库匹配到的安装目录 / 平台 / AppID 回填进条目；返回是否有改动。
-/// 安装目录为空、或已保存目录在当前磁盘上不存在时都会用游戏库路径修复。
+/// 只在条目「没有保存过游戏目录」时补全安装目录，绝不覆盖用户已保存的路径（即使该路径当前不存在）。
 fn apply_install_from_game(e: &mut SaveEntry, g: &crate::gamelib::GameInstall) -> bool {
     let mut changed = false;
     let dir = sync::normalize_win_path(&g.install_dir);
-    let current_missing =
-        e.install_dir.trim().is_empty() || !std::path::Path::new(&e.install_dir).exists();
-    if current_missing && !dir.is_empty() && !e.install_dir.eq_ignore_ascii_case(&dir) {
+    if e.install_dir.trim().is_empty() && !dir.is_empty() {
         e.install_dir = dir;
         changed = true;
     }
@@ -839,6 +841,9 @@ impl App {
         }
         let name_hint = m.name.trim().to_string();
         let appid_hint = m.appid.clone().unwrap_or_default();
+        let game_dir_persist = m.game_dir.clone();
+        self.persist_edit_game_dir(&game_dir_persist, ctx);
+        let Some(m) = self.save_game_modal.as_mut() else { return };
         let gen = m.gen;
         m.ai_busy = true;
         m.error = None;
@@ -2190,6 +2195,51 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 编辑已有游戏时，把游戏安装目录 / 平台立即写回 saves.json（即使稍后保存存档路径失败或直接取消，游戏目录也不会丢）。
+    fn persist_edit_game_dir(&mut self, dir_text: &str, ctx: &Context) {
+        let Some(editing) = self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.editing.clone())
+        else {
+            return;
+        };
+        let dir = sync::normalize_win_path(dir_text);
+        let appid = self
+            .save_game_modal
+            .as_ref()
+            .and_then(|m| m.appid.clone())
+            .unwrap_or_default();
+        let plat_fallback = infer_platform(&appid, &dir);
+        let mut changed = false;
+        if let Ok(mut st) = self.save_store.lock() {
+            if let Some(e) = st
+                .entries
+                .iter_mut()
+                .find(|e| norm_name(&e.name) == norm_name(&editing))
+            {
+                if e.install_dir != dir {
+                    e.install_dir = dir;
+                    changed = true;
+                }
+                if !plat_fallback.is_empty()
+                    && (e.platform.trim().is_empty() || plat_fallback == "Steam")
+                    && e.platform != plat_fallback
+                {
+                    e.platform = plat_fallback;
+                    changed = true;
+                }
+                if changed {
+                    st.save();
+                }
+            }
+        }
+        if changed {
+            self.save_ui.detail_info_key.clear();
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn close_save_game_modal(&mut self, ctx: &Context) {
         self.save_preview_tex.clear();
         self.native_input.blur();
@@ -2255,8 +2305,18 @@ impl App {
         let path = match sync::ensure_save_folder(&m.path) {
             Ok(p) => p,
             Err(e) => {
+                // 编辑已有游戏：即使存档文件夹路径无效导致保存失败，也先把游戏安装目录写回，避免连游戏目录一起丢
+                let editing_name = m.editing.clone();
+                let dir_now = m.game_dir.clone();
+                if editing_name.is_some() {
+                    self.persist_edit_game_dir(&dir_now, ctx);
+                }
                 if let Some(m) = self.save_game_modal.as_mut() {
-                    m.error = Some(e);
+                    m.error = Some(if editing_name.is_some() {
+                        format!("存档文件夹无效（{e}）；游戏目录已单独保存")
+                    } else {
+                        e
+                    });
                 }
                 ctx.request_repaint();
                 return;
@@ -2361,7 +2421,12 @@ impl App {
                     }
                 }
                 self.close_save_game_modal(ctx);
-                self.toast("存档已保存", false);
+                let msg = if install_dir.trim().is_empty() {
+                    "存档已保存".to_string()
+                } else {
+                    "存档已保存，游戏目录已记录".to_string()
+                };
+                self.toast(msg, false);
             }
             Err(e) => {
                 if let Some(m) = self.save_game_modal.as_mut() {
@@ -2441,10 +2506,15 @@ impl App {
                 if let Some(p) = self.pick_folder_guarded() {
                     let norm = sync::normalize_win_path(&p);
                     if let Some(m) = self.save_game_modal.as_mut() {
-                        m.game_dir = norm;
+                        m.game_dir = norm.clone();
                         m.error = None;
-                        m.ai_note = "已选择游戏安装文件夹，可点击「AI 识别并配置」".into();
+                        m.ai_note = if m.editing.is_some() {
+                            "已更新游戏安装文件夹并保存，可点击「AI 重新识别存档位置」".into()
+                        } else {
+                            "已选择游戏安装文件夹，可点击「AI 识别并配置」".into()
+                        };
                     }
+                    self.persist_edit_game_dir(&norm, ctx);
                 }
                 ctx.request_repaint();
             }
