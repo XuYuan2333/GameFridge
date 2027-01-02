@@ -787,14 +787,15 @@ impl App {
             });
     }
 
-    /// AI 自动配置：后台线程分析游戏安装文件夹 → 联网搜索文档 → 调模型 → 本机展开校验 → 下载封面。
+    /// 重新识别存档位置：优先直接查询 Ludusavi / PCGamingWiki 社区存档库（无需 AI 模型），
+    /// 社区库未收录或暂不可用时再用已配置的 AI 模型兜底（分析游戏目录 + 联网搜索）。
     fn launch_ai_job(&mut self, ctx: &Context) {
         let Some(m) = self.save_game_modal.as_mut() else { return };
         if m.ai_busy {
             return;
         }
         let mut game_dir = sync::normalize_win_path(m.game_dir.trim());
-        // 编辑旧条目时游戏目录可能没保存：先按 AppID / 游戏名从本机已安装游戏库找回安装目录
+        // 游戏安装目录缺失 / 失效：先按 AppID / 游戏名从本机已安装游戏库找回
         if game_dir.is_empty() || !std::path::Path::new(&game_dir).is_dir() {
             let name_now = m.name.clone();
             let appid_now = m.appid.clone().unwrap_or_default();
@@ -813,47 +814,74 @@ impl App {
                 }
             }
         }
-        if game_dir.is_empty() {
-            m.error = Some("请先选择游戏安装文件夹，或点「选择」定位已安装游戏".into());
+        let name_hint = m.name.trim().to_string();
+        let dir_ok = !game_dir.is_empty() && std::path::Path::new(&game_dir).is_dir();
+        if name_hint.is_empty() && !dir_ok {
+            m.error = Some("请先填写游戏名称，或点「选择」指定游戏安装文件夹".into());
             m.ai_note.clear();
             ctx.request_repaint();
             return;
         }
-        if !std::path::Path::new(&game_dir).is_dir() {
-            m.error = Some("游戏安装文件夹不存在，请重新选择后再识别".into());
-            m.ai_note.clear();
-            ctx.request_repaint();
-            return;
-        }
+        let appid_hint = m.appid.clone().unwrap_or_default();
+        let game_dir_persist = m.game_dir.clone();
+        self.persist_edit_game_dir(&game_dir_persist, ctx);
         let cfg = crate::ai::AiConfig::new(
             &self.settings.ai_base_url,
             &self.settings.ai_model,
             &self.settings.ai_api_key,
         );
-        if !cfg.is_configured() {
-            let hint = cfg.missing_hint();
-            if let Some(m) = self.save_game_modal.as_mut() {
-                m.error = Some(hint);
-                m.ai_note.clear();
-            }
-            ctx.request_repaint();
-            return;
-        }
-        let name_hint = m.name.trim().to_string();
-        let appid_hint = m.appid.clone().unwrap_or_default();
-        let game_dir_persist = m.game_dir.clone();
-        self.persist_edit_game_dir(&game_dir_persist, ctx);
+        let cfg_ok = cfg.is_configured();
         let Some(m) = self.save_game_modal.as_mut() else { return };
         let gen = m.gen;
         m.ai_busy = true;
         m.error = None;
-        m.ai_note = "正在分析游戏文件夹并联网搜索存档位置…".into();
+        m.ai_note = "正在查询社区存档库（Ludusavi / PCGamingWiki，首次使用需下载约 18MB）…".into();
         m.delete_armed = false;
         self.spawn_save_job(ctx, move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::ai::recognize_and_configure_ex(&cfg, &game_dir, &name_hint, &appid_hint)
+                // 1) 直接查社区存档数据库（Ludusavi Manifest，数据来自 PCGamingWiki），不依赖 AI 模型
+                if let Some(d) = crate::ai::lookup_save_database(
+                    &name_hint,
+                    &appid_hint,
+                    if dir_ok { &game_dir } else { "" },
+                ) {
+                    let known_name = if !name_hint.trim().is_empty() {
+                        name_hint.trim().to_string()
+                    } else {
+                        d.game_name.clone()
+                    };
+                    let known_appid = if !appid_hint.trim().is_empty() {
+                        sync::sanitize_appid(&appid_hint)
+                    } else {
+                        d.appid.clone()
+                    };
+                    return Ok(crate::ai::AiSaveResult {
+                        game_name: known_name,
+                        appid: known_appid,
+                        path: d.path,
+                        path_exists: d.path_exists,
+                        cover: String::new(),
+                        tokens: Vec::new(),
+                        notes: String::new(),
+                        search_used: false,
+                        community_used: true,
+                        sources: vec!["Ludusavi Manifest（PCGamingWiki）".into()],
+                        install_dir: d.install_dir,
+                        direct_db: true,
+                    });
+                }
+                // 2) 社区库没有收录 / 暂不可用：已配置 AI 模型时兜底识别
+                if cfg_ok && dir_ok {
+                    crate::ai::recognize_and_configure_ex(&cfg, &game_dir, &name_hint, &appid_hint)
+                } else if !dir_ok {
+                    Err("社区存档库（Ludusavi / PCGamingWiki）未收录或暂不可用；请点「选择」指定游戏安装文件夹后再试，或手动填写存档文件夹".to_string())
+                } else if !cfg_ok {
+                    Err("社区存档库（Ludusavi / PCGamingWiki）未收录该游戏；可在设置页配置 AI 模型后再识别，或手动选择存档文件夹".to_string())
+                } else {
+                    Err("未能识别存档位置，请手动选择存档文件夹".to_string())
+                }
             }))
-            .unwrap_or_else(|_| Err("AI 识别过程异常中断，请重试或手动填写".to_string()));
+            .unwrap_or_else(|_| Err("识别过程异常中断，请重试或手动填写".to_string()));
             SaveBgMsg::Ai { gen, result }
         });
         ctx.request_repaint();
@@ -1122,10 +1150,27 @@ impl App {
                             if !r.game_name.trim().is_empty() {
                                 m.name = r.game_name.clone();
                             }
+                            if !r.install_dir.trim().is_empty()
+                                && (m.game_dir.trim().is_empty()
+                                    || !std::path::Path::new(m.game_dir.trim()).exists())
+                            {
+                                m.game_dir = sync::normalize_win_path(&r.install_dir);
+                                if m.appid.as_deref().unwrap_or("").trim().is_empty()
+                                    && !r.appid.trim().is_empty()
+                                {
+                                    m.appid = Some(r.appid.clone());
+                                }
+                            }
                             if !r.path.trim().is_empty() {
                                 m.path = r.path.clone();
                                 m.path_note = if r.path_exists {
-                                    "已由 AI 自动配置存档文件夹".into()
+                                    if r.direct_db {
+                                        "已由社区存档库匹配本机存档文件夹".into()
+                                    } else {
+                                        "已由 AI 自动配置存档文件夹".into()
+                                    }
+                                } else if r.direct_db {
+                                    "社区存档库推荐位置（保存时自动创建文件夹）".into()
                                 } else {
                                     "AI 推荐存档位置（保存时自动创建文件夹）".into()
                                 };
@@ -1160,7 +1205,21 @@ impl App {
                             m.auto_done_for = title_key(&m.name);
                             m.name_edit_at = None;
                             let has_cover = !r.cover.trim().is_empty();
-                            let mut note = match (has_cover, r.path.trim().is_empty(), r.path_exists) {
+                            let mut note = if r.direct_db {
+                                let mut n = format!("已从社区存档库（Ludusavi）直接匹配「{}」", m.name);
+                                if r.path.trim().is_empty() {
+                                    n.push_str("；未得到可用存档路径，请手动选择存档文件夹");
+                                } else if r.path_exists {
+                                    n.push_str("：本机已存在该存档文件夹");
+                                } else {
+                                    n.push_str("：已填入推荐存档位置（保存时自动创建）");
+                                }
+                                if !has_cover && m.cover.trim().is_empty() {
+                                    n.push_str("；封面待自动刮削");
+                                }
+                                n
+                            } else {
+                            let mut n = match (has_cover, r.path.trim().is_empty(), r.path_exists) {
                                 (true, true, _) => {
                                     format!("AI 已识别「{}」并填好名称与封面；存档位置请手动选择", m.name)
                                 }
@@ -1181,12 +1240,19 @@ impl App {
                                 }
                             };
                             if !r.search_used && !r.community_used {
-                                note.push_str("（未获取到网页搜索）");
+                                n.push_str("（未获取到网页搜索）");
                             } else if r.community_used {
-                                note.push_str("（已匹配社区存档库）");
+                                n.push_str("（已匹配社区存档库）");
                             }
+                            n
+                            };
                             m.ai_note = note;
                             m.delete_armed = false;
+                            // 社区库直接命中时不下载封面：若当前没有封面，触发原有 800ms 自动刮削逻辑补封面
+                            if r.cover.trim().is_empty() && m.cover.trim().is_empty() {
+                                m.auto_done_for.clear();
+                                m.name_edit_at = Some(Instant::now());
+                            }
                         }
                         Err(e) => {
                             m.ai_note.clear();
@@ -1308,6 +1374,21 @@ impl App {
                 }
             });
         }
+    }
+
+    /// 进入游戏库时后台预取社区存档数据库（Ludusavi Manifest，约 18MB），之后点击识别无需等待下载。
+    fn ensure_save_db_prefetch(&mut self, ctx: &Context) {
+        if self.save_db_prefetch {
+            return;
+        }
+        self.save_db_prefetch = true;
+        let ctx2 = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("gt-save-db".into())
+            .spawn(move || {
+                crate::ai::prefetch_save_database();
+                ctx2.request_repaint();
+            });
     }
 
     /// 旧版本条目（v0.34 及以前）没有保存安装目录 / 平台；进入游戏库时后台扫描本机已安装游戏库并回填，
@@ -1829,7 +1910,7 @@ impl App {
             m.cover = String::new();
             m.error = None;
             m.ai_busy = false;
-            m.ai_note = "已从游戏库带入安装目录，可点击「AI 识别并配置」或手动选择存档文件夹".into();
+            m.ai_note = "已从游戏库带入安装目录，可点击「自动识别并配置」或手动选择存档文件夹".into();
             m.cover_busy = false;
             m.search_busy = false;
             m.path_note.clear();
@@ -2509,9 +2590,9 @@ impl App {
                         m.game_dir = norm.clone();
                         m.error = None;
                         m.ai_note = if m.editing.is_some() {
-                            "已更新游戏安装文件夹并保存，可点击「AI 重新识别存档位置」".into()
+                            "已更新游戏安装文件夹并保存，可点击「重新识别存档位置」".into()
                         } else {
-                            "已选择游戏安装文件夹，可点击「AI 识别并配置」".into()
+                            "已选择游戏安装文件夹，可点击「自动识别并配置」".into()
                         };
                     }
                     self.persist_edit_game_dir(&norm, ctx);
@@ -2637,6 +2718,7 @@ impl App {
             self.ensure_save_covers(&ctx, &entries);
         }
         self.ensure_save_metadata(&ctx, &entries);
+        self.ensure_save_db_prefetch(&ctx);
         // 详情页绑定到真实条目（按规范化名称键），条目被改名/删除时自动返回游戏库列表
         let detail_idx = self
             .save_ui
@@ -5060,11 +5142,11 @@ impl App {
                     if ai_ready { BtnKind::Primary } else { BtnKind::Soft },
                     Some("cpu"),
                     if ai_busy {
-                        if is_edit { "正在重新识别…" } else { "AI 识别中…" }
+                        if is_edit { "正在重新识别…" } else { "正在识别…" }
                     } else if is_edit {
-                        "AI 重新识别存档位置"
+                        "重新识别存档位置"
                     } else {
-                        "AI 识别并配置"
+                        "自动识别并配置"
                     },
                 ) {
                     clicks.push(ids::SAVE_EDIT_AI);
@@ -5090,7 +5172,10 @@ impl App {
                 } else if !ai_note.is_empty() {
                     let col = if ai_busy {
                         BLUE
-                    } else if ai_note.starts_with("AI 已识别") || ai_note.starts_with("已选择游戏") {
+                    } else if ai_note.starts_with("AI 已识别")
+                        || ai_note.starts_with("已选择游戏")
+                        || ai_note.starts_with("已从社区存档库")
+                    {
                         GREEN
                     } else {
                         TEXT2

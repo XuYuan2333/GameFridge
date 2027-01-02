@@ -1435,12 +1435,16 @@ fn search_from_queries(queries: &[String]) -> (String, Vec<String>, bool) {
 // 覆盖 Steam AppID、别名、Windows/macOS/Linux 条件与存档文件路径模板。
 // 这里用流式逐行解析，只保留当前目标游戏的条目，避免把 18MB YAML 整体读进内存。
 
-const LUDUSAVI_MANIFEST_URLS: [&str; 3] = [
+const LUDUSAVI_MANIFEST_URLS: [&str; 5] = [
     "https://gh-proxy.com/https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
     "https://gh-proxy.org/https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
+    "https://ghproxy.net/https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
+    "https://fastly.jsdelivr.net/gh/mtkennerly/ludusavi-manifest@data/data/manifest.yaml",
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/data/data/manifest.yaml",
 ];
-const LUDUSAVI_CACHE_MAX_AGE_SECS: u64 = 14 * 24 * 3600;
+const LUDUSAVI_CACHE_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
+/// 所有镜像都下载失败后的冷却时间：避免每次点击识别都卡在下载上（期间仍可使用已有旧缓存）
+const LUDUSAVI_DOWNLOAD_FAIL_COOLDOWN_SECS: u64 = 300;
 const LUDUSAVI_MANIFEST_MAX_BYTES: u64 = 26 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
@@ -1846,11 +1850,33 @@ fn ludusavi_cache_is_fresh(path: &Path) -> bool {
     }
 }
 
+/// 后台预取社区存档数据库（进入游戏库时调用一次，之后的识别无需等待下载）。
+pub fn prefetch_save_database() {
+    let _ = ludusavi_ensure_manifest();
+}
+
 /// 返回本地缓存的 Ludusavi 主清单路径；缓存过期或不存在时尝试从镜像下载，失败保留旧缓存。
 fn ludusavi_ensure_manifest() -> Option<PathBuf> {
+    static LAST_FAIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> = std::sync::OnceLock::new();
+    static ENSURE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = ENSURE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok();
     let path = ludusavi_cache_path();
     if ludusavi_cache_is_fresh(&path) {
         return Some(path);
+    }
+    // 最近一次下载全部失败：短时间内直接返回旧缓存（或 None），不再重复等待网络超时
+    if let Some(t) = LAST_FAIL
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+    {
+        if t.elapsed().as_secs() < LUDUSAVI_DOWNLOAD_FAIL_COOLDOWN_SECS {
+            return if path.is_file() { Some(path) } else { None };
+        }
     }
     let dir = path.parent()?.to_path_buf();
     let _ = fs::create_dir_all(&dir);
@@ -1861,7 +1887,7 @@ fn ludusavi_ensure_manifest() -> Option<PathBuf> {
             url,
             &tmp.to_string_lossy(),
             LUDUSAVI_MANIFEST_MAX_BYTES,
-            18000,
+            20000,
         )
         .ok()
         .filter(|sz| *sz >= 1_000_000);
@@ -1883,6 +1909,12 @@ fn ludusavi_ensure_manifest() -> Option<PathBuf> {
             }
         }
         let _ = fs::remove_file(&tmp);
+    }
+    if let Ok(mut g) = LAST_FAIL
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *g = Some(std::time::Instant::now());
     }
     if path.is_file() {
         Some(path)
@@ -1947,8 +1979,12 @@ fn ludusavi_path_to_folder_template(raw: &str, game_dir: &str, appid: &str) -> O
     } else if let Some((parent, _)) = norm_game.rsplit_once('\\') {
         parent.to_string()
     } else {
-        return None;
+        String::new()
     };
+    // 不知道游戏安装目录时仍允许查询使用标准用户目录（AppData / Documents 等）的条目；<root> 无法解析则跳过
+    if root_repl.is_empty() && s.to_ascii_lowercase().contains("<root>") {
+        return None;
+    }
     let pairs: Vec<(&str, String)> = vec![
         ("<winLocalAppDataLow>", "%USERPROFILE%\\AppData\\LocalLow".to_string()),
         ("<winLocalAppData>", "%LOCALAPPDATA%".to_string()),
@@ -2918,6 +2954,186 @@ fn build_prompt(
     )
 }
 
+/// 直接查询社区存档数据库（Ludusavi Manifest / PCGamingWiki）的结果，不依赖 AI 模型。
+#[derive(Clone, Debug, Default)]
+pub struct DirectSaveLookup {
+    pub game_name: String,
+    pub appid: String,
+    /// 从本机已安装游戏库找回 / 调用方传入的有效安装目录（空 = 当前不可用）
+    pub install_dir: String,
+    pub path: String,
+    pub path_exists: bool,
+    pub community_used: bool,
+}
+
+/// 单个游戏直接查社区存档数据库（Ludusavi Manifest，数据来自 PCGamingWiki）：
+/// - 已知 AppID / 游戏名 / 游戏安装目录任意组合即可查询，不需要配置或调用 AI 模型；
+/// - 游戏目录缺失或失效时自动按 AppID / 规范化标题从本机已安装游戏库找回目录（用于解析 `<base>` / `<root>` 模板）；
+/// - 优先返回本机真实存在的候选存档文件夹，否则返回最可信的预测路径（保存时自动创建）。
+pub fn lookup_save_database(
+    name_hint: &str,
+    appid_hint: &str,
+    game_dir_hint: &str,
+) -> Option<DirectSaveLookup> {
+    let mut name = name_hint.trim().to_string();
+    let mut appid = sync::sanitize_appid(appid_hint);
+    let mut game_dir = sync::normalize_win_path(game_dir_hint);
+    let dir_ok0 = !game_dir.is_empty() && Path::new(&game_dir).is_dir();
+    if !dir_ok0 {
+        // 安装目录丢失时从本机已安装游戏库找回（按 AppID 优先、其次规范化标题）
+        let lib = crate::gamelib::scan_library();
+        let nk = normalize_game_key(&name);
+        let main_key = |raw: &str| -> String {
+            let head = raw.split(['(', '（', '[']).next().unwrap_or(raw);
+            normalize_game_key(head.trim())
+        };
+        let mut found: Option<&crate::gamelib::GameInstall> = None;
+        if !appid.is_empty() {
+            found = lib
+                .games
+                .iter()
+                .find(|g| g.platform == "Steam" && sync::sanitize_appid(&g.id) == appid);
+        }
+        if found.is_none() && !nk.is_empty() {
+            found = lib.games.iter().find(|g| normalize_game_key(&g.name) == nk);
+        }
+        if found.is_none() && !nk.is_empty() {
+            let m = main_key(&name);
+            if m.len() >= 3 {
+                found = lib.games.iter().find(|g| main_key(&g.name) == m);
+            }
+        }
+        if let Some(g) = found {
+            let gd = sync::normalize_win_path(&g.install_dir);
+            if !gd.is_empty() && Path::new(&gd).is_dir() {
+                game_dir = gd;
+                if name.is_empty() {
+                    name = g.name.clone();
+                }
+                if appid.is_empty() && g.platform == "Steam" {
+                    let id = sync::sanitize_appid(&g.id);
+                    if !id.is_empty() {
+                        appid = id;
+                    }
+                }
+            }
+        }
+    }
+    let dir_ok = !game_dir.is_empty() && Path::new(&game_dir).is_dir();
+    // 已知安装目录但缺少 AppID 时，按目录路径反查本机游戏库，补全 AppID / 官方英文名（旧条目中文名也能命中社区库）
+    if dir_ok && appid.is_empty() {
+        let norm_dir = crate::gamelib::norm_path(&game_dir);
+        let lib = crate::gamelib::scan_library();
+        if let Some(g) = lib.games.iter().find(|g| {
+            let gd = crate::gamelib::norm_path(&g.install_dir);
+            !gd.is_empty() && (norm_dir == gd || norm_dir.starts_with(&format!("{}\\", gd)))
+        }) {
+            if g.platform == "Steam" {
+                let id = sync::sanitize_appid(&g.id);
+                if !id.is_empty() {
+                    appid = id;
+                }
+            }
+            if name.is_empty() {
+                name = g.name.clone();
+            }
+        }
+    }
+    // 只有连名字和 AppID 都没有时才需要分析游戏目录（读取 exe / steam_appid / 原生清单）来识别身份
+    let mut info: Option<FolderInfo> = None;
+    if dir_ok && name.is_empty() && appid.is_empty() {
+        info = inspect_game_folder(&game_dir).ok();
+    }
+    let mut names: Vec<String> = Vec::new();
+    let push_name = |s: &str, out: &mut Vec<String>| {
+        let t = s.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+    push_name(&name, &mut names);
+    if let Some(i) = &info {
+        push_name(&i.steam_title, &mut names);
+        push_name(&i.derived_name, &mut names);
+        push_name(&i.folder_name, &mut names);
+        if appid.is_empty() {
+            appid = sync::sanitize_appid(&i.steam_appid);
+        }
+        if name.is_empty() {
+            name = if !i.steam_title.trim().is_empty() {
+                i.steam_title.clone()
+            } else {
+                i.derived_name.clone()
+            };
+        }
+    }
+    if names.is_empty() && appid.is_empty() {
+        return None;
+    }
+    let community_templates = lookup_community_save_templates(
+        if dir_ok { &game_dir } else { "" },
+        &appid,
+        &names,
+    );
+    let community_used = !community_templates.is_empty();
+    let mut templates = community_templates;
+    // 安装目录内本机真实存在的存档目录也作为候选（仅当目录可用时）
+    if let Some(i) = &info {
+        if dir_ok {
+            let base_lower = game_dir.to_lowercase();
+            for d in &i.detected_saves {
+                let dn = sync::normalize_win_path(d);
+                let dl = dn.to_lowercase();
+                let cand = if dl.starts_with(&format!("{}{}", base_lower, '\\')) {
+                    let rel = &dn[base_lower.len() + 1..];
+                    if rel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<gamedir>\\{}", rel)
+                    }
+                } else {
+                    dn
+                };
+                if !cand.is_empty() && !templates.iter().any(|x| x.eq_ignore_ascii_case(&cand)) {
+                    templates.push(cand);
+                }
+            }
+        }
+    }
+    if templates.is_empty() {
+        return None;
+    }
+    let existing = if dir_ok {
+        pick_local_save_candidate(&templates, &game_dir)
+    } else {
+        None
+    };
+    let (path, path_exists) = match existing {
+        Some(p) => (p, true),
+        None => (pick_predicted_save_candidate(&templates, &game_dir), false),
+    };
+    if path.trim().is_empty() {
+        return None;
+    }
+    if name.is_empty() {
+        if let Some(i) = &info {
+            name = if !i.steam_title.trim().is_empty() {
+                i.steam_title.clone()
+            } else {
+                i.derived_name.clone()
+            };
+        }
+    }
+    Some(DirectSaveLookup {
+        game_name: name,
+        appid,
+        install_dir: if dir_ok { game_dir } else { String::new() },
+        path,
+        path_exists,
+        community_used,
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AiSaveResult {
     pub game_name: String,
@@ -2934,6 +3150,10 @@ pub struct AiSaveResult {
     /// 是否匹配到社区存档数据库（Ludusavi Manifest）条目
     pub community_used: bool,
     pub sources: Vec<String>,
+    /// 本次结果对应的游戏安装目录（用于补全旧条目缺失的游戏目录）
+    pub install_dir: String,
+    /// true = 直接查询 Ludusavi / PCGamingWiki 社区存档库得到的结果（未调用 AI 模型）
+    pub direct_db: bool,
 }
 
 /// 完整 AI 流程（后台线程调用）：识别文件夹 → 查社区存档数据库 → 联网搜索 → 调模型
@@ -3231,6 +3451,8 @@ pub fn recognize_and_configure_ex(
         search_used,
         community_used,
         sources,
+        install_dir: sync::normalize_win_path(&info.dir),
+        direct_db: false,
     })
 }
 

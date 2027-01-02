@@ -593,6 +593,8 @@ pub struct App {
     pub save_meta_backfill: bool,
     /// 本次会话已尝试过元数据后台回填（避免未匹配条目反复触发扫描）
     pub save_meta_backfill_tried: bool,
+    /// 本次会话已启动社区存档数据库后台预取
+    pub save_db_prefetch: bool,
     /// 原生 Win32 EDIT 浮层：掌机 / 触摸屏点击输入框时用系统原生输入（键盘、输入法、触摸键盘）
     pub native_input: native_input::NativeInput,
     /// AI 设置测试连接后台状态
@@ -791,6 +793,7 @@ impl App {
             save_cover_inflight: std::collections::HashSet::new(),
             save_meta_backfill: false,
             save_meta_backfill_tried: false,
+            save_db_prefetch: false,
             native_input: native_input::NativeInput::new(hwnd),
             ai_test_busy: false,
             ai_test_msg: None,
