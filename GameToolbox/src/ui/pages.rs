@@ -101,23 +101,91 @@ fn target_meta(e: &crate::native::WindowEntry) -> String {
     s
 }
 
+/// 设置页主题缩略预览：静态「曜黑红魂」/ 动态「熔光流影」。
+fn draw_theme_preview(p: &egui::Painter, pv: Rect, flow: bool) {
+    use egui::epaint::{Vertex, WHITE_UV};
+    let mut m = egui::Mesh::default();
+    let k = m.vertices.len() as u32;
+    let top = if flow { Color32::from_rgb(0x16, 0x1B, 0x30) } else { Color32::from_rgb(0x12, 0x1D, 0x31) };
+    let bot = Color32::from_rgb(0x05, 0x07, 0x0C);
+    m.vertices.push(Vertex { pos: pv.left_top(), uv: WHITE_UV, color: top });
+    m.vertices.push(Vertex { pos: pv.right_top(), uv: WHITE_UV, color: Color32::from_rgb(0x0B, 0x12, 0x20) });
+    m.vertices.push(Vertex { pos: pv.left_bottom(), uv: WHITE_UV, color: bot });
+    m.vertices.push(Vertex { pos: pv.right_bottom(), uv: WHITE_UV, color: bot });
+    m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
+    p.add(egui::Shape::mesh(m));
+    let cp = p.with_clip_rect(pv);
+    if flow {
+        let c1 = Pos2::new(pv.left() + pv.width() * 0.30, pv.top() + pv.height() * 0.34);
+        cp.circle_filled(c1, 20.0, alpha(Color32::from_rgb(0xFF, 0x2F, 0x4C), 46));
+        cp.circle_filled(c1, 10.0, alpha(Color32::from_rgb(0xFF, 0x5A, 0x6E), 60));
+        let c2 = Pos2::new(pv.right() - 4.0, pv.top() + pv.height() * 0.68);
+        cp.circle_filled(c2, 16.0, alpha(Color32::from_rgb(0x3A, 0x86, 0xFF), 38));
+        cp.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(pv.left() - 4.0, pv.top() + pv.height() * 0.64),
+                Pos2::new(pv.right() + 4.0, pv.top() + pv.height() * 0.22),
+                Pos2::new(pv.right() + 4.0, pv.top() + pv.height() * 0.34),
+                Pos2::new(pv.left() - 4.0, pv.top() + pv.height() * 0.78),
+            ],
+            alpha(ROG_RED_BRIGHT, 45),
+            Stroke::NONE,
+        ));
+        cp.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 33.0), 1.2, alpha(Color32::WHITE, 150));
+        cp.circle_filled(Pos2::new(pv.right() - 11.0, pv.top() + 12.0), 1.0, alpha(Color32::WHITE, 120));
+    } else {
+        let c1 = Pos2::new(pv.left() + 4.0, pv.top() + 4.0);
+        cp.circle_filled(c1, 17.0, alpha(ROG_RED, 34));
+        cp.circle_filled(c1, 8.0, alpha(ROG_RED_BRIGHT, 50));
+        for j in 0..3 {
+            let off = 4.0 + j as f32 * 6.0;
+            cp.line_segment(
+                [Pos2::new(pv.right() - off, pv.top() + 6.0), Pos2::new(pv.right() - off - 12.0, pv.top() + 18.0)],
+                Stroke::new(1.0_f32, alpha(BLUE, 70)),
+            );
+        }
+        cp.line_segment(
+            [Pos2::new(pv.left() + 8.0, pv.bottom() - 8.0), Pos2::new(pv.right() - 9.0, pv.bottom() - 8.0)],
+            Stroke::new(1.0_f32, alpha(ROG_RED_BRIGHT, 55)),
+        );
+    }
+}
+
 pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
     let radius = theme::RADIUS_CARD;
+    // 动态主题下卡片约 93% 不透明：背景光晕轻微透出层次，文字对比度仍然充足
+    let fill = if theme::flow_active() { alpha(fill, 238) } else { fill };
     p.rect(r, Rounding::same(radius), fill, Stroke::new(1.0_f32, stroke));
-    // 顶部 1px 内高光 + 底部 1px 压暗边：给不透明深色卡片更清晰的层次（纯线条，几乎零开销）
+    // 顶部柔和渐变高光（仅卡片上沿内缩，避免越过圆角）+ 顶部亮线 + 底部压暗线
+    let sheen_h = 30.0_f32.min(r.height() * 0.42);
+    if sheen_h > 2.0 && r.width() > radius * 2.0 + 4.0 {
+        use egui::epaint::{Vertex, WHITE_UV};
+        let mut m = egui::Mesh::default();
+        let x0 = r.left() + radius * 0.55;
+        let x1 = r.right() - radius * 0.55;
+        let y0 = r.top() + 1.0;
+        let y1 = y0 + sheen_h;
+        let top_c = alpha(Color32::WHITE, 11);
+        m.vertices.push(Vertex { pos: Pos2::new(x0, y0), uv: WHITE_UV, color: top_c });
+        m.vertices.push(Vertex { pos: Pos2::new(x1, y0), uv: WHITE_UV, color: top_c });
+        m.vertices.push(Vertex { pos: Pos2::new(x0, y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
+        m.vertices.push(Vertex { pos: Pos2::new(x1, y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
+        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+        p.add(egui::Shape::mesh(m));
+    }
     p.line_segment(
         [
             Pos2::new(r.left() + radius, r.top() + 0.8),
             Pos2::new(r.right() - radius, r.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 14)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 18)),
     );
     p.line_segment(
         [
             Pos2::new(r.left() + radius, r.bottom() - 0.8),
             Pos2::new(r.right() - radius, r.bottom() - 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::BLACK, 42)),
+        Stroke::new(1.0_f32, alpha(Color32::BLACK, 48)),
     );
 }
 
@@ -1075,7 +1143,8 @@ impl App {
         let view_h = viewport.height();
         // 显示器选择：直接列出每块屏幕的示意图卡片，点击选中（不再单行循环切换）
         const CARD_GAP: f32 = 6.0;
-        const OPEN_TOP: f32 = 0.0;
+        const THEME_H: f32 = 118.0;
+        const OPEN_TOP: f32 = THEME_H + CARD_GAP;
         const OPEN_H: f32 = 120.0;
         const BEH_TOP: f32 = OPEN_TOP + OPEN_H + CARD_GAP;
         const BEH_H: f32 = 150.0;
@@ -1124,6 +1193,7 @@ impl App {
         if self.list_scroll.focus_changed(SCROLL_SETTINGS, self.nav.current()) {
             if let Some(cur) = self.nav.current() {
                 let focus_target = match cur {
+                    ids::SET_THEME_DEFAULT | ids::SET_THEME_FLOW => Some((38.0f32, 66.0f32)),
                     ids::SET_HOTKEY_PANEL_KEY | ids::SET_HOTKEY_PANEL_VK => Some((OPEN_TOP + 6.0, 46.0)),
                     ids::SET_HOTKEY_PANEL_PAD => Some((OPEN_TOP + 58.0, 46.0)),
                     ids::SET_ANIMATIONS => Some((BEH_TOP + 4.0, 46.0)),
@@ -1175,6 +1245,107 @@ impl App {
         let p = ui.painter().with_clip_rect(clip);
         // 不画顶部标题行：直接就是主体内容
         let body = outer.translate(egui::vec2(0.0, -self.scroll_settings));
+
+        // ---------- 界面主题：静态「曜黑红魂」/ 动态「熔光流影」 ----------
+        let theme_card = Rect::from_min_size(body.min, egui::vec2(cw, THEME_H));
+        panel_card(&p, theme_card, CARD2, BORDER);
+        let gth = Rect::from_min_size(
+            Pos2::new(theme_card.left() + 10.0, theme_card.top() + 8.0),
+            egui::vec2(28.0, 28.0),
+        );
+        p.rect_filled(gth, Rounding::same(8.0), ROG_RED_BG);
+        p.rect(gth, Rounding::same(8.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(ROG_RED_BRIGHT, 90)));
+        draw_icon(&p, "image", gth.center(), 6.6, ROG_RED_BRIGHT, 1.8);
+        p.text(
+            Pos2::new(theme_card.left() + 46.0, theme_card.top() + 17.0),
+            Align2::LEFT_CENTER,
+            "界面主题",
+            bold(12.4),
+            TEXT,
+        );
+        p.text(
+            Pos2::new(theme_card.right() - 12.0, theme_card.top() + 17.0),
+            Align2::RIGHT_CENTER,
+            "选择后立即生效",
+            prop(9.0),
+            TEXT3,
+        );
+        {
+            let inner_w = cw - 16.0;
+            let gap = 8.0;
+            let tw = ((inner_w - gap) * 0.5).max(110.0);
+            let th = 66.0;
+            let tiles_top = theme_card.top() + 40.0;
+            let current_flow = self.settings.theme_flow();
+            let opts: [(u64, &str, &str, bool, Color32, bool); 2] = [
+                (ids::SET_THEME_DEFAULT, "曜黑红魂", "静态 · 零重绘", !current_flow, BLUE, false),
+                (ids::SET_THEME_FLOW, "熔光流影", "动态 · 低占用", current_flow, ROG_RED_BRIGHT, true),
+            ];
+            for (i, (tid, label, sub, selected, accent, is_flow)) in opts.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    Pos2::new(theme_card.left() + 8.0 + i as f32 * (tw + gap), tiles_top),
+                    egui::vec2(tw, th),
+                );
+                let resp = ui.interact(r, Id::new(*tid), Sense::click());
+                let focused = self.nav.register(*tid, r);
+                let hovered = resp.hovered() && !blocked;
+                let hover_t = anim_bool(ui.ctx(), Id::new(("theme_hover", *tid)), hovered, 0.10);
+                let sel_t = anim_bool(ui.ctx(), Id::new(("theme_sel", *tid)), *selected, 0.14);
+                let fill = mix(mix(CARD3, CARD_HOVER, hover_t), *accent, 0.15 * sel_t);
+                let stroke = mix(
+                    mix(BORDER, BORDER_LIGHT, hover_t.max(if focused { 1.0 } else { 0.0 })),
+                    *accent,
+                    0.85 * sel_t,
+                );
+                p.rect(r, Rounding::same(11.0), fill, Stroke::new(1.0_f32, stroke));
+                p.line_segment(
+                    [
+                        Pos2::new(r.left() + 10.0, r.top() + 0.8),
+                        Pos2::new(r.right() - 10.0, r.top() + 0.8),
+                    ],
+                    Stroke::new(1.0_f32, alpha(Color32::WHITE, (10.0 + 14.0 * hover_t) as u8)),
+                );
+                let pv = Rect::from_min_size(
+                    Pos2::new(r.left() + 8.0, r.center().y - 22.0),
+                    egui::vec2(38.0, 44.0),
+                );
+                draw_theme_preview(&p, pv, *is_flow);
+                p.rect_stroke(
+                    pv,
+                    Rounding::same(7.0),
+                    Stroke::new(1.0_f32, alpha(if *is_flow { ROG_RED_BRIGHT } else { BLUE }, if *selected { 190 } else { 90 })),
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(pv.right() + 9.0, r.center().y - 9.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    bold(11.4),
+                    if *selected { TEXT } else { mix(TEXT2, TEXT, hover_t) },
+                    (r.right() - 26.0 - (pv.right() + 9.0)).max(30.0),
+                );
+                text_elided(
+                    &p,
+                    Pos2::new(pv.right() + 9.0, r.center().y + 10.0),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    prop(8.9),
+                    if *selected { mix(TEXT2, *accent, 0.25) } else { TEXT3 },
+                    (r.right() - 26.0 - (pv.right() + 9.0)).max(30.0),
+                );
+                if sel_t > 0.02 {
+                    let a = (sel_t * 255.0) as u8;
+                    let badge = Pos2::new(r.right() - 14.0, r.center().y);
+                    p.circle_filled(badge, 7.5, alpha(*accent, a));
+                    draw_icon(&p, "check", badge, 3.1, alpha(Color32::WHITE, a), 1.7);
+                }
+                if resp.clicked() && !blocked {
+                    self.nav.focus(*tid);
+                    self.pending_actions.push(*tid);
+                }
+                focus_ring(ui, &p, *tid, r, 11.0, focused);
+            }
+        }
 
         // ---------- 呼出面板：键盘 + 手柄两套独立快捷键（手柄只保留一套） ----------
         let open_card = Rect::from_min_size(
