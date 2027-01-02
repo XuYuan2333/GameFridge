@@ -2986,9 +2986,9 @@ impl App {
                     self.settings.save();
                     self.toast(
                         if new_theme == "flow" {
-                            "已切换为动态主题 · 熔光流影"
+                            "已切换为动态主题 · 赤焰流纹"
                         } else {
-                            "已切换为静态主题 · 曜黑红魂"
+                            "已切换为经典红黑主题"
                         },
                         false,
                     );
@@ -3165,65 +3165,23 @@ impl App {
 
     fn draw_header(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        // 标题栏：深蓝黑渐变底 + 左侧红色渐变底线
-        {
-            use egui::epaint::{Vertex, WHITE_UV};
-            let a = if theme::flow_active() { 226 } else { 255 };
-            let mut m = egui::Mesh::default();
-            m.vertices.push(Vertex { pos: rect.left_top(), uv: WHITE_UV, color: alpha(Color32::from_rgb(0x11, 0x1C, 0x2F), a) });
-            m.vertices.push(Vertex { pos: rect.right_top(), uv: WHITE_UV, color: alpha(Color32::from_rgb(0x0A, 0x0F, 0x1A), a) });
-            m.vertices.push(Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: alpha(Color32::from_rgb(0x0B, 0x12, 0x20), a) });
-            m.vertices.push(Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: alpha(Color32::from_rgb(0x09, 0x0D, 0x16), a) });
-            m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-            p.add(egui::Shape::mesh(m));
+        if theme::flow_active() {
+            // 动态背景：标题栏留一点半透明压暗，背景在标题后若隐若现
+            p.rect_filled(rect, Rounding::ZERO, alpha(BG, 96));
         }
-        {
-            use egui::epaint::{Vertex, WHITE_UV};
-            let x0 = rect.left() + 14.0;
-            let x1 = (x0 + 230.0).min(rect.right() - 14.0);
-            let y = rect.bottom() - 1.3;
-            let mut m = egui::Mesh::default();
-            let base = m.vertices.len() as u32;
-            m.vertices.push(Vertex { pos: Pos2::new(x0, y - 1.2), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 235) });
-            m.vertices.push(Vertex { pos: Pos2::new(x1, y - 1.2), uv: WHITE_UV, color: Color32::TRANSPARENT });
-            m.vertices.push(Vertex { pos: Pos2::new(x0, y), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 235) });
-            m.vertices.push(Vertex { pos: Pos2::new(x1, y), uv: WHITE_UV, color: Color32::TRANSPARENT });
-            m.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
-            p.add(egui::Shape::mesh(m));
-        }
-        // ROG 斜切品牌标记（主红斜杠 + 细亮副斜杠）
-        let bx = rect.left() + 15.0;
-        let by = rect.top() + 14.5;
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(bx + 4.2, by),
-                Pos2::new(bx + 8.2, by),
-                Pos2::new(bx + 4.2, by + 25.0),
-                Pos2::new(bx, by + 25.0),
-            ],
-            ROG_RED,
-            Stroke::NONE,
-        ));
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(bx + 11.8, by),
-                Pos2::new(bx + 13.2, by),
-                Pos2::new(bx + 9.2, by + 25.0),
-                Pos2::new(bx + 7.8, by + 25.0),
-            ],
-            alpha(ROG_RED_BRIGHT, 225),
-            Stroke::NONE,
-        ));
+        // 左侧 ROG 红竖条 + 标题 + 当前页面标签
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), egui::vec2(4.0, 22.0));
+        p.rect_filled(bar, Rounding::same(2.0), ROG_RED);
         let title = "掌机拓展工具箱";
         p.text(
-            Pos2::new(rect.left() + 33.0, rect.center().y),
+            Pos2::new(rect.left() + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            bold(16.0),
+            bold(15.5),
             TEXT,
         );
         let title_w = p
-            .layout_no_wrap(title.to_string(), bold(16.0), TEXT)
+            .layout_no_wrap(title.to_string(), bold(15.5), TEXT)
             .size()
             .x;
         let page_label = self.page.label();
@@ -3231,34 +3189,18 @@ impl App {
             .layout_no_wrap(page_label.to_string(), prop(9.8), TEXT2)
             .size()
             .x;
-        let chip_w = page_lw + 27.0;
-        let chip_h = 23.0;
-        let chip_left = rect.left() + 33.0 + title_w + 10.0;
+        let chip_w = page_lw + 18.0;
+        let chip_h = 22.0;
+        let chip_left = rect.left() + 26.0 + title_w + 10.0;
         let close_left = rect.right() - 14.0 - 40.0;
         if chip_left + chip_w < close_left - 8.0 {
             let chip = Rect::from_min_size(
                 Pos2::new(chip_left, rect.center().y - chip_h * 0.5),
                 egui::vec2(chip_w, chip_h),
             );
-            p.rect_filled(chip, Rounding::same(chip_h * 0.5), alpha(CARD, 235));
-            p.rect(
-                chip,
-                Rounding::same(chip_h * 0.5),
-                Color32::TRANSPARENT,
-                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, 150)),
-            );
-            p.circle_filled(
-                Pos2::new(chip.left() + 12.0, chip.center().y),
-                2.3,
-                ROG_RED_BRIGHT,
-            );
-            p.text(
-                Pos2::new(chip.left() + 19.0, chip.center().y + 0.4),
-                Align2::LEFT_CENTER,
-                page_label,
-                prop(9.8),
-                TEXT2,
-            );
+            p.rect_filled(chip, Rounding::same(6.0), alpha(CARD2, 230));
+            p.rect(chip, Rounding::same(6.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, alpha(BORDER, 210)));
+            p.text(chip.center() + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, page_label, prop(9.8), TEXT2);
         }
 
         // 右上关闭（收起面板到托盘）—— 40×40 触控热区
@@ -3271,12 +3213,12 @@ impl App {
         let hovered = resp.hovered();
         let hover_t = anim_bool(ui.ctx(), Id::new("header_close_hover"), hovered, 0.10);
         if hover_t > 0.01 {
-            p.rect_filled(close, Rounding::same(20.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
+            p.rect_filled(close, Rounding::same(12.0), mix(Color32::TRANSPARENT, CARD_HOVER, hover_t));
             p.rect(
                 close,
-                Rounding::same(20.0),
+                Rounding::same(12.0),
                 Color32::TRANSPARENT,
-                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (180.0 * hover_t) as u8)),
+                Stroke::new(1.0_f32, alpha(BORDER_LIGHT, (160.0 * hover_t) as u8)),
             );
         }
         draw_icon(
@@ -3291,7 +3233,7 @@ impl App {
             self.nav.focus(ids::PANEL_HIDE);
             self.pending_actions.push(ids::PANEL_HIDE);
         }
-        focus_ring(ui, &p, ids::PANEL_HIDE, close, 20.0, focused);
+        focus_ring(ui, &p, ids::PANEL_HIDE, close, 12.0, focused);
 
         // 底部细分隔线
         hairline(&p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 0.5);
@@ -3300,24 +3242,13 @@ impl App {
 
     fn draw_bottom_nav(&mut self, ui: &mut Ui, _ctx: &Context, rect: Rect) {
         let p = ui.painter().clone();
-        let nav_fill = if theme::flow_active() { alpha(nav_bg(), 228) } else { nav_bg() };
-        p.rect_filled(rect, Rounding::ZERO, nav_fill);
+        let video = theme::flow_active();
+        p.rect_filled(
+            rect,
+            Rounding::ZERO,
+            if video { alpha(nav_bg(), 214) } else { nav_bg() },
+        );
         hairline(&p, rect.left(), rect.right(), rect.top());
-        // 导航栏顶部左侧红色渐隐细线
-        {
-            use egui::epaint::{Vertex, WHITE_UV};
-            let x0 = rect.left() + 10.0;
-            let x1 = (x0 + 150.0).min(rect.right() - 10.0);
-            let y = rect.top() + 0.6;
-            let mut m = egui::Mesh::default();
-            let b0 = m.vertices.len() as u32;
-            m.vertices.push(Vertex { pos: Pos2::new(x0, y - 0.8), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 120) });
-            m.vertices.push(Vertex { pos: Pos2::new(x1, y - 0.8), uv: WHITE_UV, color: Color32::TRANSPARENT });
-            m.vertices.push(Vertex { pos: Pos2::new(x0, y + 0.8), uv: WHITE_UV, color: alpha(ROG_RED_BRIGHT, 120) });
-            m.vertices.push(Vertex { pos: Pos2::new(x1, y + 0.8), uv: WHITE_UV, color: Color32::TRANSPARENT });
-            m.indices.extend_from_slice(&[b0, b0 + 1, b0 + 2, b0 + 1, b0 + 3, b0 + 2]);
-            p.add(egui::Shape::mesh(m));
-        }
         let items: [(u64, &str, &str, Page); 7] = [
             (ids::NAV_HOME, "home", "控制台", Page::Home),
             (ids::NAV_FRIDGE, "snow", "冰箱", Page::Fridge),
@@ -3343,46 +3274,42 @@ impl App {
             let hover_t = anim_bool(ui.ctx(), Id::new(("nav_hover", *id)), hovered, 0.10);
             let bg_t = active_t.max(hover_t * 0.6);
             if bg_t > 0.01 {
-                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.62) } else { CARD2 };
+                let target_bg = if active { mix(CARD2, ROG_RED_BG, 0.35) } else { CARD };
                 p.rect_filled(r, Rounding::same(12.0), mix(nav_bg(), target_bg, bg_t));
                 if active_t > 0.01 {
                     p.rect(
                         r,
                         Rounding::same(12.0),
                         Color32::TRANSPARENT,
-                        Stroke::new(1.0_f32, alpha(ROG_RED_BRIGHT, (150.0 * active_t) as u8)),
-                    );
-                    p.line_segment(
-                        [
-                            Pos2::new(r.left() + 12.0, r.top() + 0.8),
-                            Pos2::new(r.right() - 12.0, r.top() + 0.8),
-                        ],
-                        Stroke::new(1.0_f32, alpha(Color32::WHITE, (20.0 * active_t) as u8)),
+                        Stroke::new(1.0_f32, alpha(ROG_RED, (95.0 * active_t) as u8)),
                     );
                 }
             }
             if active_t > 0.01 {
-                let bw = 22.0 * (0.4 + 0.6 * active_t);
+                let bw = 18.0 * (0.4 + 0.6 * active_t);
                 let bar = Rect::from_min_size(
-                    Pos2::new(r.center().x - bw / 2.0, r.top() + 0.5),
-                    egui::vec2(bw, 3.0),
+                    Pos2::new(r.center().x - bw / 2.0, r.top() + 1.0),
+                    egui::vec2(bw, 2.6),
                 );
-                p.rect_filled(bar, Rounding::same(1.5), alpha(ROG_RED_BRIGHT, (255.0 * active_t) as u8));
+                p.rect_filled(bar, Rounding::same(1.3), alpha(ROG_RED, (255.0 * active_t) as u8));
             }
             let focus_t = if focused { 1.0 } else { 0.0 };
-            let text_t = active_t.max(hover_t * 0.85).max(focus_t * 0.55);
-            let color = mix(mix(TEXT3, TEXT2, 0.62), TEXT, text_t);
-            let icon_color = mix(color, ROG_RED_BRIGHT, active_t);
-            let icon_pos = Pos2::new(r.center().x, r.top() + item_h * 0.36);
-            if active_t > 0.01 {
-                p.circle_filled(icon_pos, 15.0, alpha(ROG_RED_BRIGHT, (26.0 * active_t) as u8));
-            }
-            draw_icon(&p, icon, icon_pos, 9.2, icon_color, 1.9);
+            let text_t = active_t.max(hover_t * 0.75).max(focus_t * 0.55);
+            let color = mix(TEXT3, TEXT, text_t);
+            let icon_color = mix(color, ROG_RED, active_t);
+            draw_icon(
+                &p,
+                icon,
+                Pos2::new(r.center().x, r.top() + item_h * 0.36),
+                9.2,
+                icon_color,
+                1.85,
+            );
             p.text(
                 Pos2::new(r.center().x, r.top() + item_h * 0.76),
                 Align2::CENTER_CENTER,
                 label,
-                if active { bold(10.1) } else { prop(10.0) },
+                if active { bold(10.0) } else { prop(10.0) },
                 color,
             );
             if resp.clicked() {

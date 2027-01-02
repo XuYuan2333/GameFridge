@@ -2933,14 +2933,7 @@ impl App {
                     Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
                 );
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF8u64), Sense::click());
-                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.2_f32, alpha(ROG_RED_BRIGHT, 155)));
-                p.line_segment(
-                    [
-                        Pos2::new(card.left() + 12.0, card.top() + 0.8),
-                        Pos2::new(card.right() - 12.0, card.top() + 0.8),
-                    ],
-                    Stroke::new(1.0_f32, alpha(Color32::WHITE, 15)),
-                );
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
 
                 p.text(
                     Pos2::new(card.left() + 18.0, card.top() + 24.0),
@@ -4020,14 +4013,7 @@ impl App {
                     Color32::from_rgba_unmultiplied(4, 5, 7, (214.0 * t) as u8),
                 );
                 let _ = ui.interact(area, Id::new(0x3AFF_FFF7u64), Sense::click());
-                p.rect(card, Rounding::same(14.0), CARD, Stroke::new(1.2_f32, alpha(ROG_RED_BRIGHT, 170)));
-                p.line_segment(
-                    [
-                        Pos2::new(card.left() + 14.0, card.top() + 0.8),
-                        Pos2::new(card.right() - 14.0, card.top() + 0.8),
-                    ],
-                    Stroke::new(1.0_f32, alpha(Color32::WHITE, 16)),
-                );
+                p.rect(card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 190)));
                 p.text(
                     Pos2::new(inner_x, card.top() + 25.0),
                     Align2::LEFT_CENTER,

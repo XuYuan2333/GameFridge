@@ -101,91 +101,49 @@ fn target_meta(e: &crate::native::WindowEntry) -> String {
     s
 }
 
-/// 设置页主题缩略预览：静态「曜黑红魂」/ 动态「熔光流影」。
+/// 设置页主题缩略预览：经典红黑（静态）/ 赤焰流纹（动态流纹网格）。
 fn draw_theme_preview(p: &egui::Painter, pv: Rect, flow: bool) {
+    if flow {
+        theme::draw_flow_preview(p, pv, 3.9);
+        return;
+    }
     use egui::epaint::{Vertex, WHITE_UV};
     let mut m = egui::Mesh::default();
     let k = m.vertices.len() as u32;
-    let top = if flow { Color32::from_rgb(0x16, 0x1B, 0x30) } else { Color32::from_rgb(0x12, 0x1D, 0x31) };
-    let bot = Color32::from_rgb(0x05, 0x07, 0x0C);
+    let top = BG_TOP;
+    let bot = BG;
     m.vertices.push(Vertex { pos: pv.left_top(), uv: WHITE_UV, color: top });
-    m.vertices.push(Vertex { pos: pv.right_top(), uv: WHITE_UV, color: Color32::from_rgb(0x0B, 0x12, 0x20) });
+    m.vertices.push(Vertex { pos: pv.right_top(), uv: WHITE_UV, color: top });
     m.vertices.push(Vertex { pos: pv.left_bottom(), uv: WHITE_UV, color: bot });
     m.vertices.push(Vertex { pos: pv.right_bottom(), uv: WHITE_UV, color: bot });
     m.indices.extend_from_slice(&[k, k + 1, k + 2, k + 1, k + 3, k + 2]);
     p.add(egui::Shape::mesh(m));
     let cp = p.with_clip_rect(pv);
-    if flow {
-        let c1 = Pos2::new(pv.left() + pv.width() * 0.30, pv.top() + pv.height() * 0.34);
-        cp.circle_filled(c1, 20.0, alpha(Color32::from_rgb(0xFF, 0x2F, 0x4C), 46));
-        cp.circle_filled(c1, 10.0, alpha(Color32::from_rgb(0xFF, 0x5A, 0x6E), 60));
-        let c2 = Pos2::new(pv.right() - 4.0, pv.top() + pv.height() * 0.68);
-        cp.circle_filled(c2, 16.0, alpha(Color32::from_rgb(0x3A, 0x86, 0xFF), 38));
-        cp.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(pv.left() - 4.0, pv.top() + pv.height() * 0.64),
-                Pos2::new(pv.right() + 4.0, pv.top() + pv.height() * 0.22),
-                Pos2::new(pv.right() + 4.0, pv.top() + pv.height() * 0.34),
-                Pos2::new(pv.left() - 4.0, pv.top() + pv.height() * 0.78),
-            ],
-            alpha(ROG_RED_BRIGHT, 45),
-            Stroke::NONE,
-        ));
-        cp.circle_filled(Pos2::new(pv.left() + 9.0, pv.top() + 33.0), 1.2, alpha(Color32::WHITE, 150));
-        cp.circle_filled(Pos2::new(pv.right() - 11.0, pv.top() + 12.0), 1.0, alpha(Color32::WHITE, 120));
-    } else {
-        let c1 = Pos2::new(pv.left() + 4.0, pv.top() + 4.0);
-        cp.circle_filled(c1, 17.0, alpha(ROG_RED, 34));
-        cp.circle_filled(c1, 8.0, alpha(ROG_RED_BRIGHT, 50));
-        for j in 0..3 {
-            let off = 4.0 + j as f32 * 6.0;
-            cp.line_segment(
-                [Pos2::new(pv.right() - off, pv.top() + 6.0), Pos2::new(pv.right() - off - 12.0, pv.top() + 18.0)],
-                Stroke::new(1.0_f32, alpha(BLUE, 70)),
-            );
-        }
-        cp.line_segment(
-            [Pos2::new(pv.left() + 8.0, pv.bottom() - 8.0), Pos2::new(pv.right() - 9.0, pv.bottom() - 8.0)],
-            Stroke::new(1.0_f32, alpha(ROG_RED_BRIGHT, 55)),
-        );
-    }
+    let c1 = Pos2::new(pv.left() + 6.0, pv.top() + 5.0);
+    cp.circle_filled(c1, 18.0, alpha(ROG_RED, 38));
+    cp.circle_filled(c1, 8.0, alpha(ROG_RED, 55));
+    cp.line_segment(
+        [Pos2::new(pv.left() + 7.0, pv.top() + 26.0), Pos2::new(pv.right() - 7.0, pv.top() + 26.0)],
+        Stroke::new(3.0_f32, alpha(CARD2, 235)),
+    );
+    cp.line_segment(
+        [Pos2::new(pv.left() + 7.0, pv.top() + 33.0), Pos2::new(pv.right() - 13.0, pv.top() + 33.0)],
+        Stroke::new(2.0_f32, alpha(CARD3, 220)),
+    );
 }
 
 pub(super) fn panel_card(p: &egui::Painter, r: Rect, fill: Color32, stroke: Color32) {
     let radius = theme::RADIUS_CARD;
-    // 动态主题下卡片约 93% 不透明：背景光晕轻微透出层次，文字对比度仍然充足
-    let fill = if theme::flow_active() { alpha(fill, 238) } else { fill };
+    // 动态主题下卡片略微半透明（约 90% 不透明），背景流纹透出一点层次；默认静态主题保持原版纯色
+    let fill = if theme::flow_active() { alpha(fill, 230) } else { fill };
     p.rect(r, Rounding::same(radius), fill, Stroke::new(1.0_f32, stroke));
-    // 顶部柔和渐变高光（仅卡片上沿内缩，避免越过圆角）+ 顶部亮线 + 底部压暗线
-    let sheen_h = 30.0_f32.min(r.height() * 0.42);
-    if sheen_h > 2.0 && r.width() > radius * 2.0 + 4.0 {
-        use egui::epaint::{Vertex, WHITE_UV};
-        let mut m = egui::Mesh::default();
-        let x0 = r.left() + radius * 0.55;
-        let x1 = r.right() - radius * 0.55;
-        let y0 = r.top() + 1.0;
-        let y1 = y0 + sheen_h;
-        let top_c = alpha(Color32::WHITE, 11);
-        m.vertices.push(Vertex { pos: Pos2::new(x0, y0), uv: WHITE_UV, color: top_c });
-        m.vertices.push(Vertex { pos: Pos2::new(x1, y0), uv: WHITE_UV, color: top_c });
-        m.vertices.push(Vertex { pos: Pos2::new(x0, y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
-        m.vertices.push(Vertex { pos: Pos2::new(x1, y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
-        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-        p.add(egui::Shape::mesh(m));
-    }
+    // 顶部 1px 内高光：纯线条，给深色卡片一点层次（几乎零开销）
     p.line_segment(
         [
             Pos2::new(r.left() + radius, r.top() + 0.8),
             Pos2::new(r.right() - radius, r.top() + 0.8),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 18)),
-    );
-    p.line_segment(
-        [
-            Pos2::new(r.left() + radius, r.bottom() - 0.8),
-            Pos2::new(r.right() - radius, r.bottom() - 0.8),
-        ],
-        Stroke::new(1.0_f32, alpha(Color32::BLACK, 48)),
+        Stroke::new(1.0_f32, alpha(Color32::WHITE, 7)),
     );
 }
 
@@ -1278,8 +1236,8 @@ impl App {
             let tiles_top = theme_card.top() + 40.0;
             let current_flow = self.settings.theme_flow();
             let opts: [(u64, &str, &str, bool, Color32, bool); 2] = [
-                (ids::SET_THEME_DEFAULT, "曜黑红魂", "静态 · 零重绘", !current_flow, BLUE, false),
-                (ids::SET_THEME_FLOW, "熔光流影", "动态 · 低占用", current_flow, ROG_RED_BRIGHT, true),
+                (ids::SET_THEME_DEFAULT, "经典红黑", "原版 · 静态", !current_flow, BLUE, false),
+                (ids::SET_THEME_FLOW, "赤焰流纹", "动态 · 低消耗", current_flow, ROG_RED, true),
             ];
             for (i, (tid, label, sub, selected, accent, is_flow)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(

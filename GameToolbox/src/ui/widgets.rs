@@ -70,38 +70,17 @@ pub fn button(
         (alpha(fill, 70), alpha(fg, 110), alpha(border, 90))
     };
     let radius = RADIUS_CTRL;
-    // 主按钮 / 危险按钮外圈微弱红光，深色背景上更醒目
-    if enabled && matches!(kind, BtnKind::Primary | BtnKind::Danger) {
-        p.rect(
-            dr.expand(1.2),
-            Rounding::same(radius + 1.2),
-            Color32::TRANSPARENT,
-            Stroke::new(1.4_f32, alpha(ROG_RED_BRIGHT, 42)),
-        );
-    }
     p.rect(dr, Rounding::same(radius), fill, Stroke::new(1.0_f32, border));
-    if matches!(kind, BtnKind::Primary | BtnKind::Danger) && enabled {
+    if matches!(kind, BtnKind::Soft | BtnKind::Ghost) && hover_t > 0.01 {
+        // 描边按钮悬停时给顶部一条极淡高光，反馈更细腻
         p.line_segment(
             [
-                Pos2::new(dr.left() + radius, dr.bottom() - 0.8),
-                Pos2::new(dr.right() - radius, dr.bottom() - 0.8),
+                Pos2::new(dr.left() + radius, dr.top() + 0.8),
+                Pos2::new(dr.right() - radius, dr.top() + 0.8),
             ],
-            Stroke::new(1.0_f32, alpha(Color32::BLACK, 46)),
+            Stroke::new(1.0_f32, alpha(Color32::WHITE, (14.0 * hover_t) as u8)),
         );
     }
-    // 顶部内高光：主按钮常亮，描边按钮随悬停增强（纯线条，零额外开销）
-    let hl = match kind {
-        BtnKind::Primary | BtnKind::Danger => 46.0,
-        _ if matches!(kind, BtnKind::Soft | BtnKind::Ghost) => 8.0 + 22.0 * hover_t,
-        _ => 24.0 + 18.0 * hover_t,
-    };
-    p.line_segment(
-        [
-            Pos2::new(dr.left() + radius, dr.top() + 0.8),
-            Pos2::new(dr.right() - radius, dr.top() + 0.8),
-        ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, hl.clamp(0.0, 70.0) as u8)),
-    );
 
     // 窄按钮（如磁贴页三列并排）自动降一档字号，避免文字贴边或溢出
     let (mut font, mut icon_sz, mut gap) = (theme::bold(14.0), if icon.is_some() { 10.5 } else { 0.0 }, if icon.is_some() { 8.0 } else { 0.0 });
@@ -180,7 +159,8 @@ pub fn tile(
     let base = mix(mix(CARD2, CARD_HOVER, hover_t), accent, 0.10 * active_t);
     let (fill, border) = if enabled {
         let b_hover = mix(BORDER, BORDER_LIGHT, hover_t.max(active_t * 0.6));
-        (base, alpha(mix(b_hover, accent, active_t), 190))
+        let fill = if flow_active() { alpha(base, 230) } else { base };
+        (fill, alpha(mix(b_hover, accent, active_t), 190))
     } else {
         (alpha(CARD2, 120), alpha(BORDER, 120))
     };
@@ -219,15 +199,7 @@ pub fn tile(
     } else {
         dr.top() + dr.height() * 0.40
     };
-    let icon_pos = Pos2::new(cx, icon_cy);
-    if dr.height() >= 88.0 {
-        let r = 16.5_f32;
-        let chip = Rect::from_center_size(icon_pos, egui::vec2(r * 2.0, r * 2.0));
-        let chip_fill = mix(CARD, accent, 0.10 + 0.16 * active_t + 0.05 * hover_t);
-        let chip_stroke = alpha(mix(BORDER, accent, active_t.max(hover_t * 0.5)), 150);
-        p.rect(chip, Rounding::same(9.0), chip_fill, Stroke::new(1.0_f32, chip_stroke));
-    }
-    draw_icon(p, icon, icon_pos, icon_size, ic_color, 2.1);
+    draw_icon(p, icon, Pos2::new(cx, icon_cy), icon_size, ic_color, 2.1);
     let label_y = dr.top() + dr.height() * if has_sub { 0.64 } else { 0.72 };
     p.text(Pos2::new(cx, label_y), Align2::CENTER_CENTER, label, bold(13.5), label_color);
     if let Some(s) = sub {
