@@ -1,9 +1,9 @@
 {
-  "version": "0.39.0",
+  "version": "0.40.0",
   "asset": "GameToolbox.exe",
-  "sha256": "2c0755dbb5c1f4bee71e8b719e18229797da5c268bfb429bb5525d7125ea9200",
-  "size": 5293056,
-  "tag": "v0.39.0",
-  "notes": "新增「AI 联网搜索」高可信存档位置：编辑/添加弹窗并列提供「识别存档位置（社区库优先，未收录自动落 AI）」与「AI 联网搜索」按钮；AI 联网搜索按来源可信度分层（PCGamingWiki/Ludusavi/Steam 官方 > Steam 社区指南/PowerPyx/Game8/GamePressure 等攻略站 > 游戏媒体/中文攻略站 > 论坛视频参考），Bing RSS / DuckDuckGo 检索并抓取高可信页面存档段落，提示词要求高可信来源交叉印证并标注依据；没有游戏目录时也可仅按游戏名+AppID 联网搜索；状态行显示命中的来源摘要。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.39.0"
+  "sha256": "ee528d3375f7ed91e3054d2811ca9a78320b1d6cb358451b91e1890aa9f68bd7",
+  "size": 5308416,
+  "tag": "v0.40.0",
+  "notes": "新增 GSE / Goldberg 模拟器存档支持并修复 Steam 根目录识别：Steam 云存档模板（<steam>\\userdata\\<账号>\\<appid>\\remote\\<子目录>）自动推导 %APPDATA%\\GSE Saves\\<appid>\\remote\\<子目录> 与 Goldberg SteamEmu Saves 对应目录；按 AppID 探测本机真实存在的 GSE/Goldberg 存档目录（含 win64_save 等子目录）并优先采用；无游戏安装目录时也能通过注册表/游戏库定位 Steam 根目录展开模板并校验真实存在的候选目录；AI 联网搜索提示词要求保留 GSE/学习版路径。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.40.0"
 }

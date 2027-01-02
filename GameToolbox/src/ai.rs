@@ -2014,7 +2014,7 @@ fn ludusavi_path_to_folder_template(raw: &str, game_dir: &str, appid: &str) -> O
     let mut s = segs.join("\\");
     let norm_game = sync::normalize_win_path(game_dir);
     let game_name = norm_game.rsplit('\\').next().unwrap_or("").to_string();
-    let steam_root = infer_steam_root(&norm_game);
+    let steam_root = detect_steam_root(&norm_game);
     let root_repl = if !steam_root.is_empty() {
         "<steam>".to_string()
     } else if let Some((parent, _)) = norm_game.rsplit_once('\\') {
@@ -2251,6 +2251,11 @@ pub fn guess_saves_for_library(items: &[(String, String, String)]) -> Vec<Librar
                 }
             }
         }
+        for t in gse_emulator_templates(&conv_appid, &templates) {
+            if !templates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                templates.push(t);
+            }
+        }
         let community_used = !templates.is_empty();
         // 安装目录内本机真实存在的存档目录（例如 UE 的 Saved/SaveGames/Steam/<ID>）
         if Path::new(dir).is_dir() {
@@ -2356,6 +2361,51 @@ fn infer_steam_root(game_dir: &str) -> String {
         return norm[..pos].to_string();
     }
     String::new()
+}
+
+/// 本机 Steam 根目录（用于解析 `%APPDATA%` / `<steam>` / `<root>` 等跨目录模板）：
+/// 优先从已知游戏目录推导；目录缺失或游戏不在 Steam 库时回退注册表 / 默认安装位置 / 游戏库扫描。
+fn detect_steam_root(game_dir: &str) -> String {
+    let inferred = infer_steam_root(game_dir);
+    if !inferred.is_empty() {
+        return inferred;
+    }
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(s) = crate::native::reg_read_hkcu("Software\\Valve\\Steam", "SteamPath") {
+                candidates.push(sync::normalize_win_path(&s));
+            }
+            if let Some(s) =
+                crate::native::reg_read_hklm("SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
+            {
+                candidates.push(sync::normalize_win_path(&s));
+            }
+            if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+                candidates.push(sync::normalize_win_path(&format!(
+                    "{}\\Steam",
+                    pf86.to_string_lossy().trim_end_matches(['\\', '/'])
+                )));
+            }
+            for c in candidates {
+                if !c.is_empty() && Path::new(&c).is_dir() {
+                    return c;
+                }
+            }
+            // 最后回退：游戏库扫描里任意 Steam 游戏的 store_root
+            let lib = crate::gamelib::scan_library();
+            for g in &lib.games {
+                if g.platform == "Steam" && !g.store_root.trim().is_empty() {
+                    let c = sync::normalize_win_path(&g.store_root);
+                    if !c.is_empty() && Path::new(&c).is_dir() {
+                        return c;
+                    }
+                }
+            }
+            String::new()
+        })
+        .clone()
 }
 
 fn clean_template(raw: &str) -> String {
@@ -2494,7 +2544,7 @@ fn expand_placeholders(raw: &str, game_dir: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let steam_root = infer_steam_root(game_dir);
+    let steam_root = detect_steam_root(game_dir);
     let steamapps = if steam_root.is_empty() {
         String::new()
     } else {
@@ -2984,6 +3034,7 @@ fn build_prompt(
 4. 判断顺序（重要）：\n\
    - 若摘要里有「目录内检测到的存档文件夹（本机真实存在，优先级最高）」，save_paths 第一项必须直接写 `<gamedir>\\<那个相对路径>`，不要改成别的路径。\n\
    - 若给出了「社区存档数据库」条目，它是社区（PCGamingWiki）维护的权威位置，必须优先采用其中的 Windows 目录模板（保留 `<gamedir>` 与 `*` 通配符写法），再补充联网搜索/常识；不要用猜测覆盖社区条目。\n\
+   - 若游戏使用 Steam 云存档（社区库含 `<steam>/userdata/*/<appid>/remote/...`），使用 Goldberg / GSE 等 Steam 模拟器的版本存档通常在 `%APPDATA%\\GSE Saves\\<appid>\\remote\\...`（或旧版 `%APPDATA%\\Goldberg SteamEmu Saves\\<appid>\\remote\\...`）；联网结果出现这类路径时必须保留为候选并在 note 标注「GSE / 学习版」，不要只给官方启动器路径。\n\
    - 多个来源冲突时可信度：本机真实存在目录 ≈ 社区存档数据库 > 权威来源 / 攻略站点（PCGamingWiki、Steam 社区指南、PowerPyx、Game8、GamePressure 等）> 游戏媒体 / 中文攻略站 > 社区讨论 / 视频 > 常识推测；优先采用多个独立高可信来源相互印证的路径，并降低 Reddit / 视频 / 百科等参考来源的权重；在每项 note 里写明依据来源与域名（如「本机检测」「Ludusavi/PCGamingWiki」「PowerPyx + 攻略站交叉印证」「仅常识推测」）。\n\
 5. save_paths 最多 4 项，按可信度从高到低排列；每个 path 必须是文件夹（不要给单个文件；资料给的是文件或通配文件名时取其所在文件夹；如果取完只剩整个游戏安装目录，就不要采用该条）。\n\
 6. 只给 Windows 路径，优先使用跨电脑模板：%APPDATA%\\...、%LOCALAPPDATA%\\...、%USERPROFILE%\\Documents\\...、%USERPROFILE%\\Saved Games\\...、%USERPROFILE%\\AppData\\LocalLow\\...、%PUBLIC%\\...、%PROGRAMDATA%\\...、<gamedir>\\...（游戏安装目录内）；Steam userdata 写 `<steam>\\userdata\\*\\<appid>\\...`。不要输出 macOS 的 Library 或 Linux 的 .config 路径。\n\
@@ -2993,6 +3044,99 @@ fn build_prompt(
 10. cover_query 只填游戏本名，不要加「游戏封面 / cover / 下载」等词，不要带版本号；若 game_name 已是英文常用名可留空。\n",
         info.summary, known_line, community_section, search_section,
     )
+}
+
+fn template_looks_like_save_path(l: &str) -> bool {
+    l.contains("save")
+        || l.contains("remote")
+        || l.contains("profile")
+        || l.contains("slot")
+        || l.contains("userdata")
+}
+
+/// 从 Steam 云存档模板推导 / 探测 Goldberg / GSE 模拟器（学习版）的存档目录：
+/// Steam 版存档在 `<steam>\userdata\<账号>\<appid>\remote\<子目录>`，
+/// 使用 Goldberg / GSE 模拟器时对应 `%APPDATA%\GSE Saves\<appid>\remote\<子目录>`
+/// 或旧版 `%APPDATA%\Goldberg SteamEmu Saves\<appid>\remote\<子目录>`。
+/// 如果本机确实存在这些目录（有存档文件），排在最前，避免只认 Steam 版 / 官方云存档路径而漏掉真实存档。
+fn gse_emulator_templates(appid: &str, seed_templates: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |t: String, out: &mut Vec<String>| {
+        let t = t.trim().trim_end_matches('\\').to_string();
+        if t.is_empty() || t.eq_ignore_ascii_case("%APPDATA%") {
+            return;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            out.push(t);
+        }
+    };
+    let mut appids: Vec<String> = Vec::new();
+    let explicit = sync::sanitize_appid(appid);
+    if !explicit.is_empty() {
+        appids.push(explicit);
+    }
+    // 从包含 userdata/<账号>/<appid>/remote 的模板中提取 AppID 与 remote 之后的相对路径
+    for raw in seed_templates {
+        let l = raw.to_lowercase();
+        let Some(pos) = l.find("\\userdata\\") else { continue };
+        let rest_raw = &raw[pos + "\\userdata\\".len()..];
+        let rest_low = &l[pos + "\\userdata\\".len()..];
+        let Some(rpos) = rest_low.find("\\remote") else { continue };
+        let before = &rest_raw[..rpos];
+        let segs: Vec<&str> = before.split('\\').filter(|x| !x.is_empty()).collect();
+        let aid = segs
+            .iter()
+            .rev()
+            .find(|x| sync::sanitize_appid(x) == **x)
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        if !aid.is_empty() && !appids.iter().any(|x| x == &aid) {
+            appids.push(aid.clone());
+        }
+        let tail = &rest_raw[rpos + "\\remote".len()..];
+        if !aid.is_empty() {
+            for root in ["GSE Saves", "Goldberg SteamEmu Saves"] {
+                push(format!("%APPDATA%\\{}\\{}\\remote{}", root, aid, tail), &mut out);
+            }
+        }
+    }
+    // 本机实际存在的 GSE / Goldberg 目录（不依赖清单是否收录了 Steam 版路径）
+    let appdata = known_root("APPDATA");
+    if !appdata.is_empty() {
+        for aid in &appids {
+            for root in ["GSE Saves", "Goldberg SteamEmu Saves"] {
+                let base = format!("{}\\{}\\{}\\remote", appdata, root, aid);
+                let tok_base = format!("%APPDATA%\\{}\\{}\\remote", root, aid);
+                let p = Path::new(&base);
+                if !p.is_dir() {
+                    continue;
+                }
+                if dir_file_count(&base) > 0 {
+                    push(tok_base.clone(), &mut out);
+                }
+                if let Ok(rd) = fs::read_dir(p) {
+                    let mut subs: Vec<String> = rd
+                        .flatten()
+                        .filter_map(|e| {
+                            let fp = e.path();
+                            if fp.is_dir() && dir_file_count(&fp.to_string_lossy()) > 0 {
+                                e.file_name().to_str().map(|x| x.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    subs.sort();
+                    for sub in subs.into_iter().take(12) {
+                        push(format!("{}\\{}", tok_base, sub), &mut out);
+                    }
+                }
+            }
+        }
+    }
+    // 即使 start 模板为空，已知 AppID 且本机存在 GSE 目录也会在上面的探测中加入；没有任何依据时不乱猜
+    let _ = &mut out;
+    out
 }
 
 /// 直接查询社区存档数据库（Ludusavi Manifest / PCGamingWiki）的结果，不依赖 AI 模型。
@@ -3117,7 +3261,13 @@ pub fn lookup_save_database(
         &names,
     );
     let community_used = !community_templates.is_empty();
+    let gse_templates = gse_emulator_templates(&appid, &community_templates);
     let mut templates = community_templates;
+    for t in gse_templates {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            templates.push(t);
+        }
+    }
     // 安装目录内本机真实存在的存档目录也作为候选（仅当目录可用时）
     if let Some(i) = &info {
         if dir_ok {
@@ -3144,11 +3294,8 @@ pub fn lookup_save_database(
     if templates.is_empty() {
         return None;
     }
-    let existing = if dir_ok {
-        pick_local_save_candidate(&templates, &game_dir)
-    } else {
-        None
-    };
+    // 即使没有游戏安装目录，标准用户目录 / Steam userdata / GSE Saves 模板也能展开成本机绝对路径并检查是否真实存在
+    let existing = pick_local_save_candidate(&templates, &game_dir);
     let (path, path_exists) = match existing {
         Some(p) => (p, true),
         None => (pick_predicted_save_candidate(&templates, &game_dir), false),
@@ -3419,6 +3566,12 @@ pub fn recognize_and_configure_ex(
             templates.push(t.clone());
         }
     }
+    // Goldberg / GSE 模拟器（学习版）存档目录：由 Steam userdata 模板推导 + 探测本机真实存在的 GSE 目录
+    for t in gse_emulator_templates(&final_appid, &community_final) {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            templates.push(t);
+        }
+    }
     let base_norm = sync::normalize_win_path(&info.dir);
     let base_lower = base_norm.to_lowercase();
     for d in &info.detected_saves {
@@ -3657,13 +3810,22 @@ pub fn ai_web_search_save(
         }
     }
     let community_used = !community.is_empty();
+    let gse_templates = gse_emulator_templates(&final_appid, &community);
     let mut templates = community;
+    for t in gse_templates {
+        if !templates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            templates.push(t);
+        }
+    }
     for raw in ai_templates {
         if !templates.iter().any(|x| x.eq_ignore_ascii_case(&raw)) {
             templates.push(raw);
         }
     }
-    let path = pick_predicted_save_candidate(&templates, "");
+    let (path, path_exists) = match pick_local_save_candidate(&templates, "") {
+        Some(p) => (p, true),
+        None => (pick_predicted_save_candidate(&templates, ""), false),
+    };
     if path.trim().is_empty() {
         return Err("联网搜索与 AI 解析没有得到有效的 Windows 存档路径；请手动选择存档文件夹（或先选择游戏安装目录后再试）".into());
     }
@@ -3700,7 +3862,7 @@ pub fn ai_web_search_save(
         game_name: if !name.trim().is_empty() { name } else { final_name },
         appid: final_appid,
         path,
-        path_exists: false,
+        path_exists,
         cover,
         tokens,
         notes,
