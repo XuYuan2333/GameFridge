@@ -327,6 +327,7 @@ pub const SCROLL_MACRO: u32 = 2;
 pub const SCROLL_PROCESS: u32 = 3;
 pub const SCROLL_SETTINGS: u32 = 4;
 pub const SCROLL_SAVES: u32 = 5;
+pub const SCROLL_SAVE_DETAIL: u32 = 7;
 pub const SCROLL_LIBRARY: u32 = 6;
 
 struct ScrollGesture {

@@ -1,9 +1,9 @@
 {
-  "version": "0.34.0",
+  "version": "0.35.0",
   "asset": "GameToolbox.exe",
-  "sha256": "9e9ee3aeef8d0cd0a2a69945b0371750d7a481d4175310de65d8dcb1d3bbcee9",
-  "size": 5145088,
-  "tag": "v0.34.0",
-  "notes": "默认主题恢复为原版经典 ROG 红黑视觉（原配色、标题栏、导航、卡片、按钮与静态背景）；动态主题重做为「赤焰流纹」：9×13 顶点渐变网格实时计算流淌的绯红/冷蓝光场，连续丝绸纹理、无硬边圆斑/光带，每帧仅百来个顶点颜色、约 30fps，面板隐藏自动停止。设置 → 界面主题可随时切换两档。",
-  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.34.0"
+  "sha256": "cc173cc294739ea7266a1417f33d4fdede4d1e32f5d0b5efb849e665c892a7b3",
+  "size": 5221376,
+  "tag": "v0.35.0",
+  "notes": "存档页全面重构为「游戏库」：游戏库首页支持原生搜索、筛选（全部/Steam/其他平台/已同步）、排序（名称/平台/最近加入）、2列16:9封面卡片与空库引导；点击卡片进入游戏详情页，展示大封面、平台/AppID/加入时间、本机存档路径与文件统计、最近云同步状态，并提供上传/拉取存档、编辑、打开安装目录与两步确认删除；上传/拉取存档逻辑保持不变。saves.json 新增可选元数据字段并兼容旧数据。",
+  "release_url": "https://github.com/XuYuan2333/GameFridge/releases/tag/v0.35.0"
 }

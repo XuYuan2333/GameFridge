@@ -175,30 +175,33 @@ pub mod ids {
     pub const LIB_IMPORT: u64 = 164;
     pub const LIB_TOGGLE_ALL: u64 = 165;
     pub const LIB_ITEM_BASE: u64 = 0x5D00_0000;
+    /// 游戏库筛选 chips（全部 / Steam / 其他平台 / 本机存在）
+    pub const SAVE_FILTER_BASE: u64 = 0x5F10_0000;
+    /// 游戏库封面卡片（点击进入详情页）
+    pub const SAVE_CARD_BASE: u64 = 0x5F20_0000;
+    pub const SAVE_SORT: u64 = 166;
+    pub const SAVE_CLEAR_SEARCH: u64 = 167;
+    pub const SAVE_DETAIL_BACK: u64 = 168;
+    pub const SAVE_DETAIL_EDIT: u64 = 169;
+    pub const SAVE_DETAIL_DELETE: u64 = 170;
+    pub const SAVE_DETAIL_OPEN_DIR: u64 = 171;
+    pub const SAVE_DETAIL_OPEN_INSTALL: u64 = 172;
+    pub const SAVE_EMPTY_SCAN: u64 = 173;
+    pub const SAVE_EMPTY_MANUAL: u64 = 174;
+    pub const SAVE_DETAIL_EDIT_INFO: u64 = 176;
+    pub const SAVE_RESET_FILTER: u64 = 177;
 
-    pub fn save_toggle_id(idx: usize) -> u64 {
-        SAVE_TOGGLE_BASE + idx as u64
+    pub fn save_filter_id(idx: usize) -> u64 {
+        SAVE_FILTER_BASE + idx as u64
     }
-    pub fn save_toggle_idx(id: u64) -> Option<usize> {
-        dyn_off(id, SAVE_TOGGLE_BASE)
+    pub fn save_filter_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_FILTER_BASE)
     }
-    pub fn save_row_edit_id(idx: usize) -> u64 {
-        SAVE_ROW_EDIT_BASE + idx as u64
+    pub fn save_card_id(idx: usize) -> u64 {
+        SAVE_CARD_BASE + idx as u64
     }
-    pub fn save_row_edit_idx(id: u64) -> Option<usize> {
-        dyn_off(id, SAVE_ROW_EDIT_BASE)
-    }
-    pub fn save_row_del_id(idx: usize) -> u64 {
-        SAVE_ROW_DEL_BASE + idx as u64
-    }
-    pub fn save_row_del_idx(id: u64) -> Option<usize> {
-        dyn_off(id, SAVE_ROW_DEL_BASE)
-    }
-    /// 列表行（勾选 / 编辑 / 删除任意一个控件）对应的条目下标，用于焦点滚入。
-    pub fn save_row_idx(id: u64) -> Option<usize> {
-        save_toggle_idx(id)
-            .or_else(|| save_row_edit_idx(id))
-            .or_else(|| save_row_del_idx(id))
+    pub fn save_card_idx(id: u64) -> Option<usize> {
+        dyn_off(id, SAVE_CARD_BASE)
     }
     pub fn save_cover_result_id(idx: usize) -> u64 {
         SAVE_COVER_RESULT_BASE + idx as u64
@@ -360,7 +363,7 @@ impl Page {
             Page::Limiter => "帧率锁定",
             Page::Process => "进程管理",
             Page::Macros => "快捷磁贴",
-            Page::SaveSync => "存档同步",
+            Page::SaveSync => "游戏库",
             Page::Settings => "设置",
         }
     }
@@ -547,8 +550,10 @@ pub struct App {
     pub save_store: Arc<Mutex<crate::sync::SaveStore>>,
     /// 「存档」页列表滚动偏移
     pub save_sync_scroll: f32,
-    /// 「存档」页当前选中的游戏卡片（点击卡片后显示底部「上传存档 / 拉取存档」操作栏）
+    /// 当前打开详情页的游戏在 SaveStore.entries 中的下标（云同步逻辑仍按真实下标操作）
     pub save_selected: Option<usize>,
+    /// 游戏库页面状态：搜索 / 筛选 / 排序 / 详情视图 / 详情页本地存档统计缓存
+    pub save_ui: save_page::SaveLibraryUi,
     /// 添加 / 编辑游戏弹窗
     pub save_game_modal: Option<save_page::SaveGameModal>,
     /// 封面纹理缓存（key = 本地 .rgba 缓存路径；None = 解码失败占位）
@@ -757,6 +762,7 @@ impl App {
             save_store,
             save_sync_scroll: 0.0,
             save_selected: None,
+            save_ui: save_page::SaveLibraryUi::default(),
             save_game_modal: None,
             save_cover_tex: std::collections::HashMap::new(),
             save_preview_tex: Vec::new(),
@@ -845,10 +851,12 @@ impl App {
                     .lock()
                     .map(|s| !s.entries.is_empty())
                     .unwrap_or(false);
-                if has_entries {
-                    ids::save_toggle_id(0)
+                if self.save_ui.detail_key.is_some() {
+                    ids::SAVE_DETAIL_BACK
+                } else if has_entries {
+                    ids::save_card_id(0)
                 } else {
-                    ids::SAVE_ADD
+                    ids::SAVE_EMPTY_SCAN
                 }
             }
             Page::Settings => ids::SET_HOTKEY_PANEL_KEY,
@@ -1034,6 +1042,12 @@ impl App {
                 if self.settings.ai_api_key != text {
                     self.settings.ai_api_key = text;
                     self.settings_dirty = true;
+                }
+            }
+            id if id == save_page::FIELD_LIB_SEARCH => {
+                if self.save_ui.query != text {
+                    self.save_ui.query = text;
+                    self.save_sync_scroll = 0.0;
                 }
             }
             _ => self.commit_save_native_field(id, &text),
@@ -1330,6 +1344,7 @@ impl App {
             self.save_game_modal = None;
             self.save_sync_scroll = 0.0;
             self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
+            self.list_scroll.cancel_for(widgets::SCROLL_SAVE_DETAIL);
             self.args_modal = None;
             self.args_buf.clear();
             self.args_focus_pending = false;
@@ -1402,18 +1417,13 @@ impl App {
                     && self.cloud_login.is_none()
                     && self.save_cloud_choice.is_none()
                 {
-                    match self.nav.current() {
-                        Some(id) if ids::save_row_edit_idx(id).is_some() => {
-                            if let Some(i) = ids::save_row_edit_idx(id) {
-                                self.open_edit_game_modal(i, ctx);
-                            }
+                    // Y：在详情页编辑当前游戏；在列表页按焦点卡片进入编辑
+                    if self.save_ui.detail_key.is_some() {
+                        if let Some(i) = self.save_selected {
+                            self.open_edit_game_modal(i, ctx);
                         }
-                        Some(id) if ids::save_toggle_idx(id).is_some() => {
-                            if let Some(i) = ids::save_toggle_idx(id) {
-                                self.open_edit_game_modal(i, ctx);
-                            }
-                        }
-                        _ => {}
+                    } else if let Some(i) = self.nav.current().and_then(ids::save_card_idx) {
+                        self.open_edit_game_modal(i, ctx);
                     }
                 }
             }
@@ -2301,6 +2311,12 @@ impl App {
             self.close_save_game_modal(ctx);
             return;
         }
+        // 游戏库详情页：B / Esc 返回游戏库列表（不直接收起工具箱）
+        if self.page == Page::SaveSync && self.save_ui.detail_key.is_some() {
+            self.close_save_detail();
+            ctx.request_repaint();
+            return;
+        }
         // 冰箱结束任务确认框：B 取消
         if self.fridge_close_confirm.is_some() {
             self.cancel_fridge_close(ctx);
@@ -2782,11 +2798,19 @@ impl App {
             | ids::SAVE_CLOUD_ACCOUNT
             | ids::SAVE_REFRESH
             | ids::SAVE_ACTION_PUSH
-            | ids::SAVE_ACTION_PULL => self.handle_save_page_action(id, ctx),
-            _ if ids::save_toggle_idx(id).is_some()
-                || ids::save_row_edit_idx(id).is_some()
-                || ids::save_row_del_idx(id).is_some() =>
-            {
+            | ids::SAVE_ACTION_PULL
+            | ids::SAVE_SORT
+            | ids::SAVE_CLEAR_SEARCH
+            | ids::SAVE_DETAIL_BACK
+            | ids::SAVE_DETAIL_EDIT
+            | ids::SAVE_DETAIL_DELETE
+            | ids::SAVE_DETAIL_OPEN_DIR
+            | ids::SAVE_DETAIL_OPEN_INSTALL
+            | ids::SAVE_EMPTY_SCAN
+            | ids::SAVE_EMPTY_MANUAL
+            | ids::SAVE_DETAIL_EDIT_INFO
+            | ids::SAVE_RESET_FILTER => self.handle_save_page_action(id, ctx),
+            _ if ids::save_filter_idx(id).is_some() || ids::save_card_idx(id).is_some() => {
                 self.handle_save_page_action(id, ctx)
             }
             ids::NAV_SETTINGS => self.goto(Page::Settings),
@@ -3255,7 +3279,7 @@ impl App {
             (ids::NAV_LIMITER, "gauge", "锁帧", Page::Limiter),
             (ids::NAV_PROCESS, "cpu", "进程", Page::Process),
             (ids::NAV_MACROS, "bolt", "磁贴", Page::Macros),
-            (ids::NAV_SAVE, "sync", "存档", Page::SaveSync),
+            (ids::NAV_SAVE, "library", "游戏库", Page::SaveSync),
             (ids::NAV_SETTINGS, "gear", "设置", Page::Settings),
         ];
         let cell_w = rect.width() / items.len() as f32;

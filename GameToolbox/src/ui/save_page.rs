@@ -11,19 +11,133 @@ use crate::sync::{self, SaveEntry, SaveKind};
 use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, Rounding, Sense, Stroke, Ui};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const TOP_BAR_H: f32 = 46.0;
-const ACTION_BAR_H: f32 = 86.0;
-const CARD_H: f32 = 152.0;
-const CARD_GAP: f32 = 8.0;
-const COVER_H: f32 = 96.0;
+const CARD_H: f32 = 180.0;
+const CARD_GAP: f32 = 10.0;
+const COVER_H: f32 = 120.0;
 const MODAL_RESULTS_EXTRA_H: f32 = 214.0;
 
-// 原生输入框 ID（全局唯一）：名称 / 游戏安装文件夹 / 本机存档文件夹
+// 原生输入框 ID（全局唯一）：名称 / 游戏安装文件夹 / 本机存档文件夹 / 游戏库搜索
 const FIELD_NAME: u64 = 0x5F00_0001;
 const FIELD_GAME_DIR: u64 = 0x5F00_0002;
 const FIELD_PATH: u64 = 0x5F00_0003;
+pub(super) const FIELD_LIB_SEARCH: u64 = 0x5F00_0010;
+
+/// 游戏库页面（存档页）自己的视图状态：搜索、筛选、排序、详情页与本地存档统计缓存。
+#[derive(Clone, Debug, Default)]
+pub struct SaveLibraryUi {
+    /// 搜索关键词（游戏名 / AppID / 存档路径）
+    pub query: String,
+    /// 0 全部 / 1 Steam / 2 其他平台（含本地） / 3 已同步过
+    pub filter: u8,
+    /// 0 名称 / 1 平台 / 2 最近加入
+    pub sort: u8,
+    /// 当前打开详情的游戏（规范化名称键），None = 游戏库列表
+    pub detail_key: Option<String>,
+    pub detail_scroll: f32,
+    pub detail_delete_armed: bool,
+    pub detail_info_key: String,
+    pub detail_exists: bool,
+    pub detail_files: usize,
+    pub detail_bytes: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 以 16:9 封面源图裁切填满目标矩形的 UV（不拉伸变形）。
+fn cover_uv_fit(rect: Rect) -> Rect {
+    let dst = (rect.width() / rect.height().max(1.0)).max(0.01);
+    let src = 16.0 / 9.0;
+    if dst > src {
+        let vh = src / dst;
+        let pad = ((1.0 - vh) * 0.5).clamp(0.0, 0.5);
+        Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+    } else {
+        let vw = dst / src;
+        let pad = ((1.0 - vw) * 0.5).clamp(0.0, 0.5);
+        Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+    }
+}
+
+fn fmt_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn fmt_ago_short(ms: u64) -> String {
+    if ms == 0 {
+        return "从未同步".to_string();
+    }
+    let secs = now_unix_ms().saturating_sub(ms) / 1000;
+    if secs < 60 {
+        "刚刚".to_string()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86400)
+    }
+}
+
+/// 统计本机存档文件夹（不存在的返回 exists=false）；限制遍历规模避免 UI 卡顿。
+fn folder_summary(path: &str) -> (bool, usize, u64) {
+    let root = std::path::Path::new(path.trim());
+    if path.trim().is_empty() || !root.exists() {
+        return (false, 0, 0);
+    }
+    if root.is_file() {
+        let len = fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+        return (true, 1, len);
+    }
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
+    let mut visited_dirs = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited_dirs >= 64 || files >= 4096 {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            if files >= 4096 {
+                break;
+            }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(ent.path());
+            } else if ft.is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    (true, files, bytes)
+}
+
+fn infer_platform(appid: &str, install_dir: &str) -> String {
+    if !sync::sanitize_appid(appid).is_empty() {
+        "Steam".to_string()
+    } else if !install_dir.trim().is_empty() {
+        "本地".to_string()
+    } else {
+        String::new()
+    }
+}
 
 fn cover_key(appid: &str, name: &str) -> String {
     let a = sync::sanitize_appid(appid);
@@ -494,8 +608,63 @@ fn icon_button(
     clicked
 }
 
-fn save_card_index_for_focus(id: u64) -> Option<usize> {
-    ids::save_toggle_idx(id).or_else(|| ids::save_row_edit_idx(id))
+/// 垂直渐变（顶 → 底），用于封面底部压暗以保证叠加文字可读。
+fn draw_vertical_gradient(p: &Painter, rect: Rect, top_color: Color32, bottom_color: Color32) {
+    use egui::epaint::{Vertex, WHITE_UV};
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex {
+        pos: rect.left_top(),
+        uv: WHITE_UV,
+        color: top_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_top(),
+        uv: WHITE_UV,
+        color: top_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_bottom(),
+        uv: WHITE_UV,
+        color: bottom_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_bottom(),
+        uv: WHITE_UV,
+        color: bottom_color,
+    });
+    mesh.indices
+        .extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// 游戏库平台徽标（深色半透明胶囊 + 平台色圆点 + 名称），返回占用宽度。
+fn draw_platform_badge(p: &Painter, left: f32, cy: f32, label: &str, accent: Color32) -> f32 {
+    let text_font = bold(8.6);
+    let tw = p
+        .layout_no_wrap(label.to_string(), text_font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let w = tw + 24.0;
+    let rect = Rect::from_min_size(Pos2::new(left, cy - 10.0), egui::vec2(w, 20.0));
+    p.rect(
+        rect,
+        Rounding::same(10.0),
+        alpha(CARD, 232),
+        Stroke::new(1.0_f32, alpha(accent, 160)),
+    );
+    p.circle_filled(Pos2::new(rect.left() + 10.0, cy), 2.6, accent);
+    p.text(
+        Pos2::new(rect.left() + 16.0, cy),
+        Align2::LEFT_CENTER,
+        label,
+        text_font,
+        Color32::WHITE,
+    );
+    w
 }
 
 impl App {
@@ -1041,6 +1210,36 @@ impl App {
         }
     }
 
+    /// 云同步成功后记录该游戏的最近同步时间与类型（仅本地展示元数据，不改动云同步协议）。
+    fn mark_save_synced(&mut self, idx: usize, name: &str, kind: &str) {
+        let ts = now_unix_ms();
+        let mut updated = false;
+        if let Ok(mut st) = self.save_store.lock() {
+            let pos = if st
+                .entries
+                .get(idx)
+                .map(|e| sync::same_game(&e.appid, &e.name, "", name) || norm_name(&e.name) == norm_name(name))
+                .unwrap_or(false)
+            {
+                Some(idx)
+            } else {
+                st.entries
+                    .iter()
+                    .position(|e| e.name == name || norm_name(&e.name) == norm_name(name))
+            };
+            if let Some(i) = pos {
+                st.entries[i].last_sync_at = ts;
+                st.entries[i].last_sync_kind = kind.to_string();
+                st.save();
+                updated = true;
+            }
+        }
+        if updated {
+            // 详情页的本地存档统计（文件数量 / 大小）可能已变化，下一帧重新统计
+            self.save_ui.detail_info_key.clear();
+        }
+    }
+
     pub(super) fn poll_save_auto(&mut self, ctx: &Context) {
         while let Ok(msg) = self.save_auto_rx.try_recv() {
             match msg {
@@ -1112,12 +1311,15 @@ impl App {
                     }
                     match result {
                         Ok(crate::cloud::SingleSyncResult::Uploaded) => {
+                            self.mark_save_synced(idx, &name, "上传");
                             self.toast(format!("已上传云端存档：{}", name), false);
                         }
                         Ok(crate::cloud::SingleSyncResult::Downloaded) => {
+                            self.mark_save_synced(idx, &name, "拉取");
                             self.toast(format!("已拉取云端存档：{}", name), false);
                         }
                         Ok(crate::cloud::SingleSyncResult::Same) => {
+                            self.mark_save_synced(idx, &name, "校验");
                             self.toast(format!("云存档已是最新：{}", name), false);
                         }
                         Ok(crate::cloud::SingleSyncResult::NeedConfirm(compare)) => {
@@ -1263,7 +1465,11 @@ impl App {
                 self.nav.reset_base();
                 if let Some(idx) = pending {
                     self.save_selected = Some(idx);
-                    self.nav.focus(ids::save_toggle_id(idx));
+                    if self.page == Page::SaveSync && self.save_ui.detail_key.is_some() {
+                        self.nav.focus(ids::SAVE_ACTION_PUSH);
+                    } else {
+                        self.nav.focus(ids::save_card_id(idx));
+                    }
                 } else if self.page == Page::SaveSync {
                     self.nav.focus(ids::SAVE_CLOUD_ACCOUNT);
                 } else {
@@ -1566,6 +1772,15 @@ impl App {
                     sync: true,
                     cover: String::new(),
                     appid,
+                    platform: if c.platform.trim().is_empty() {
+                        infer_platform(&sync::sanitize_appid(""), &c.dir)
+                    } else {
+                        c.platform.trim().to_string()
+                    },
+                    install_dir: sync::normalize_win_path(&c.dir),
+                    added_at: now_unix_ms(),
+                    last_sync_at: 0,
+                    last_sync_kind: String::new(),
                 });
                 imported += 1;
             }
@@ -1738,6 +1953,7 @@ impl App {
             .and_then(|s| s.entries.get(idx).cloned());
         let Some(e) = entry else { return };
         self.native_input.blur();
+        self.save_ui.detail_delete_armed = false;
         self.save_bg_seq = self.save_bg_seq.wrapping_add(1);
         let gen = self.save_bg_seq;
         self.save_game_modal = Some(SaveGameModal {
@@ -1752,7 +1968,7 @@ impl App {
             },
             error: None,
             focus_pending: false,
-            game_dir: String::new(),
+            game_dir: e.install_dir.clone(),
             name_edit_at: None,
             auto_done_for: title_key(&e.name),
             ai_busy: false,
@@ -1790,7 +2006,11 @@ impl App {
             }
         }
         self.nav.reset_base();
-        self.nav.focus(ids::SAVE_ADD);
+        if self.page == Page::SaveSync && self.save_ui.detail_key.is_some() {
+            self.nav.focus(ids::SAVE_DETAIL_EDIT);
+        } else {
+            self.nav.focus(ids::SAVE_ADD);
+        }
         ctx.request_repaint();
     }
 
@@ -1847,6 +2067,9 @@ impl App {
         let editing = m.editing.clone();
         let cover = m.cover.trim().to_string();
         let new_appid = sync::sanitize_appid(m.appid.as_deref().unwrap_or(""));
+        let install_dir = sync::normalize_win_path(&m.game_dir);
+        let has_install_dir = !install_dir.is_empty() && std::path::Path::new(&install_dir).is_dir();
+        let fallback_platform = infer_platform(&new_appid, if has_install_dir { &install_dir } else { "" });
         let save_res: Result<(String, Vec<SaveEntry>), String> = (|| {
             let mut st = self.save_store.lock().map_err(|_| "存档数据忙".to_string())?;
             let edit_key = editing.as_deref().map(norm_name);
@@ -1878,6 +2101,15 @@ impl App {
                     e.kind = SaveKind::Folder;
                     e.cover = cover.clone();
                     e.appid = new_appid.clone();
+                    if has_install_dir {
+                        e.install_dir = install_dir.clone();
+                    }
+                    if !fallback_platform.is_empty() && (e.platform.trim().is_empty() || fallback_platform == "Steam") {
+                        e.platform = fallback_platform.clone();
+                    }
+                    if e.added_at == 0 {
+                        e.added_at = now_unix_ms();
+                    }
                 } else {
                     old_cover = String::new();
                     st.entries.push(SaveEntry {
@@ -1887,6 +2119,11 @@ impl App {
                         sync: true,
                         cover: cover.clone(),
                         appid: new_appid.clone(),
+                        platform: fallback_platform.clone(),
+                        install_dir: if has_install_dir { install_dir.clone() } else { String::new() },
+                        added_at: now_unix_ms(),
+                        last_sync_at: 0,
+                        last_sync_kind: String::new(),
                     });
                 }
             } else {
@@ -1898,6 +2135,11 @@ impl App {
                     sync: true,
                     cover: cover.clone(),
                     appid: new_appid.clone(),
+                    platform: fallback_platform.clone(),
+                    install_dir: if has_install_dir { install_dir.clone() } else { String::new() },
+                    added_at: now_unix_ms(),
+                    last_sync_at: 0,
+                    last_sync_kind: String::new(),
                 });
             }
             st.unignore_game(&name, &new_appid);
@@ -1909,6 +2151,18 @@ impl App {
             Ok((old_cover, rest)) => {
                 if !old_cover.is_empty() && old_cover != cover {
                     self.remove_cover_files(&old_cover, &rest);
+                }
+                // 如果是从详情页进入编辑并改名：详情页跟随到新名称，并刷新本地统计
+                if self.save_ui.detail_key.is_some() {
+                    let new_key = norm_name(&name);
+                    if let Some(key) = self.save_ui.detail_key.as_mut() {
+                        *key = new_key;
+                    }
+                    self.save_ui.detail_delete_armed = false;
+                    self.save_ui.detail_info_key.clear();
+                    if let Some(i) = rest.iter().position(|e| norm_name(&e.name) == norm_name(&name)) {
+                        self.save_selected = Some(i);
+                    }
                 }
                 self.close_save_game_modal(ctx);
                 self.toast("存档已保存", false);
@@ -1940,9 +2194,18 @@ impl App {
                 Some(s) if s > idx => self.save_selected = Some(s - 1),
                 _ => {}
             }
+            self.save_ui.detail_key = None;
+            self.save_ui.detail_delete_armed = false;
+            self.save_ui.detail_scroll = 0.0;
+            self.save_ui.detail_info_key.clear();
             self.remove_cover_files(&cover_path, &rest);
             self.toast(format!("已删除：{}", name), false);
-            self.nav.focus(ids::SAVE_ADD);
+            self.nav.reset_base();
+            if rest.is_empty() {
+                self.nav.focus(ids::SAVE_EMPTY_SCAN);
+            } else {
+                self.nav.focus(ids::save_card_id(idx.min(rest.len() - 1)));
+            }
         }
         ctx.request_repaint();
     }
@@ -2091,12 +2354,10 @@ impl App {
         }
     }
 
-    // ============================================================ 存档页绘制
+    // ============================================================ 存档页（游戏库）绘制
 
     pub fn page_save_sync(&mut self, ui: &mut Ui, area: Rect) {
         let ctx = ui.ctx().clone();
-        let body = area;
-        let cw = body.width();
         let p = ui.painter().clone();
 
         let entries = self
@@ -2105,28 +2366,33 @@ impl App {
             .map(|s| s.entries.clone())
             .unwrap_or_default();
         // 列表内封面缺失时后台自动补齐（并发 2，失败不重试）
-        // 添加/编辑弹窗打开时暂停列表自动刮削，避免和弹窗内的自动刮削 / AI 识别同时写同一张封面缓存。
+        // 添加/编辑弹窗打开时暂停自动刮削，避免和弹窗内的自动刮削 / AI 识别同时写同一张封面缓存。
         if self.save_game_modal.is_none() {
             self.ensure_save_covers(&ctx, &entries);
         }
-        let selected_idx = self.save_selected.filter(|&i| i < entries.len());
-        if selected_idx != self.save_selected {
-            self.save_selected = selected_idx;
+        // 详情页绑定到真实条目（按规范化名称键），条目被改名/删除时自动返回游戏库列表
+        let detail_idx = self
+            .save_ui
+            .detail_key
+            .as_ref()
+            .and_then(|k| entries.iter().position(|e| norm_name(&e.name) == *k));
+        if self.save_ui.detail_key.is_some() && detail_idx.is_none() {
+            self.save_ui.detail_key = None;
+            self.save_ui.detail_delete_armed = false;
+            self.save_ui.detail_scroll = 0.0;
+        }
+        if let Some(i) = detail_idx {
+            if self.save_selected != Some(i) {
+                self.save_selected = Some(i);
+            }
+        } else if self.save_ui.detail_key.is_none() {
+            self.save_selected = None;
         }
 
-        let busy = self.save_cloud_busy;
-        let active_idx = self.save_cloud_active;
-        let cloud_stage = self.save_cloud_stage.clone();
-        let cloud_fraction = self.save_cloud_fraction.clamp(0.0, 1.0);
-        let cloud_detail = self.save_cloud_detail.clone();
-        let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
-        let logged_in = auth.is_logged_in();
-        let cloud_user = auth.user_name.trim().to_string();
         let cover_texs: Vec<Option<egui::TextureId>> = entries
             .iter()
             .map(|e| self.save_cover_texture(&ctx, &e.cover))
             .collect();
-        let total_cards = entries.len();
         // 纹理缓存清理：删除 / 换封面后旧纹理不再常驻显存（弹窗打开时保留弹窗当前封面）
         if self.save_game_modal.is_none() && self.save_cover_tex.len() > entries.len() + 2 {
             let live: std::collections::HashSet<&str> =
@@ -2137,520 +2403,1439 @@ impl App {
         let modal_open = self.save_game_modal.is_some()
             || self.cloud_login.is_some()
             || self.save_cloud_choice.is_some();
-        let blocked =
-            modal_open || busy || self.list_scroll.click_blocked(SCROLL_SAVES);
-        let mut clicks: Vec<u64> = Vec::new();
+        let auth = crate::cloud::CloudAuth::from_settings(&self.settings);
+        let logged_in = auth.is_logged_in();
+        let cloud_user = auth.user_name.trim().to_string();
+        let busy = self.save_cloud_busy;
+        let active_idx = self.save_cloud_active;
+        let cloud_stage = self.save_cloud_stage.clone();
+        let cloud_fraction = self.save_cloud_fraction.clamp(0.0, 1.0);
+        let cloud_detail = self.save_cloud_detail.clone();
 
-        // ---------- 顶部：阿里云盘账号卡片 + 游戏库 + 刷新封面 + 添加 ----------
-        let top_rect = Rect::from_min_size(body.min, egui::vec2(cw, TOP_BAR_H));
-        let add_w = 68.0f32;
-        let refresh_w = 42.0f32;
-        let library_w = 74.0f32;
+        if let Some(idx) = detail_idx {
+            self.draw_save_detail(
+                ui,
+                &ctx,
+                &p,
+                area,
+                idx,
+                &entries,
+                &cover_texs,
+                modal_open,
+                logged_in,
+                &cloud_user,
+                busy,
+                active_idx,
+                &cloud_stage,
+                cloud_fraction,
+                &cloud_detail,
+            );
+        } else {
+            self.draw_save_library_home(
+                ui,
+                &ctx,
+                &p,
+                area,
+                &entries,
+                &cover_texs,
+                modal_open,
+                logged_in,
+                &cloud_user,
+                busy,
+                active_idx,
+                &cloud_stage,
+                cloud_fraction,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_save_library_home(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        p: &Painter,
+        area: Rect,
+        entries: &[SaveEntry],
+        cover_texs: &[Option<egui::TextureId>],
+        modal_open: bool,
+        logged_in: bool,
+        cloud_user: &str,
+        busy: bool,
+        active_idx: Option<usize>,
+        cloud_stage: &str,
+        cloud_fraction: f32,
+    ) {
+        let mut clicks: Vec<u64> = Vec::new();
+        let blocked = modal_open || self.list_scroll.click_blocked(SCROLL_SAVES);
+        let left = area.left();
+        let right = area.right();
+        let top = area.top();
+
+        // ---------- 顶部标题行：游戏库 + 数量 + 云盘账号胶囊 + 扫描 / 添加 ----------
+        let title_font = bold(16.0);
+        p.text(
+            Pos2::new(left + 2.0, top + 17.0),
+            Align2::LEFT_CENTER,
+            "游戏库",
+            title_font.clone(),
+            TEXT,
+        );
+        let title_w = p
+            .layout_no_wrap("游戏库".to_string(), title_font, TEXT)
+            .size()
+            .x;
+        let count_txt = format!("{} 款", entries.len());
+        let count_w = p
+            .layout_no_wrap(count_txt.clone(), prop(9.2), TEXT2)
+            .size()
+            .x
+            + 16.0;
+        let count_rect = Rect::from_min_size(
+            Pos2::new(left + 2.0 + title_w + 8.0, top + 6.0),
+            egui::vec2(count_w, 22.0),
+        );
+        p.rect_filled(count_rect, Rounding::same(11.0), CARD2);
+        p.text(
+            count_rect.center(),
+            Align2::CENTER_CENTER,
+            count_txt,
+            prop(9.2),
+            TEXT2,
+        );
+
+        let bar_h = 34.0f32;
         let gap = 6.0f32;
+        let add_w = 70.0f32;
+        let scan_w = 70.0f32;
+        let refresh_w = 34.0f32;
+        let cloud_w = 110.0f32;
         let add_rect = Rect::from_min_size(
-            Pos2::new(top_rect.right() - add_w, top_rect.top()),
-            egui::vec2(add_w, TOP_BAR_H),
+            Pos2::new(right - add_w, top),
+            egui::vec2(add_w, bar_h),
+        );
+        let scan_rect = Rect::from_min_size(
+            Pos2::new(add_rect.left() - gap - scan_w, top),
+            egui::vec2(scan_w, bar_h),
         );
         let refresh_rect = Rect::from_min_size(
-            Pos2::new(add_rect.left() - gap - refresh_w, top_rect.top()),
-            egui::vec2(refresh_w, TOP_BAR_H),
+            Pos2::new(scan_rect.left() - gap - refresh_w, top + 0.0),
+            egui::vec2(refresh_w, bar_h),
         );
-        let library_rect = Rect::from_min_size(
-            Pos2::new(refresh_rect.left() - gap - library_w, top_rect.top()),
-            egui::vec2(library_w, TOP_BAR_H),
-        );
-        let account_rect = Rect::from_min_max(
-            top_rect.min,
-            Pos2::new(library_rect.left() - gap, top_rect.bottom()),
+        let cloud_rect = Rect::from_min_size(
+            Pos2::new(refresh_rect.left() - gap - cloud_w, top),
+            egui::vec2(cloud_w, bar_h),
         );
         {
+            let nav = &mut self.nav;
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_ADD,
+                add_rect,
+                !blocked,
+                BtnKind::Primary,
+                Some("plus"),
+                "添加",
+            ) {
+                clicks.push(ids::SAVE_ADD);
+            }
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_LIBRARY,
+                scan_rect,
+                !blocked,
+                BtnKind::Soft,
+                Some("library"),
+                "扫描",
+            ) {
+                clicks.push(ids::SAVE_LIBRARY);
+            }
+            if icon_button(ui, p, nav, ids::SAVE_REFRESH, refresh_rect, "refresh", TEXT2, !blocked) {
+                clicks.push(ids::SAVE_REFRESH);
+            }
             let id = ids::SAVE_CLOUD_ACCOUNT;
-            let resp = ui.interact(account_rect, Id::new(id), Sense::click());
-            let focused = self.nav.register(id, account_rect);
-            if resp.clicked() && !blocked && !busy {
-                self.nav.focus(id);
+            let resp = ui.interact(cloud_rect, Id::new(id), Sense::click());
+            let focused = nav.register(id, cloud_rect);
+            let clicked = resp.clicked() && !blocked;
+            if clicked {
+                nav.focus(id);
                 clicks.push(id);
             }
             let hover_t = anim_bool(
                 ui.ctx(),
-                Id::new(("save_cloud_hover", id)),
-                !blocked && !busy && resp.hovered(),
+                Id::new(("save_cloud_pill", id)),
+                !blocked && resp.hovered(),
                 0.10,
             );
-            let fill = mix(CARD2, CARD_HOVER, hover_t);
-            let stroke = mix(BORDER, BORDER_LIGHT, hover_t);
-            p.rect(account_rect, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
-            let dot = Pos2::new(account_rect.left() + 16.0, account_rect.center().y - 9.0);
-            p.circle_filled(dot, 4.0, if logged_in { GREEN } else { alpha(TEXT3, 150) });
-            let text_x = account_rect.left() + 28.0;
-            let max_w = (account_rect.right() - 24.0 - text_x).max(40.0);
-            let (title, title_col) = if logged_in {
-                if cloud_user.is_empty() {
-                    ("阿里云盘 · 已登录".to_string(), TEXT)
-                } else {
-                    (format!("阿里云盘 · {}", cloud_user), TEXT)
-                }
-            } else {
-                ("扫码登录阿里云盘".to_string(), TEXT2)
-            };
-            text_elided(
-                &p,
-                Pos2::new(text_x, account_rect.center().y - 8.0),
-                Align2::LEFT_CENTER,
-                &title,
-                bold(11.8),
-                title_col,
-                max_w,
-            );
-            let (sub, sub_col) = if logged_in {
-                ("已连接 · 存档直传云端".to_string(), TEXT3)
-            } else {
-                ("无需填写参数，扫码即可".to_string(), TEXT3)
-            };
-            text_elided(
-                &p,
-                Pos2::new(text_x, account_rect.center().y + 9.0),
-                Align2::LEFT_CENTER,
-                &sub,
-                prop(9.4),
-                sub_col,
-                max_w,
+            p.rect(
+                cloud_rect,
+                Rounding::same(RADIUS_CTRL),
+                mix(CARD2, CARD_HOVER, hover_t),
+                Stroke::new(1.0_f32, mix(BORDER, BORDER_LIGHT, hover_t)),
             );
             draw_icon(
-                &p,
-                "chevron_right",
-                Pos2::new(account_rect.right() - 15.0, account_rect.center().y),
-                4.6,
-                TEXT3,
-                1.6,
+                p,
+                "cloud",
+                Pos2::new(cloud_rect.left() + 17.0, cloud_rect.center().y),
+                6.4,
+                if logged_in { BLUE } else { TEXT3 },
+                1.8,
             );
-            focus_ring(ui, &p, id, account_rect, 10.0, focused);
+            p.circle_filled(
+                Pos2::new(cloud_rect.right() - 12.0, cloud_rect.top() + 10.0),
+                2.8,
+                if logged_in { GREEN } else { alpha(TEXT3, 170) },
+            );
+            let label = if logged_in && !cloud_user.is_empty() {
+                cloud_user.to_string()
+            } else if logged_in {
+                "已连接".to_string()
+            } else {
+                "云盘未登录".to_string()
+            };
+            text_elided(
+                p,
+                Pos2::new(cloud_rect.left() + 30.0, cloud_rect.center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                prop(9.6),
+                if logged_in { TEXT } else { TEXT2 },
+                cloud_w - 44.0,
+            );
+            focus_ring(ui, p, id, cloud_rect, RADIUS_CTRL, focused);
         }
-        {
-            let id = ids::SAVE_REFRESH;
-            let resp = ui.interact(refresh_rect, Id::new(id), Sense::click());
-            let focused = self.nav.register(id, refresh_rect);
+
+        // 空库：保留顶部入口，居中显示引导卡片
+        if entries.is_empty() {
+            let body = Rect::from_min_max(
+                Pos2::new(left, top + 56.0),
+                Pos2::new(right, area.bottom()),
+            );
+            let cx = body.center().x;
+            let cy = body.center().y - 26.0;
+            let ic = Rect::from_center_size(Pos2::new(cx, cy - 66.0), egui::vec2(74.0, 74.0));
+            p.rect_filled(ic, Rounding::same(20.0), CARD2);
+            p.rect_stroke(ic, Rounding::same(20.0), Stroke::new(1.0_f32, BORDER));
+            draw_icon(p, "library", ic.center(), 18.0, BLUE, 1.8);
+            p.text(
+                Pos2::new(cx, cy + 8.0),
+                Align2::CENTER_CENTER,
+                "游戏库还是空的",
+                bold(15.0),
+                TEXT,
+            );
+            p.text(
+                Pos2::new(cx, cy + 32.0),
+                Align2::CENTER_CENTER,
+                "自动扫描本机 Steam / Epic / GOG / Xbox / Ubisoft 游戏，",
+                prop(9.8),
+                TEXT2,
+            );
+            p.text(
+                Pos2::new(cx, cy + 48.0),
+                Align2::CENTER_CENTER,
+                "也可以扫描文件夹或手动添加，自动匹配存档位置与封面。",
+                prop(9.8),
+                TEXT2,
+            );
+            let btn_w = 166.0f32;
+            let btn_h = 42.0f32;
+            let btn_gap = 10.0f32;
+            let total_w = btn_w * 2.0 + btn_gap;
+            let bx = cx - total_w * 0.5;
+            let by = cy + 82.0;
+            let scan_btn = Rect::from_min_size(Pos2::new(bx, by), egui::vec2(btn_w, btn_h));
+            let manual_btn = Rect::from_min_size(
+                Pos2::new(bx + btn_w + btn_gap, by),
+                egui::vec2(btn_w, btn_h),
+            );
+            let nav = &mut self.nav;
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_EMPTY_SCAN,
+                scan_btn,
+                !blocked,
+                BtnKind::Primary,
+                Some("library"),
+                "扫描本机游戏库",
+            ) {
+                clicks.push(ids::SAVE_EMPTY_SCAN);
+            }
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_EMPTY_MANUAL,
+                manual_btn,
+                !blocked,
+                BtnKind::Soft,
+                Some("plus"),
+                "手动添加游戏",
+            ) {
+                clicks.push(ids::SAVE_EMPTY_MANUAL);
+            }
+            p.text(
+                Pos2::new(cx, by + btn_h + 26.0),
+                Align2::CENTER_CENTER,
+                "添加后可对单个游戏手动上传 / 拉取云存档",
+                prop(9.0),
+                TEXT3,
+            );
+            for cid in clicks {
+                self.handle_save_page_action(cid, ctx);
+            }
+            return;
+        }
+
+        // ---------- 搜索栏 + 排序 ----------
+        let row_y = top + 46.0;
+        let row_h = 36.0f32;
+        let sort_w = 78.0f32;
+        let search_rect = Rect::from_min_max(
+            Pos2::new(left, row_y),
+            Pos2::new(right - sort_w - 8.0, row_y + row_h),
+        );
+        let sort_rect = Rect::from_min_max(
+            Pos2::new(right - sort_w, row_y),
+            Pos2::new(right, row_y + row_h),
+        );
+        let mut query_buf = self.save_ui.query.clone();
+        let active_search = self.native_input.active_id() == Some(FIELD_LIB_SEARCH);
+        let has_query_init = !query_buf.is_empty();
+        p.rect(
+            search_rect,
+            Rounding::same(RADIUS_CTRL),
+            if active_search {
+                mix(CARD2, BLUE_BG, 0.55)
+            } else {
+                CARD2
+            },
+            Stroke::new(
+                1.0_f32,
+                if active_search { BLUE } else { BORDER },
+            ),
+        );
+        draw_icon(
+            p,
+            "search",
+            Pos2::new(search_rect.left() + 17.0, search_rect.center().y),
+            6.2,
+            if active_search { BLUE } else { TEXT3 },
+            1.8,
+        );
+        let input_right = search_rect.right() - if has_query_init { 32.0 } else { 10.0 };
+        let input_rect = Rect::from_min_max(
+            Pos2::new(search_rect.left() + 30.0, search_rect.top() + 2.0),
+            Pos2::new(input_right, search_rect.bottom() - 2.0),
+        );
+        if !blocked {
+            self.native_input.field(
+                ui,
+                FIELD_LIB_SEARCH,
+                input_rect,
+                &mut query_buf,
+                "搜索游戏名、AppID 或存档路径",
+                native_input::FieldOpts::normal(48, 10.4),
+            );
+        }
+        if !active_search {
+            if query_buf.is_empty() {
+                p.text(
+                    Pos2::new(input_rect.left(), input_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "搜索游戏名、AppID 或存档路径",
+                    prop(10.2),
+                    TEXT3,
+                );
+            } else {
+                text_elided(
+                    p,
+                    Pos2::new(input_rect.left(), input_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &query_buf,
+                    prop(10.4),
+                    TEXT,
+                    input_rect.width() - 2.0,
+                );
+            }
+        }
+        let has_query = !query_buf.is_empty();
+        if has_query {
+            let clear_rect = Rect::from_center_size(
+                Pos2::new(search_rect.right() - 17.0, search_rect.center().y),
+                egui::vec2(24.0, 24.0),
+            );
+            let id = ids::SAVE_CLEAR_SEARCH;
+            let resp = ui.interact(clear_rect, Id::new(("lib_search_clear", id)), Sense::click());
+            let focused = self.nav.register(id, clear_rect);
+            let hover_t = anim_bool(
+                ui.ctx(),
+                Id::new(("lib_search_clear_hover", id)),
+                !blocked && resp.hovered(),
+                0.10,
+            );
+            p.circle_filled(
+                clear_rect.center(),
+                11.0,
+                mix(Color32::TRANSPARENT, CARD3, hover_t),
+            );
+            draw_icon(
+                p,
+                "close",
+                clear_rect.center(),
+                5.4,
+                mix(TEXT3, TEXT, hover_t),
+                1.9,
+            );
             if resp.clicked() && !blocked {
                 self.nav.focus(id);
                 clicks.push(id);
             }
+            focus_ring(ui, p, id, clear_rect, 12.0, focused);
+        }
+        if query_buf != self.save_ui.query {
+            self.save_ui.query = query_buf;
+            self.save_sync_scroll = 0.0;
+        }
+        let sort_label = match self.save_ui.sort {
+            0 => "名称 ↑",
+            1 => "平台 ↑",
+            _ => "最近加入",
+        };
+        if button(
+            ui,
+            p,
+            &mut self.nav,
+            ids::SAVE_SORT,
+            sort_rect,
+            !blocked,
+            BtnKind::Ghost,
+            None,
+            sort_label,
+        ) {
+            clicks.push(ids::SAVE_SORT);
+        }
+
+        // ---------- 筛选 chips + 数量 ----------
+        let chips: [(&str, u8); 4] = [
+            ("全部", 0),
+            ("Steam", 1),
+            ("其他平台", 2),
+            ("已同步", 3),
+        ];
+        let chip_y = row_y + row_h + 10.0;
+        let chip_h = 28.0f32;
+        let mut chip_x = left;
+        for (ci, (label, val)) in chips.iter().enumerate() {
+            let tw = p
+                .layout_no_wrap(label.to_string(), bold(10.2), TEXT)
+                .size()
+                .x;
+            let cw_chip = (tw + 24.0).max(48.0);
+            let cr = Rect::from_min_size(
+                Pos2::new(chip_x, chip_y),
+                egui::vec2(cw_chip, chip_h),
+            );
+            let id = ids::save_filter_id(ci);
+            let active = self.save_ui.filter == *val;
+            let resp = ui.interact(cr, Id::new(id), Sense::click());
+            let focused = self.nav.register(id, cr);
             let hover_t = anim_bool(
                 ui.ctx(),
-                Id::new(("save_refresh_hover", id)),
+                Id::new(("lib_chip_hover", id)),
                 !blocked && resp.hovered(),
                 0.10,
             );
-            let fill = mix(CARD2, CARD_HOVER, hover_t);
-            let stroke = mix(BORDER, BORDER_LIGHT, hover_t);
-            p.rect(refresh_rect, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
-            draw_icon(&p, "refresh", refresh_rect.center(), 6.6, TEXT2, 1.8);
-            focus_ring(ui, &p, id, refresh_rect, 10.0, focused);
-        }
-        if button(
-            ui,
-            &p,
-            &mut self.nav,
-            ids::SAVE_LIBRARY,
-            library_rect,
-            !modal_open,
-            BtnKind::Ghost,
-            Some("library"),
-            "游戏库",
-        ) {
-            self.pending_actions.push(ids::SAVE_LIBRARY);
-        }
-        if button(
-            ui,
-            &p,
-            &mut self.nav,
-            ids::SAVE_ADD,
-            add_rect,
-            !modal_open,
-            BtnKind::Soft,
-            Some("plus"),
-            "添加",
-        ) {
-            self.pending_actions.push(ids::SAVE_ADD);
-        }
-
-        // ---------- 状态行 ----------
-        let info_y = top_rect.bottom() + 11.0;
-        p.text(
-            Pos2::new(body.left() + 2.0, info_y),
-            Align2::LEFT_CENTER,
-            format!("本机 {} 个游戏", entries.len()),
-            prop(10.2),
-            TEXT3,
-        );
-        let (right, col) = if busy {
-            if cloud_stage.is_empty() {
-                ("正在同步…".to_string(), BLUE)
+            let fill = if active {
+                mix(CARD2, ROG_RED_BG, 0.78)
             } else {
-                (
-                    format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0),
-                    BLUE,
-                )
+                mix(CARD2, CARD_HOVER, hover_t)
+            };
+            let stroke = if active {
+                alpha(ROG_RED, 190)
+            } else {
+                mix(BORDER, BORDER_LIGHT, hover_t)
+            };
+            p.rect(cr, Rounding::same(chip_h * 0.5), fill, Stroke::new(1.0_f32, stroke));
+            if active {
+                p.circle_filled(
+                    Pos2::new(cr.left() + 12.0, cr.center().y),
+                    2.6,
+                    ROG_RED_BRIGHT,
+                );
             }
-        } else if !logged_in {
-            ("未登录阿里云盘".to_string(), TEXT3)
-        } else {
-            ("阿里云盘已连接".to_string(), GREEN)
-        };
-        p.text(
-            Pos2::new(body.right() - 2.0, info_y),
+            p.text(
+                Pos2::new(cr.center().x + if active { 4.0 } else { 0.0 }, cr.center().y),
+                Align2::CENTER_CENTER,
+                *label,
+                bold(10.2),
+                if active { TEXT } else { TEXT2 },
+            );
+            if resp.clicked() && !blocked {
+                self.nav.focus(id);
+                clicks.push(id);
+            }
+            focus_ring(ui, p, id, cr, chip_h * 0.5, focused);
+            chip_x += cw_chip + 6.0;
+        }
+
+        // ---------- 过滤 + 排序 ----------
+        let query_lower = self.save_ui.query.trim().to_lowercase();
+        let filter = self.save_ui.filter;
+        let mut view_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let q_ok = query_lower.is_empty()
+                    || e.name.to_lowercase().contains(&query_lower)
+                    || e.appid.to_lowercase().contains(&query_lower)
+                    || e.path.to_lowercase().contains(&query_lower)
+                    || e.platform.to_lowercase().contains(&query_lower);
+                let is_steam = e.platform.eq_ignore_ascii_case("steam") || !e.appid.trim().is_empty();
+                let f_ok = match filter {
+                    1 => is_steam,
+                    2 => !is_steam,
+                    3 => e.last_sync_at > 0,
+                    _ => true,
+                };
+                q_ok && f_ok
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match self.save_ui.sort {
+            0 => view_indices.sort_by(|&a, &b| {
+                entries[a].name.to_lowercase().cmp(&entries[b].name.to_lowercase())
+            }),
+            1 => view_indices.sort_by(|&a, &b| {
+                platform_rank(&entries[a].platform)
+                    .cmp(&platform_rank(&entries[b].platform))
+                    .then_with(|| entries[a].name.to_lowercase().cmp(&entries[b].name.to_lowercase()))
+            }),
+            _ => view_indices.sort_by(|&a, &b| {
+                entries[b]
+                    .added_at
+                    .cmp(&entries[a].added_at)
+                    .then_with(|| entries[a].name.to_lowercase().cmp(&entries[b].name.to_lowercase()))
+            }),
+        }
+        text_elided(
+            p,
+            Pos2::new(right, chip_y + chip_h * 0.5),
             Align2::RIGHT_CENTER,
-            right,
-            prop(10.2),
-            col,
+            &format!("显示 {} / 共 {}", view_indices.len(), entries.len()),
+            prop(9.0),
+            TEXT3,
+            (right - chip_x - 8.0).max(60.0),
         );
 
-        // ---------- 2 列游戏卡片网格 ----------
-        let grid_top = top_rect.bottom() + 24.0;
-        let action_bar_rect = selected_idx.map(|_| {
-            Rect::from_min_size(
-                Pos2::new(body.left(), body.bottom() - ACTION_BAR_H),
-                egui::vec2(cw, ACTION_BAR_H),
-            )
-        });
-        let grid_bottom = (body.bottom()
-            - if action_bar_rect.is_some() {
-                ACTION_BAR_H + 10.0
-            } else {
-                4.0
-            })
-        .max(grid_top + 80.0);
+        // ---------- 封面网格 ----------
+        let grid_top = chip_y + chip_h + 12.0;
         let view = Rect::from_min_max(
-            Pos2::new(body.left(), grid_top),
-            Pos2::new(body.right() - 10.0, grid_bottom),
+            Pos2::new(left, grid_top),
+            Pos2::new(right - 10.0, area.bottom()),
         );
         let track = Rect::from_min_max(
-            Pos2::new(body.right() - 8.0, grid_top),
-            Pos2::new(body.right(), grid_bottom),
+            Pos2::new(right - 8.0, grid_top),
+            Pos2::new(right, area.bottom()),
         );
-        let view_h = view.height();
-
-        if total_cards == 0 {
+        let view_h = view.height().max(0.0);
+        if view_indices.is_empty() {
             let cx = view.center().x;
-            let cy = view.center().y - 8.0;
-            let ic = Rect::from_center_size(Pos2::new(cx, cy - 30.0), egui::vec2(56.0, 56.0));
-            p.rect_filled(ic, Rounding::same(16.0), BLUE_BG);
-            draw_icon(&p, "folder", ic.center(), 12.0, BLUE, 1.9);
+            let cy = view.center().y - 20.0;
+            let ic = Rect::from_center_size(Pos2::new(cx, cy - 34.0), egui::vec2(56.0, 56.0));
+            p.rect_filled(ic, Rounding::same(16.0), CARD2);
+            p.rect_stroke(ic, Rounding::same(16.0), Stroke::new(1.0_f32, BORDER));
+            draw_icon(p, "search", ic.center(), 13.0, TEXT3, 1.8);
             p.text(
-                Pos2::new(cx, cy + 22.0),
+                Pos2::new(cx, cy + 14.0),
                 Align2::CENTER_CENTER,
-                "还没有可同步的游戏",
+                "没有找到匹配的游戏",
                 bold(12.6),
-                TEXT2,
+                TEXT,
             );
             p.text(
-                Pos2::new(cx, cy + 43.0),
+                Pos2::new(cx, cy + 34.0),
                 Align2::CENTER_CENTER,
-                "点右上角「游戏库」自动搜索本机游戏，或点「添加」手动录入",
-                prop(10.2),
+                "试试更换关键词，或清除搜索与筛选条件",
+                prop(9.6),
                 TEXT3,
             );
-        } else {
-            let card_w = ((view.width() - CARD_GAP) * 0.5).max(120.0);
-            let stride_x = card_w + CARD_GAP;
-            let stride_y = CARD_H + CARD_GAP;
-            let rows = total_cards.div_ceil(2);
-            let total_h = rows as f32 * stride_y - CARD_GAP;
-            let max_scroll = (total_h - view_h).max(0.0);
-            if self.list_scroll.focus_changed(SCROLL_SAVES, self.nav.current()) {
-                if let Some(cur) = self.nav.current() {
-                    if let Some(idx) = save_card_index_for_focus(cur) {
-                        let row = idx / 2;
-                        let top = row as f32 * stride_y;
-                        if top < self.save_sync_scroll {
-                            self.save_sync_scroll = top;
+            let btn_rect = Rect::from_center_size(
+                Pos2::new(cx, cy + 72.0),
+                egui::vec2(160.0, 38.0),
+            );
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::SAVE_RESET_FILTER,
+                btn_rect,
+                !blocked,
+                BtnKind::Soft,
+                Some("close"),
+                "清除搜索和筛选",
+            ) {
+                clicks.push(ids::SAVE_RESET_FILTER);
+            }
+            for cid in clicks {
+                self.handle_save_page_action(cid, ctx);
+            }
+            return;
+        }
+
+        let card_w = ((view.width() - CARD_GAP) * 0.5).max(120.0);
+        let stride_x = card_w + CARD_GAP;
+        let stride_y = CARD_H + CARD_GAP;
+        let rows = view_indices.len().div_ceil(2);
+        let total_h = rows as f32 * stride_y - CARD_GAP;
+        let max_scroll = (total_h - view_h).max(0.0);
+        if self.list_scroll.focus_changed(SCROLL_SAVES, self.nav.current()) {
+            if let Some(cur) = self.nav.current() {
+                if let Some(ei) = ids::save_card_idx(cur) {
+                    if let Some(pos) = view_indices.iter().position(|&x| x == ei) {
+                        let row = pos / 2;
+                        let top_y = row as f32 * stride_y;
+                        if top_y < self.save_sync_scroll {
+                            self.save_sync_scroll = top_y;
                         }
-                        if top + CARD_H > self.save_sync_scroll + view_h {
-                            self.save_sync_scroll = top + CARD_H - view_h;
+                        if top_y + CARD_H > self.save_sync_scroll + view_h {
+                            self.save_sync_scroll = top_y + CARD_H - view_h;
                         }
                     }
                 }
             }
-            scroll_begin(
-                ui,
-                &mut self.list_scroll,
-                SCROLL_SAVES,
-                view,
-                track,
-                &mut self.save_sync_scroll,
-                view_h,
-                total_h,
-                !modal_open,
-            );
-            self.save_sync_scroll = self.save_sync_scroll.clamp(0.0, max_scroll);
-            let pointer_pos = ctx.pointer_hover_pos();
-            let prev_clip = ui.clip_rect();
-            ui.set_clip_rect(prev_clip.intersect(view));
-            let clipped = p.with_clip_rect(view);
+        }
+        scroll_begin(
+            ui,
+            &mut self.list_scroll,
+            SCROLL_SAVES,
+            view,
+            track,
+            &mut self.save_sync_scroll,
+            view_h,
+            total_h,
+            !blocked,
+        );
+        self.save_sync_scroll = self.save_sync_scroll.clamp(0.0, max_scroll);
+        let pointer_pos = ctx.pointer_hover_pos();
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(prev_clip.intersect(view));
+        let clipped = p.with_clip_rect(view);
+        {
             let nav = &mut self.nav;
-            for di in 0..total_cards {
-                let col = di % 2;
-                let row = di / 2;
-                let left = view.left() + col as f32 * stride_x;
-                let top = view.top() + row as f32 * stride_y - self.save_sync_scroll;
-                let cr = Rect::from_min_size(Pos2::new(left, top), egui::vec2(card_w, CARD_H));
+            for (pos, &ei) in view_indices.iter().enumerate() {
+                let col = pos % 2;
+                let row = pos / 2;
+                let cr_left = view.left() + col as f32 * stride_x;
+                let cr_top = view.top() + row as f32 * stride_y - self.save_sync_scroll;
+                let cr = Rect::from_min_size(Pos2::new(cr_left, cr_top), egui::vec2(card_w, CARD_H));
+                let card_id = ids::save_card_id(ei);
                 let onscreen = cr.bottom() >= view.top() - 4.0 && cr.top() <= view.bottom() + 4.0;
-                let e = &entries[di];
-                let toggle_id = ids::save_toggle_id(di);
-                let edit_id = ids::save_row_edit_id(di);
-                let edit_rect = Rect::from_center_size(
-                    Pos2::new(cr.right() - 20.0, cr.bottom() - 19.0),
-                    egui::vec2(28.0, 28.0),
-                );
                 if !onscreen {
-                    nav.register(toggle_id, cr);
-                    nav.register(edit_id, edit_rect);
+                    nav.register(card_id, cr);
                     continue;
                 }
-                let resp = ui.interact(cr, Id::new(toggle_id), Sense::click());
-                let focused_toggle = nav.register(toggle_id, cr);
+                let e = &entries[ei];
+                let resp = ui.interact(cr, Id::new(("save_card", card_id)), Sense::click());
+                let focused = nav.register(card_id, cr);
                 let hovered = pointer_pos
                     .map(|pos| cr.contains(pos) && view.contains(pos))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && !blocked;
                 let hover_t = anim_bool(
                     ui.ctx(),
-                    Id::new(("save_card_hover", toggle_id)),
+                    Id::new(("save_card_hover", card_id)),
                     hovered,
                     0.10,
                 );
-                let is_active = busy && active_idx == Some(di);
-                let is_selected = selected_idx == Some(di);
-                let card_enabled = !blocked && !busy;
-                let sel_t = anim_bool(
-                    ui.ctx(),
-                    Id::new(("save_card_sel", toggle_id)),
-                    is_selected || is_active,
-                    0.14,
+                let is_active = busy && active_idx == Some(ei);
+                let fill = mix(CARD2, CARD_HOVER, hover_t);
+                let stroke = mix(BORDER, BORDER_LIGHT, hover_t);
+                clipped.rect(
+                    cr,
+                    Rounding::same(12.0),
+                    fill,
+                    Stroke::new(1.0_f32, if is_active { alpha(BLUE, 190) } else { stroke }),
                 );
-                let fill = mix(mix(CARD2, CARD_HOVER, hover_t), BLUE_BG, 0.60 * sel_t);
-                let stroke = mix(
-                    mix(BORDER, BORDER_LIGHT, hover_t),
-                    BLUE,
-                    0.85 * sel_t,
-                );
-                clipped.rect(cr, Rounding::same(12.0), fill, Stroke::new(1.0_f32, stroke));
-
-                // 封面 16:9
+                // 封面：16:9 源图按目标比例裁切填满，不拉伸
                 let cover_rect = Rect::from_min_max(
                     Pos2::new(cr.left() + 6.0, cr.top() + 6.0),
                     Pos2::new(cr.right() - 6.0, cr.top() + 6.0 + COVER_H),
                 );
                 clipped.rect_filled(cover_rect, Rounding::same(8.0), CARD3);
-                if let Some(Some(tex)) = cover_texs.get(di) {
+                if let Some(Some(tex)) = cover_texs.get(ei) {
                     clipped.image(
                         *tex,
                         cover_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        cover_uv_fit(cover_rect),
                         Color32::WHITE,
+                    );
+                    draw_vertical_gradient(
+                        &clipped,
+                        Rect::from_min_max(
+                            Pos2::new(cover_rect.left(), cover_rect.bottom() - 44.0),
+                            Pos2::new(cover_rect.right(), cover_rect.bottom()),
+                        ),
+                        Color32::TRANSPARENT,
+                        alpha(Color32::BLACK, 130),
                     );
                 } else {
                     draw_icon(
                         &clipped,
                         "gamepad",
-                        cover_rect.center(),
-                        11.0,
-                        alpha(TEXT3, 180),
+                        Pos2::new(cover_rect.center().x, cover_rect.center().y - 4.0),
+                        13.0,
+                        alpha(TEXT3, 170),
                         1.6,
                     );
-                }
-                // 云同步徽标：空闲时为云朵，同步中高亮显示
-                let badge = Pos2::new(cover_rect.right() - 16.0, cover_rect.top() + 16.0);
-                if is_active {
-                    clipped.circle_filled(badge, 13.0, BLUE);
-                    draw_icon(&clipped, "cloud", badge, 5.8, Color32::WHITE, 1.8);
-                } else {
-                    clipped.circle_filled(badge, 13.0, alpha(CARD, 225));
-                    clipped.circle_stroke(badge, 12.0, Stroke::new(1.2_f32, alpha(BORDER_LIGHT, 220)));
-                    draw_icon(&clipped, "cloud", badge, 5.2, alpha(TEXT2, 220), 1.5);
-                }
-
-                // 名称 + 同步状态
-                text_elided(
-                    &clipped,
-                    Pos2::new(cr.left() + 10.0, cr.top() + 6.0 + COVER_H + 16.0),
-                    Align2::LEFT_CENTER,
-                    &e.name,
-                    bold(12.0),
-                    mix(TEXT2, TEXT, sel_t),
-                    card_w - 46.0,
-                );
-                if is_active && !cloud_stage.is_empty() {
-                    let track = Rect::from_min_max(
-                        Pos2::new(cover_rect.left() + 2.0, cover_rect.bottom() - 7.0),
-                        Pos2::new(cover_rect.right() - 2.0, cover_rect.bottom() - 3.0),
+                    clipped.text(
+                        Pos2::new(cover_rect.center().x, cover_rect.center().y + 20.0),
+                        Align2::CENTER_CENTER,
+                        "暂无封面",
+                        prop(8.4),
+                        alpha(TEXT3, 190),
                     );
-                    clipped.rect_filled(track, Rounding::same(2.0), alpha(Color32::BLACK, 140));
-                    let fill_w = (track.width() * cloud_fraction).max(0.0);
-                    if fill_w > 0.5 {
-                        let frect = Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
-                        clipped.rect_filled(frect, Rounding::same(2.0), BLUE);
+                }
+                // 平台徽标（左上角）
+                if !e.platform.trim().is_empty() {
+                    draw_platform_badge(
+                        &clipped,
+                        cover_rect.left() + 8.0,
+                        cover_rect.top() + 15.0,
+                        &e.platform,
+                        platform_color(&e.platform).0,
+                    );
+                }
+                // 同步中进度覆盖（封面底部）
+                if is_active {
+                    let track_rect = Rect::from_min_max(
+                        Pos2::new(cover_rect.left() + 2.0, cover_rect.bottom() - 9.0),
+                        Pos2::new(cover_rect.right() - 2.0, cover_rect.bottom() - 4.0),
+                    );
+                    clipped.rect_filled(track_rect, Rounding::same(2.5), alpha(Color32::BLACK, 160));
+                    let fw = (track_rect.width() * cloud_fraction).max(0.0);
+                    if fw > 0.5 {
+                        clipped.rect_filled(
+                            Rect::from_min_size(track_rect.min, egui::vec2(fw, track_rect.height())),
+                            Rounding::same(2.5),
+                            BLUE,
+                        );
                     }
-                }
-                let active_status = if cloud_stage.is_empty() {
-                    "正在同步…".to_string()
-                } else {
-                    format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0)
-                };
-                let (status, st_col): (String, Color32) = if is_active {
-                    (active_status, BLUE)
-                } else if is_selected {
-                    ("已选中 · 请按下方按钮".to_string(), BLUE)
-                } else if !logged_in {
-                    ("点按选择 · 需登录云盘".to_string(), TEXT3)
-                } else {
-                    ("点按选择游戏".to_string(), TEXT3)
-                };
-                text_elided(
-                    &clipped,
-                    Pos2::new(cr.left() + 10.0, cr.top() + 6.0 + COVER_H + 35.0),
-                    Align2::LEFT_CENTER,
-                    &status,
-                    prop(9.8),
-                    st_col,
-                    card_w - 54.0,
-                );
-
-                // 小编辑按钮
-                let edit_clicked = icon_button(
-                    ui,
-                    &clipped,
-                    nav,
-                    edit_id,
-                    edit_rect,
-                    "edit",
-                    TEXT2,
-                    card_enabled,
-                );
-                if edit_clicked {
-                    clicks.push(edit_id);
-                } else if resp.clicked() && card_enabled {
-                    nav.focus(toggle_id);
-                    clicks.push(toggle_id);
-                }
-                focus_ring(ui, &clipped, toggle_id, cr, 12.0, focused_toggle);
-            }
-            ui.set_clip_rect(prev_clip);
-            scroll_draw(
-                &p,
-                &self.list_scroll,
-                SCROLL_SAVES,
-                track,
-                self.save_sync_scroll,
-                view_h,
-                total_h,
-            );
-        }
-
-        // ---------- 选中游戏后的底部操作栏：用户主动按「上传存档 / 拉取存档」 ----------
-        if let (Some(si), Some(bar)) = (selected_idx, action_bar_rect) {
-            if let Some(e) = entries.get(si) {
-                let nav = &mut self.nav;
-                p.rect(bar, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, alpha(BLUE, 150)));
-                text_elided(
-                    &p,
-                    Pos2::new(bar.left() + 12.0, bar.top() + 14.0),
-                    Align2::LEFT_CENTER,
-                    &e.name,
-                    bold(11.6),
-                    TEXT,
-                    bar.width() - 24.0,
-                );
-                text_elided(
-                    &p,
-                    Pos2::new(bar.left() + 12.0, bar.top() + 30.0),
-                    Align2::LEFT_CENTER,
-                    &if e.path.trim().is_empty() { "未设置本机存档文件夹".to_string() } else { e.path.clone() },
-                    prop(8.8),
-                    TEXT3,
-                    bar.width() - 24.0,
-                );
-                let btn_y = bar.top() + 43.0;
-                let btn_h = 34.0f32;
-                let gap = 8.0f32;
-                let btn_w = ((bar.width() - 24.0 - gap) * 0.5).max(80.0);
-                if busy {
-                    // 同步进行中：操作按钮替换为进度条 + 阶段 / 百分比 / 已传输大小
                     let stage_txt = if cloud_stage.is_empty() {
-                        "正在同步…".to_string()
+                        "同步中…".to_string()
                     } else {
-                        cloud_stage.clone()
-                    };
-                    let left_txt = if cloud_detail.is_empty() {
-                        stage_txt
-                    } else {
-                        format!("{} · {}", stage_txt, cloud_detail)
+                        format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0)
                     };
                     text_elided(
-                        &p,
-                        Pos2::new(bar.left() + 12.0, btn_y + 5.0),
-                        Align2::LEFT_CENTER,
-                        &left_txt,
-                        prop(10.0),
-                        BLUE,
-                        bar.width() - 84.0,
-                    );
-                    p.text(
-                        Pos2::new(bar.right() - 12.0, btn_y + 5.0),
+                        &clipped,
+                        Pos2::new(cover_rect.right() - 10.0, cover_rect.bottom() - 20.0),
                         Align2::RIGHT_CENTER,
-                        format!("{:.0}%", cloud_fraction * 100.0),
-                        bold(10.6),
-                        TEXT,
+                        &stage_txt,
+                        bold(8.6),
+                        Color32::WHITE,
+                        cover_rect.width() - 20.0,
                     );
-                    let track = Rect::from_min_max(
-                        Pos2::new(bar.left() + 12.0, btn_y + 18.0),
-                        Pos2::new(bar.right() - 12.0, btn_y + 27.0),
-                    );
-                    p.rect_filled(track, Rounding::same(4.5), CARD3);
-                    let fill_w = track.width() * cloud_fraction;
-                    if fill_w > 0.6 {
-                        let frect = Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
-                        p.rect_filled(frect, Rounding::same(4.5), BLUE);
-                    }
-                } else {
-                    let push_rect = Rect::from_min_size(
-                        Pos2::new(bar.left() + 12.0, btn_y),
-                        egui::vec2(btn_w, btn_h),
-                    );
-                    let pull_rect = Rect::from_min_size(
-                        Pos2::new(push_rect.right() + gap, btn_y),
-                        egui::vec2(btn_w, btn_h),
-                    );
-                    if button(
-                        ui,
-                        &p,
-                        nav,
-                        ids::SAVE_ACTION_PUSH,
-                        push_rect,
-                        !blocked,
-                        BtnKind::Primary,
-                        Some("cloud"),
-                        "上传存档",
-                    ) {
-                        clicks.push(ids::SAVE_ACTION_PUSH);
-                    }
-                    if button(
-                        ui,
-                        &p,
-                        nav,
-                        ids::SAVE_ACTION_PULL,
-                        pull_rect,
-                        !blocked,
-                        BtnKind::Soft,
-                        Some("download"),
-                        "拉取存档",
-                    ) {
-                        clicks.push(ids::SAVE_ACTION_PULL);
-                    }
                 }
+                // 底部信息区：标题 + 平台 / 同步摘要 + 箭头
+                let info_top = cover_rect.bottom();
+                text_elided(
+                    &clipped,
+                    Pos2::new(cr.left() + 11.0, info_top + 17.0),
+                    Align2::LEFT_CENTER,
+                    &e.name,
+                    bold(11.8),
+                    TEXT,
+                    card_w - 34.0,
+                );
+                let platform_label = if e.platform.trim().is_empty() {
+                    "本地游戏"
+                } else {
+                    e.platform.trim()
+                };
+                let sub = if e.last_sync_at > 0 {
+                    let kind = if e.last_sync_kind.is_empty() {
+                        "同步"
+                    } else {
+                        e.last_sync_kind.as_str()
+                    };
+                    format!("{} · {} · {}", platform_label, kind, fmt_ago_short(e.last_sync_at))
+                } else if !e.platform.trim().is_empty() {
+                    format!("{} · 尚未同步", e.platform.trim())
+                } else {
+                    "本地游戏 · 尚未同步".to_string()
+                };
+                text_elided(
+                    &clipped,
+                    Pos2::new(cr.left() + 11.0, info_top + 36.0),
+                    Align2::LEFT_CENTER,
+                    &sub,
+                    prop(8.8),
+                    if e.last_sync_at > 0 { TEXT2 } else { TEXT3 },
+                    card_w - 36.0,
+                );
+                draw_icon(
+                    &clipped,
+                    "chevron_right",
+                    Pos2::new(cr.right() - 16.0, info_top + 25.0),
+                    5.0,
+                    alpha(TEXT3, 190),
+                    1.8,
+                );
+                if resp.clicked() && !blocked {
+                    nav.focus(card_id);
+                    clicks.push(card_id);
+                }
+                focus_ring(ui, &clipped, card_id, cr, 12.0, focused);
+            }
+        }
+        ui.set_clip_rect(prev_clip);
+        scroll_draw(
+            p,
+            &self.list_scroll,
+            SCROLL_SAVES,
+            track,
+            self.save_sync_scroll,
+            view_h,
+            total_h,
+        );
+
+        for cid in clicks {
+            self.handle_save_page_action(cid, ctx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_save_detail(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        p: &Painter,
+        area: Rect,
+        idx: usize,
+        entries: &[SaveEntry],
+        cover_texs: &[Option<egui::TextureId>],
+        modal_open: bool,
+        logged_in: bool,
+        cloud_user: &str,
+        busy: bool,
+        active_idx: Option<usize>,
+        cloud_stage: &str,
+        cloud_fraction: f32,
+        cloud_detail: &str,
+    ) {
+        let e = &entries[idx];
+        let mut clicks: Vec<u64> = Vec::new();
+        let blocked = modal_open || self.list_scroll.click_blocked(SCROLL_SAVE_DETAIL);
+        let left = area.left();
+        let right = area.right();
+        let top = area.top();
+
+        // 本机存档统计缓存：进入详情 / 同步完成 / 路径变化后重新统计一次，避免每帧扫盘
+        let info_key = format!("{}|{}", norm_name(&e.name), e.path);
+        if self.save_ui.detail_info_key != info_key {
+            let (exists, files, bytes) = folder_summary(&e.path);
+            self.save_ui.detail_exists = exists;
+            self.save_ui.detail_files = files;
+            self.save_ui.detail_bytes = bytes;
+            self.save_ui.detail_info_key = info_key;
+        }
+
+        // 顶栏：返回游戏库 + 编辑
+        let bar_h = 36.0f32;
+        let back_rect = Rect::from_min_size(Pos2::new(left, top), egui::vec2(96.0, bar_h));
+        let edit_rect = Rect::from_min_size(
+            Pos2::new(right - 74.0, top),
+            egui::vec2(74.0, bar_h),
+        );
+        {
+            let nav = &mut self.nav;
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_DETAIL_BACK,
+                back_rect,
+                !blocked,
+                BtnKind::Ghost,
+                Some("chevron_left"),
+                "游戏库",
+            ) {
+                clicks.push(ids::SAVE_DETAIL_BACK);
+            }
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_DETAIL_EDIT,
+                edit_rect,
+                !blocked,
+                BtnKind::Soft,
+                Some("edit"),
+                "编辑",
+            ) {
+                clicks.push(ids::SAVE_DETAIL_EDIT);
             }
         }
 
+        let view = Rect::from_min_max(
+            Pos2::new(left, top + bar_h + 10.0),
+            Pos2::new(right - 10.0, area.bottom()),
+        );
+        let track = Rect::from_min_max(
+            Pos2::new(right - 8.0, view.top()),
+            Pos2::new(right, area.bottom()),
+        );
+        const TOTAL_H: f32 = 660.0;
+        let view_h = view.height().max(0.0);
+        let max_scroll_pre = (TOTAL_H - view_h).max(0.0);
+        if self.list_scroll.focus_changed(SCROLL_SAVE_DETAIL, self.nav.current()) {
+            if let Some(cur) = self.nav.current() {
+                let bottom_ctrl = matches!(
+                    cur,
+                    ids::SAVE_DETAIL_OPEN_DIR
+                        | ids::SAVE_CLOUD_ACCOUNT
+                        | ids::SAVE_DETAIL_EDIT_INFO
+                        | ids::SAVE_DETAIL_DELETE
+                        | ids::SAVE_DETAIL_OPEN_INSTALL
+                );
+                if bottom_ctrl {
+                    self.save_ui.detail_scroll = max_scroll_pre;
+                } else if matches!(cur, ids::SAVE_DETAIL_BACK | ids::SAVE_DETAIL_EDIT) {
+                    self.save_ui.detail_scroll = 0.0;
+                }
+            }
+        }
+        scroll_begin(
+            ui,
+            &mut self.list_scroll,
+            SCROLL_SAVE_DETAIL,
+            view,
+            track,
+            &mut self.save_ui.detail_scroll,
+            view_h,
+            TOTAL_H,
+            !modal_open,
+        );
+        let max_scroll = (TOTAL_H - view_h).max(0.0);
+        self.save_ui.detail_scroll = self.save_ui.detail_scroll.clamp(0.0, max_scroll);
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(prev_clip.intersect(view));
+        let clipped = p.with_clip_rect(view);
+        let x = view.left();
+        let w = view.width();
+        let mut cy = view.top() - self.save_ui.detail_scroll;
+
+        // 1) 大封面 Hero（16:9 源图裁切填满）
+        let hero = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, 232.0));
+        clipped.rect(hero, Rounding::same(14.0), CARD2, Stroke::new(1.0_f32, BORDER));
+        if let Some(Some(tex)) = cover_texs.get(idx) {
+            clipped.image(*tex, hero, cover_uv_fit(hero), Color32::WHITE);
+            draw_vertical_gradient(
+                &clipped,
+                Rect::from_min_max(
+                    Pos2::new(hero.left(), hero.bottom() - 86.0),
+                    Pos2::new(hero.right(), hero.bottom()),
+                ),
+                Color32::TRANSPARENT,
+                alpha(Color32::BLACK, 190),
+            );
+        } else {
+            draw_icon(
+                &clipped,
+                "gamepad",
+                Pos2::new(hero.center().x, hero.center().y - 12.0),
+                24.0,
+                alpha(TEXT3, 150),
+                1.6,
+            );
+            clipped.text(
+                Pos2::new(hero.center().x, hero.center().y + 30.0),
+                Align2::CENTER_CENTER,
+                "暂无封面 · 点右上角「编辑」搜索 / 上传或自动刮削",
+                prop(9.6),
+                TEXT3,
+            );
+        }
+        clipped.rect(hero, Rounding::same(14.0), Color32::TRANSPARENT, Stroke::new(1.0_f32, BORDER_LIGHT));
+        if !e.platform.trim().is_empty() {
+            draw_platform_badge(
+                &clipped,
+                hero.left() + 12.0,
+                hero.bottom() - 18.0,
+                &e.platform,
+                platform_color(&e.platform).0,
+            );
+        }
+        if busy && active_idx == Some(idx) {
+            let st_txt = if cloud_stage.is_empty() {
+                "正在同步…".to_string()
+            } else {
+                format!("{} {:.0}%", cloud_stage, cloud_fraction * 100.0)
+            };
+            let pill = Rect::from_min_size(
+                Pos2::new(hero.right() - 134.0, hero.bottom() - 30.0),
+                egui::vec2(122.0, 22.0),
+            );
+            clipped.rect_filled(pill, Rounding::same(11.0), alpha(CARD, 230));
+            clipped.circle_filled(
+                Pos2::new(pill.left() + 11.0, pill.center().y),
+                3.0,
+                BLUE,
+            );
+            text_elided(
+                &clipped,
+                Pos2::new(pill.left() + 19.0, pill.center().y),
+                Align2::LEFT_CENTER,
+                &st_txt,
+                bold(8.8),
+                TEXT,
+                96.0,
+            );
+        }
+        cy += 232.0 + 12.0;
+
+        // 2) 标题 + 元信息
+        text_elided(
+            &clipped,
+            Pos2::new(x + 2.0, cy + 13.0),
+            Align2::LEFT_CENTER,
+            &e.name,
+            bold(16.5),
+            TEXT,
+            w - 4.0,
+        );
+        let mut meta: Vec<String> = Vec::new();
+        if !e.appid.trim().is_empty() {
+            meta.push(format!("AppID {}", e.appid.trim()));
+        }
+        if !e.platform.trim().is_empty() {
+            meta.push(e.platform.trim().to_string());
+        }
+        if e.added_at > 0 {
+            meta.push(format!("加入于 {}", fmt_ago_short(e.added_at)));
+        }
+        if meta.is_empty() {
+            meta.push("本地游戏".to_string());
+        }
+        text_elided(
+            &clipped,
+            Pos2::new(x + 2.0, cy + 35.0),
+            Align2::LEFT_CENTER,
+            &meta.join("  ·  "),
+            prop(9.4),
+            TEXT3,
+            w - 4.0,
+        );
+        cy += 46.0 + 10.0;
+
+        // 3) 云同步主操作：上传 / 拉取 + 进度
+        let action_rect = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, 58.0));
+        if busy && active_idx == Some(idx) {
+            clipped.rect(
+                action_rect,
+                Rounding::same(12.0),
+                CARD2,
+                Stroke::new(1.0_f32, alpha(BLUE, 150)),
+            );
+            draw_icon(
+                &clipped,
+                "sync",
+                Pos2::new(action_rect.left() + 20.0, action_rect.top() + 19.0),
+                6.4,
+                BLUE,
+                1.8,
+            );
+            let stage_txt = if cloud_stage.is_empty() {
+                "正在同步…".to_string()
+            } else if cloud_detail.is_empty() {
+                cloud_stage.to_string()
+            } else {
+                format!("{} · {}", cloud_stage, cloud_detail)
+            };
+            text_elided(
+                &clipped,
+                Pos2::new(action_rect.left() + 34.0, action_rect.top() + 19.0),
+                Align2::LEFT_CENTER,
+                &stage_txt,
+                prop(10.0),
+                BLUE,
+                w - 96.0,
+            );
+            clipped.text(
+                Pos2::new(action_rect.right() - 14.0, action_rect.top() + 19.0),
+                Align2::RIGHT_CENTER,
+                format!("{:.0}%", cloud_fraction * 100.0),
+                bold(10.6),
+                TEXT,
+            );
+            let bar_track = Rect::from_min_max(
+                Pos2::new(action_rect.left() + 14.0, action_rect.top() + 38.0),
+                Pos2::new(action_rect.right() - 14.0, action_rect.top() + 46.0),
+            );
+            clipped.rect_filled(bar_track, Rounding::same(4.0), CARD3);
+            let fw = (bar_track.width() * cloud_fraction).max(0.0);
+            if fw > 0.6 {
+                clipped.rect_filled(
+                    Rect::from_min_size(bar_track.min, egui::vec2(fw, bar_track.height())),
+                    Rounding::same(4.0),
+                    BLUE,
+                );
+            }
+        } else if busy {
+            clipped.rect(
+                action_rect,
+                Rounding::same(12.0),
+                CARD2,
+                Stroke::new(1.0_f32, BORDER),
+            );
+            draw_icon(
+                &clipped,
+                "sync",
+                Pos2::new(action_rect.left() + 20.0, action_rect.center().y),
+                6.2,
+                TEXT3,
+                1.8,
+            );
+            clipped.text(
+                Pos2::new(action_rect.left() + 34.0, action_rect.center().y),
+                Align2::LEFT_CENTER,
+                "正在同步其他游戏，请稍候…",
+                prop(10.0),
+                TEXT2,
+            );
+        } else {
+            let btn_gap = 8.0f32;
+            let btn_w = ((w - btn_gap) * 0.5).max(100.0);
+            let btn_h = 44.0f32;
+            let btn_top = cy + 7.0;
+            let push_rect = Rect::from_min_size(Pos2::new(x, btn_top), egui::vec2(btn_w, btn_h));
+            let pull_rect = Rect::from_min_size(
+                Pos2::new(x + btn_w + btn_gap, btn_top),
+                egui::vec2(btn_w, btn_h),
+            );
+            let nav = &mut self.nav;
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_ACTION_PUSH,
+                push_rect,
+                !blocked,
+                BtnKind::Primary,
+                Some("cloud"),
+                "上传存档",
+            ) {
+                clicks.push(ids::SAVE_ACTION_PUSH);
+            }
+            if button(
+                ui,
+                p,
+                nav,
+                ids::SAVE_ACTION_PULL,
+                pull_rect,
+                !blocked,
+                BtnKind::Soft,
+                Some("download"),
+                "拉取存档",
+            ) {
+                clicks.push(ids::SAVE_ACTION_PULL);
+            }
+        }
+        cy += 58.0 + 12.0;
+
+        // 4) 本机存档卡片
+        let local_card = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, 110.0));
+        clipped.rect(local_card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, BORDER));
+        draw_icon(
+            &clipped,
+            "folder",
+            Pos2::new(local_card.left() + 20.0, local_card.top() + 22.0),
+            6.8,
+            BLUE,
+            1.8,
+        );
+        clipped.text(
+            Pos2::new(local_card.left() + 34.0, local_card.top() + 22.0),
+            Align2::LEFT_CENTER,
+            "本机存档",
+            bold(11.4),
+            TEXT,
+        );
+        let open_rect = Rect::from_min_size(
+            Pos2::new(local_card.right() - 98.0, local_card.top() + 8.0),
+            egui::vec2(86.0, 28.0),
+        );
+        if button(
+            ui,
+            p,
+            &mut self.nav,
+            ids::SAVE_DETAIL_OPEN_DIR,
+            open_rect,
+            !blocked,
+            BtnKind::Ghost,
+            Some("folder"),
+            "打开",
+        ) {
+            clicks.push(ids::SAVE_DETAIL_OPEN_DIR);
+        }
+        let path_txt = if e.path.trim().is_empty() {
+            "未设置存档文件夹".to_string()
+        } else {
+            e.path.clone()
+        };
+        text_elided(
+            &clipped,
+            Pos2::new(local_card.left() + 14.0, local_card.top() + 52.0),
+            Align2::LEFT_CENTER,
+            &path_txt,
+            prop(9.4),
+            TEXT2,
+            w - 28.0,
+        );
+        let (status_txt, status_col) = if !self.save_ui.detail_exists {
+            (
+                "存档文件夹还不存在：先运行游戏生成存档，或拉取云端存档".to_string(),
+                TEXT3,
+            )
+        } else if self.save_ui.detail_files == 0 {
+            ("文件夹为空 · 可拉取云端存档或先运行游戏生成存档".to_string(), TEXT3)
+        } else {
+            (
+                format!(
+                    "{} 个文件 · {} · 已就绪",
+                    self.save_ui.detail_files,
+                    fmt_bytes_short(self.save_ui.detail_bytes)
+                ),
+                GREEN,
+            )
+        };
+        clipped.circle_filled(
+            Pos2::new(local_card.left() + 18.0, local_card.top() + 76.0),
+            3.0,
+            if status_col == GREEN { GREEN } else { alpha(TEXT3, 190) },
+        );
+        text_elided(
+            &clipped,
+            Pos2::new(local_card.left() + 28.0, local_card.top() + 76.0),
+            Align2::LEFT_CENTER,
+            &status_txt,
+            prop(9.2),
+            status_col,
+            w - 42.0,
+        );
+        text_elided(
+            &clipped,
+            Pos2::new(local_card.left() + 14.0, local_card.top() + 95.0),
+            Align2::LEFT_CENTER,
+            "需要改路径或换封面？点右上角「编辑」",
+            prop(8.6),
+            TEXT3,
+            w - 28.0,
+        );
+        cy += 110.0 + 10.0;
+
+        // 5) 阿里云盘同步状态卡片
+        let cloud_card = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, 100.0));
+        clipped.rect(cloud_card, Rounding::same(12.0), CARD, Stroke::new(1.0_f32, BORDER));
+        draw_icon(
+            &clipped,
+            "cloud",
+            Pos2::new(cloud_card.left() + 20.0, cloud_card.top() + 22.0),
+            6.8,
+            if logged_in { BLUE } else { TEXT3 },
+            1.8,
+        );
+        clipped.text(
+            Pos2::new(cloud_card.left() + 34.0, cloud_card.top() + 22.0),
+            Align2::LEFT_CENTER,
+            "阿里云盘同步",
+            bold(11.4),
+            TEXT,
+        );
+        if logged_in {
+            let who = if cloud_user.is_empty() { "已连接" } else { cloud_user };
+            let font = prop(9.2);
+            let who_el = elide(&clipped, who, font.clone(), 120.0);
+            let who_w = clipped
+                .layout_no_wrap(who_el.clone(), font.clone(), GREEN)
+                .size()
+                .x;
+            let name_x = cloud_card.right() - 14.0;
+            clipped.text(
+                Pos2::new(name_x, cloud_card.top() + 22.0),
+                Align2::RIGHT_CENTER,
+                who_el,
+                font,
+                GREEN,
+            );
+            clipped.circle_filled(
+                Pos2::new(name_x - who_w - 9.0, cloud_card.top() + 22.0),
+                3.0,
+                GREEN,
+            );
+        } else {
+            let login_rect = Rect::from_min_size(
+                Pos2::new(cloud_card.right() - 74.0, cloud_card.top() + 8.0),
+                egui::vec2(62.0, 28.0),
+            );
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::SAVE_CLOUD_ACCOUNT,
+                login_rect,
+                !blocked,
+                BtnKind::Ghost,
+                None,
+                "去登录",
+            ) {
+                clicks.push(ids::SAVE_CLOUD_ACCOUNT);
+            }
+        }
+        let sync_txt = if e.last_sync_at > 0 {
+            let kind = if e.last_sync_kind.is_empty() {
+                "同步"
+            } else {
+                e.last_sync_kind.as_str()
+            };
+            format!("上次{} · {}", kind, fmt_ago_short(e.last_sync_at))
+        } else {
+            "尚未通过本工具同步过".to_string()
+        };
+        text_elided(
+            &clipped,
+            Pos2::new(cloud_card.left() + 14.0, cloud_card.top() + 51.0),
+            Align2::LEFT_CENTER,
+            &sync_txt,
+            prop(9.6),
+            if e.last_sync_at > 0 { TEXT2 } else { TEXT3 },
+            w - 28.0,
+        );
+        text_elided(
+            &clipped,
+            Pos2::new(cloud_card.left() + 14.0, cloud_card.top() + 73.0),
+            Align2::LEFT_CENTER,
+            "上传：本机打包 ZIP 覆盖云端最新；拉取：对比时间后确认覆盖本机",
+            prop(8.8),
+            TEXT3,
+            w - 28.0,
+        );
+        cy += 100.0 + 12.0;
+
+        // 6) 底部管理操作：编辑 / 打开安装目录 / 删除（两步确认）
+        let bottom_h = 38.0f32;
+        let edit2_rect = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(146.0, bottom_h));
+        if button(
+            ui,
+            p,
+            &mut self.nav,
+            ids::SAVE_DETAIL_EDIT_INFO,
+            edit2_rect,
+            !blocked,
+            BtnKind::Soft,
+            Some("edit"),
+            "编辑游戏信息",
+        ) {
+            clicks.push(ids::SAVE_DETAIL_EDIT_INFO);
+        }
+        let del_w = 126.0f32;
+        let del_rect = Rect::from_min_size(
+            Pos2::new(x + w - del_w, cy),
+            egui::vec2(del_w, bottom_h),
+        );
+        if button(
+            ui,
+            p,
+            &mut self.nav,
+            ids::SAVE_DETAIL_DELETE,
+            del_rect,
+            !blocked,
+            BtnKind::Danger,
+            Some("trash"),
+            if self.save_ui.detail_delete_armed {
+                "确认删除"
+            } else {
+                "删除游戏"
+            },
+        ) {
+            clicks.push(ids::SAVE_DETAIL_DELETE);
+        }
+        if !e.install_dir.trim().is_empty() {
+            let inst_w = 138.0f32;
+            let inst_rect = Rect::from_min_size(
+                Pos2::new(del_rect.left() - 8.0 - inst_w, cy),
+                egui::vec2(inst_w, bottom_h),
+            );
+            if button(
+                ui,
+                p,
+                &mut self.nav,
+                ids::SAVE_DETAIL_OPEN_INSTALL,
+                inst_rect,
+                !blocked,
+                BtnKind::Ghost,
+                Some("folder"),
+                "安装目录",
+            ) {
+                clicks.push(ids::SAVE_DETAIL_OPEN_INSTALL);
+            }
+        }
+
+        ui.set_clip_rect(prev_clip);
+        scroll_draw(
+            p,
+            &self.list_scroll,
+            SCROLL_SAVE_DETAIL,
+            track,
+            self.save_ui.detail_scroll,
+            view_h,
+            TOTAL_H,
+        );
+
         for cid in clicks {
-            self.handle_save_page_action(cid, &ctx);
+            self.handle_save_page_action(cid, ctx);
+        }
+    }
+
+    pub(super) fn open_save_detail(&mut self, idx: usize, ctx: &Context) {
+        let key = self
+            .save_store
+            .lock()
+            .ok()
+            .and_then(|s| s.entries.get(idx).map(|e| norm_name(&e.name)));
+        let Some(key) = key else { return };
+        self.native_input.blur();
+        self.save_ui.detail_key = Some(key);
+        self.save_ui.detail_scroll = 0.0;
+        self.save_ui.detail_delete_armed = false;
+        self.save_ui.detail_info_key.clear();
+        self.save_selected = Some(idx);
+        self.list_scroll.cancel_for(widgets::SCROLL_SAVE_DETAIL);
+        self.list_scroll.cancel_for(widgets::SCROLL_SAVES);
+        self.nav.reset_base();
+        self.nav.focus(ids::SAVE_DETAIL_BACK);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn close_save_detail(&mut self) {
+        self.save_ui.detail_key = None;
+        self.save_ui.detail_delete_armed = false;
+        self.save_ui.detail_scroll = 0.0;
+        self.save_ui.detail_info_key.clear();
+        self.native_input.blur();
+        let idx = self.save_selected;
+        self.list_scroll.cancel_for(widgets::SCROLL_SAVE_DETAIL);
+        self.nav.reset_base();
+        if let Some(i) = idx {
+            self.nav.focus(ids::save_card_id(i));
+        } else {
+            self.nav.focus(ids::SAVE_LIBRARY);
         }
     }
 
@@ -2818,8 +4003,10 @@ impl App {
     pub(super) fn close_save_cloud_choice(&mut self) {
         let idx = self.save_cloud_choice.take().map(|m| m.idx);
         self.nav.reset_base();
-        if let Some(i) = idx {
-            self.nav.focus(ids::save_toggle_id(i));
+        if self.page == Page::SaveSync && self.save_ui.detail_key.is_some() {
+            self.nav.focus(ids::SAVE_ACTION_PULL);
+        } else if let Some(i) = idx {
+            self.nav.focus(ids::save_card_id(i));
         }
     }
 
@@ -3052,6 +4239,13 @@ impl App {
 
     /// 面板失焦收起前，把原生 EDIT 中尚未回写到界面缓存的最后文本同步进添加 / 编辑游戏弹窗。
     pub(super) fn commit_save_native_field(&mut self, id: u64, text: &str) {
+        if id == FIELD_LIB_SEARCH {
+            if self.save_ui.query != text {
+                self.save_ui.query = text.to_string();
+                self.save_sync_scroll = 0.0;
+            }
+            return;
+        }
         let Some(m) = self.save_game_modal.as_mut() else {
             return;
         };
@@ -3099,10 +4293,30 @@ impl App {
 
     pub(super) fn handle_save_page_action(&mut self, id: u64, ctx: &Context) {
         match id {
-            ids::SAVE_ADD => self.open_add_game_modal(ctx),
-            ids::SAVE_LIBRARY => self.open_save_library_modal(ctx),
+            ids::SAVE_ADD | ids::SAVE_EMPTY_MANUAL => self.open_add_game_modal(ctx),
+            ids::SAVE_LIBRARY | ids::SAVE_EMPTY_SCAN => self.open_save_library_modal(ctx),
             ids::SAVE_CLOUD_ACCOUNT => self.open_cloud_login(ctx, None, None),
             ids::SAVE_REFRESH => self.refresh_save_page(ctx),
+            ids::SAVE_SORT => {
+                self.save_ui.sort = (self.save_ui.sort + 1) % 3;
+                self.save_sync_scroll = 0.0;
+                ctx.request_repaint();
+            }
+            ids::SAVE_CLEAR_SEARCH => {
+                self.save_ui.query.clear();
+                self.save_sync_scroll = 0.0;
+                self.native_input.set_text("");
+                self.native_input.blur();
+                ctx.request_repaint();
+            }
+            ids::SAVE_RESET_FILTER => {
+                self.save_ui.query.clear();
+                self.save_ui.filter = 0;
+                self.save_sync_scroll = 0.0;
+                self.native_input.set_text("");
+                self.native_input.blur();
+                ctx.request_repaint();
+            }
             ids::SAVE_ACTION_PUSH => {
                 if let Some(idx) = self.save_selected {
                     self.handle_cloud_action(ctx, idx, SaveCloudAction::Push);
@@ -3113,24 +4327,68 @@ impl App {
                     self.handle_cloud_action(ctx, idx, SaveCloudAction::Pull);
                 }
             }
-            _ => {
-                if let Some(idx) = ids::save_toggle_idx(id) {
-                    // 点击卡片只选中，不自动同步；底部出现「上传存档 / 拉取存档」等用户主动按
-                    let valid = self
+            ids::SAVE_DETAIL_BACK => {
+                self.close_save_detail();
+                ctx.request_repaint();
+            }
+            ids::SAVE_DETAIL_EDIT | ids::SAVE_DETAIL_EDIT_INFO => {
+                if let Some(idx) = self.save_selected {
+                    self.open_edit_game_modal(idx, ctx);
+                }
+            }
+            ids::SAVE_DETAIL_DELETE => {
+                if let Some(idx) = self.save_selected {
+                    if self.save_ui.detail_delete_armed {
+                        self.delete_save_entry(idx, ctx);
+                    } else {
+                        self.save_ui.detail_delete_armed = true;
+                        self.nav.reset_base();
+                        self.nav.focus(ids::SAVE_DETAIL_DELETE);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            ids::SAVE_DETAIL_OPEN_DIR => {
+                if let Some(idx) = self.save_selected {
+                    let path = self
                         .save_store
                         .lock()
                         .ok()
-                        .map(|s| idx < s.entries.len())
-                        .unwrap_or(false);
-                    if valid {
-                        self.save_selected = Some(idx);
-                        self.nav.focus(id);
+                        .and_then(|s| s.entries.get(idx).map(|e| e.path.clone()))
+                        .unwrap_or_default();
+                    if path.trim().is_empty() || !std::path::Path::new(&path).exists() {
+                        self.toast("存档文件夹还不存在", true);
+                    } else {
+                        let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
                     }
                     ctx.request_repaint();
-                } else if let Some(idx) = ids::save_row_edit_idx(id) {
-                    self.open_edit_game_modal(idx, ctx);
-                } else if let Some(idx) = ids::save_row_del_idx(id) {
-                    self.delete_save_entry(idx, ctx);
+                }
+            }
+            ids::SAVE_DETAIL_OPEN_INSTALL => {
+                if let Some(idx) = self.save_selected {
+                    let path = self
+                        .save_store
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.entries.get(idx).map(|e| e.install_dir.clone()))
+                        .unwrap_or_default();
+                    if path.trim().is_empty() || !std::path::Path::new(&path).exists() {
+                        self.toast("安装目录不存在或尚未设置", true);
+                    } else {
+                        let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            _ => {
+                if let Some(f) = ids::save_filter_idx(id) {
+                    self.save_ui.filter = f.min(3) as u8;
+                    self.save_sync_scroll = 0.0;
+                    self.nav.focus(id);
+                    ctx.request_repaint();
+                } else if let Some(idx) = ids::save_card_idx(id) {
+                    // 点击封面卡片进入游戏详情页；上传 / 拉取存档只由用户主动按按钮触发
+                    self.open_save_detail(idx, ctx);
                 }
             }
         }

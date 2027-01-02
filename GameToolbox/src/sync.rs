@@ -44,6 +44,21 @@ pub struct SaveEntry {
     /// Steam AppID（仅数字；空 = 未知）。两台电脑优先按 AppID 配对，避免语言 / 名称差异导致配不上
     #[serde(default)]
     pub appid: String,
+    /// 游戏平台（Steam / Epic / GOG / Xbox / Ubisoft / 本地 / 空 = 未知），用于游戏库筛选与展示
+    #[serde(default)]
+    pub platform: String,
+    /// 游戏安装目录（游戏库扫描导入或手动指定，空 = 未知）
+    #[serde(default)]
+    pub install_dir: String,
+    /// 加入游戏库的时间（Unix 毫秒，0 = 旧数据未知）
+    #[serde(default)]
+    pub added_at: u64,
+    /// 最近一次云同步时间（Unix 毫秒，0 = 从未同步）
+    #[serde(default)]
+    pub last_sync_at: u64,
+    /// 最近一次云同步类型：上传 / 拉取 / 校验，空 = 从未同步
+    #[serde(default)]
+    pub last_sync_kind: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -158,6 +173,21 @@ impl SaveStore {
             }
             if !e.cover.trim().is_empty() && !crate::cover::is_valid_cover_path(&e.cover) {
                 e.cover.clear();
+                changed = true;
+            }
+            let clean_platform: String = e.platform.trim().chars().take(16).collect();
+            if clean_platform != e.platform {
+                e.platform = clean_platform;
+                changed = true;
+            }
+            let clean_install = normalize_win_path(&e.install_dir);
+            if clean_install != e.install_dir {
+                e.install_dir = clean_install;
+                changed = true;
+            }
+            let clean_kind: String = e.last_sync_kind.trim().chars().take(8).collect();
+            if clean_kind != e.last_sync_kind {
+                e.last_sync_kind = clean_kind;
                 changed = true;
             }
             clean.push(e);
